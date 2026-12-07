@@ -1,0 +1,168 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <!-- 浅色珠光陶瓷底板 -->
+    <linearGradient id="bgLight" x1="160" y1="100" x2="864" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="52%" stop-color="#F5F7FC"/>
+      <stop offset="100%" stop-color="#E6EBF5"/>
+    </linearGradient>
+
+    <radialGradient id="topGlowLight" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(760 220) rotate(135) scale(520)">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.16"/>
+      <stop offset="55%" stop-color="#3B82F6" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="rimLight" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.98"/>
+      <stop offset="55%" stop-color="#E2E8F0" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#CBD5E1" stop-opacity="0.88"/>
+    </linearGradient>
+
+    <!-- 现代精装信封本体：墨曜深蓝高级质感（浅色底板上极强对比与识别度） -->
+    <linearGradient id="envBodyLight" x1="210" y1="360" x2="814" y2="790" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E2436"/>
+      <stop offset="55%" stop-color="#161B29"/>
+      <stop offset="100%" stop-color="#10131E"/>
+    </linearGradient>
+
+    <!-- 信封内腔阴影 -->
+    <linearGradient id="envInnerLight" x1="512" y1="330" x2="512" y2="590" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B0E17"/>
+      <stop offset="100%" stop-color="#222940"/>
+    </linearGradient>
+
+    <!-- 信封底折面微亮高光 -->
+    <linearGradient id="envBottomLight" x1="512" y1="530" x2="512" y2="790" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#28314A"/>
+      <stop offset="100%" stop-color="#141926"/>
+    </linearGradient>
+
+    <!-- 从信封抽出的精装白色信笺 -->
+    <linearGradient id="letterLight" x1="512" y1="226" x2="512" y2="610" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="82%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#E2E8F0"/>
+    </linearGradient>
+
+    <!-- 品牌 Plume 羽毛：亮靛紫-天空蓝雕塑层次，斜插于信笺与信封交汇处 -->
+    <linearGradient id="featherLeftLight" x1="470" y1="590" x2="810" y2="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3730A3"/>
+      <stop offset="48%" stop-color="#4F46E5"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+    <linearGradient id="featherRightLight" x1="500" y1="600" x2="825" y2="230" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="55%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#BAE6FD"/>
+    </linearGradient>
+    <linearGradient id="quillLight" x1="435" y1="620" x2="795" y2="225" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0E7FF"/>
+      <stop offset="60%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E0F2FE"/>
+    </linearGradient>
+
+    <filter id="cardShadowLight" x="30" y="50" width="964" height="964" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="22" stdDeviation="28" flood-color="#0F172A" flood-opacity="0.16"/>
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#0F172A" flood-opacity="0.08"/>
+    </filter>
+
+    <filter id="envShadowLight" x="150" y="210" width="730" height="640" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="24" stdDeviation="24" flood-color="#0F172A" flood-opacity="0.24"/>
+    </filter>
+
+    <filter id="featherShadowLight" x="380" y="150" width="510" height="540" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="-4" dy="14" stdDeviation="16" flood-color="#1E1B4B" flood-opacity="0.32"/>
+    </filter>
+
+    <clipPath id="squircleLight">
+      <rect x="100" y="100" width="824" height="824" rx="186"/>
+    </clipPath>
+
+    <clipPath id="envClipLight">
+      <rect x="212" y="384" width="600" height="398" rx="54"/>
+    </clipPath>
+  </defs>
+
+  <!-- macOS 标准 Squircle 底板 -->
+  <g filter="url(#cardShadowLight)">
+    <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bgLight)"/>
+  </g>
+
+  <g clip-path="url(#squircleLight)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#topGlowLight)"/>
+    <rect x="102" y="102" width="820" height="820" rx="184" stroke="url(#rimLight)" stroke-width="4"/>
+  </g>
+
+  <!-- 1. 信封主体与微启抽出的信笺 -->
+  <g filter="url(#envShadowLight)">
+    <!-- 信封背板（微启上盖内腔） -->
+    <rect x="212" y="384" width="600" height="398" rx="54" fill="url(#envInnerLight)"/>
+
+    <!-- 抽出的纯白航空信笺 -->
+    <rect x="268" y="256" width="488" height="360" rx="34" fill="url(#letterLight)" stroke="#DCE3F0" stroke-width="3"/>
+    <!-- 信笺上的克制文字排印装饰线 -->
+    <rect x="322" y="314" width="168" height="18" rx="9" fill="#CBD5E1"/>
+    <rect x="322" y="354" width="246" height="14" rx="7" fill="#E2E8F0"/>
+    <rect x="322" y="386" width="196" height="14" rx="7" fill="#E2E8F0"/>
+
+    <!-- 信封前口袋：标准 V 形邮封折面（0.5 秒一眼识别为邮件） -->
+    <g clip-path="url(#envClipLight)">
+      <!-- 左侧折翼 -->
+      <path d="M 212 392 L 512 608 L 212 782 Z" fill="url(#envBodyLight)"/>
+      <!-- 右侧折翼 -->
+      <path d="M 812 392 L 512 608 L 812 782 Z" fill="#1C2336"/>
+      <!-- 底部折面（经典信封三角折盖 + 柔和折痕高光） -->
+      <path d="M 212 782 L 478 574 C 498 558 526 558 546 574 L 812 782 Z" fill="url(#envBottomLight)"/>
+      <!-- 精致的 V 形邮封高光线 -->
+      <path d="M 218 400 L 494 596 C 505 604 519 604 530 596 L 806 400" stroke="#94A3B8" stroke-opacity="0.32" stroke-width="3.5" stroke-linecap="round"/>
+      <path d="M 224 776 L 484 576 C 500 564 524 564 540 576 L 800 776" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="2.5" stroke-linecap="round"/>
+    </g>
+
+    <!-- 信封外缘细微高光描边 -->
+    <rect x="213.5" y="385.5" width="597" height="395" rx="52.5" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="3"/>
+  </g>
+
+  <!-- 2. Plume 雕塑羽毛笔锋（轻盈斜落于信封与信笺右上交汇处，标志品牌身份） -->
+  <g filter="url(#featherShadowLight)">
+    <!-- 羽毛右辅翼（冰蓝通透棱面） -->
+    <path d="M 806 206
+             C 798 302 764 392 700 458
+             C 654 506 594 538 526 552
+             L 482 554
+             C 566 470 680 356 806 206 Z"
+          fill="url(#featherRightLight)"/>
+
+    <!-- 羽毛左主翼（靛紫雕塑流线 + 优雅羽裂） -->
+    <path d="M 806 206
+             C 706 212 612 250 546 316
+             C 528 334 512 356 500 378
+             L 556 368
+             L 488 404
+             C 472 438 464 476 462 514
+             L 510 498
+             L 464 534
+             L 470 550
+             C 554 466 672 350 806 206 Z"
+          fill="url(#featherLeftLight)"/>
+
+    <!-- 羽毛高光切面 -->
+    <path d="M 792 222
+             C 766 296 728 366 676 420
+             C 642 454 600 482 554 500
+             C 626 428 708 334 792 222 Z"
+          fill="#FFFFFF" fill-opacity="0.24"/>
+
+    <!-- 中央光韵羽轴 + 笔尖轻点信封 V 形折心 -->
+    <path d="M 432 588
+             C 427 593 427 601 432 606
+             C 437 611 445 611 450 606
+             L 518 538
+             C 596 458 690 358 786 244
+             C 791 238 790 230 784 226
+             C 778 222 770 223 766 229
+             C 672 342 580 440 502 518
+             L 432 588 Z"
+          fill="url(#quillLight)"/>
+  </g>
+</svg>

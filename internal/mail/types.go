@@ -1,0 +1,179 @@
+package mail
+
+import (
+	"context"
+	"time"
+)
+
+// ProviderType 表示支持的邮箱服务商/协议类型。
+type ProviderType string
+
+const (
+	ProviderGmail  ProviderType = "gmail"
+	ProviderQQ     ProviderType = "qq"
+	Provider163    ProviderType = "163"
+	ProviderICloud ProviderType = "icloud"
+	ProviderIMAP   ProviderType = "imap"
+	ProviderDemo   ProviderType = "demo"
+)
+
+// FolderRole 表示系统标准文件夹角色。
+type FolderRole string
+
+const (
+	RoleInbox   FolderRole = "inbox"
+	RoleStarred FolderRole = "starred"
+	RoleSent    FolderRole = "sent"
+	RoleDrafts  FolderRole = "drafts"
+	RoleArchive FolderRole = "archive"
+	RoleTrash   FolderRole = "trash"
+	RoleSpam    FolderRole = "spam"
+	RoleCustom  FolderRole = "custom"
+)
+
+// AccountConfig 描述一个已连接邮箱账号的持久化元数据（不含敏感密码/Token）。
+type AccountConfig struct {
+	ID            string       `json:"id"`
+	Provider      ProviderType `json:"provider"`
+	Email         string       `json:"email"`
+	DisplayName   string       `json:"displayName"`
+	Label         string       `json:"label"`     // 简短分组标签，如 "Gmail" / "QQ" / "163" / "iCloud" / "工作"
+	ColorHex      string       `json:"colorHex"`  // 账号标识色，如 "#2563EB"
+	IsDefault     bool         `json:"isDefault"` // 是否默认发件账号
+	IMAPHost      string       `json:"imapHost,omitempty"`
+	IMAPPort      int          `json:"imapPort,omitempty"`
+	IMAPTLS       string       `json:"imapTls,omitempty"` // "tls" | "starttls"
+	SMTPHost      string       `json:"smtpHost,omitempty"`
+	SMTPPort      int          `json:"smtpPort,omitempty"`
+	SMTPTLS       string       `json:"smtpTls,omitempty"` // "tls" | "starttls"
+	Username      string       `json:"username,omitempty"`
+	RequireIMAPID bool         `json:"requireImapId,omitempty"` // 163 等邮箱需发送 RFC 2971 ID
+	CreatedAt     time.Time    `json:"createdAt"`
+	LastSyncAt    time.Time    `json:"lastSyncAt,omitempty"`
+	LastError     string       `json:"lastError,omitempty"`
+}
+
+// AccountSecrets 保存账号对应的敏感凭据（存于系统钥匙串）。
+type AccountSecrets struct {
+	// 授权码或 IMAP/SMTP 密码
+	Password string `json:"password,omitempty"`
+
+	// OAuth 2.0 令牌（Gmail）
+	AccessToken  string    `json:"accessToken,omitempty"`
+	RefreshToken string    `json:"refreshToken,omitempty"`
+	TokenExpiry  time.Time `json:"tokenExpiry,omitempty"`
+	ClientID     string    `json:"clientId,omitempty"`
+	ClientSecret string    `json:"clientSecret,omitempty"`
+}
+
+// Folder 表示单个邮箱账号下的文件夹或 Gmail 标签。
+type Folder struct {
+	ID        string     `json:"id"` // 远端唯一标识（Gmail LabelID 或 IMAP 路径）
+	AccountID string     `json:"accountId"`
+	Name      string     `json:"name"` // 展示名称
+	Role      FolderRole `json:"role"`
+	Unread    int        `json:"unread"`
+	Total     int        `json:"total"`
+	ColorHex  string     `json:"colorHex,omitempty"`
+}
+
+// Attachment 描述一封邮件中的附件。
+type Attachment struct {
+	ID          string `json:"id"` // Gmail attachmentId 或 IMAP part 索引
+	Filename    string `json:"filename"`
+	ContentType string `json:"contentType"`
+	Size        int64  `json:"size"`
+	ContentID   string `json:"contentId,omitempty"`
+	Inline      bool   `json:"inline,omitempty"`
+}
+
+// HeroCard 可选的富视觉头图（主要用于演示模式或特殊欢迎邮件）。
+type HeroCard struct {
+	Badge    string `json:"badge"`
+	Title    string `json:"title"`
+	Subtitle string `json:"subtitle"`
+	FromHex  string `json:"fromHex"`
+	MidHex   string `json:"midHex"`
+	ToHex    string `json:"toHex"`
+	GlowHex  string `json:"glowHex"`
+}
+
+// Message 表示单封邮件完整数据模型。
+type Message struct {
+	ID              string       `json:"id"`        // 全局唯一键：<accountID>:<remoteID>
+	RemoteID        string       `json:"remoteId"`  // Gmail Message ID 或 IMAP UID 字符串
+	ThreadID        string       `json:"threadId"`  // 会话 ID
+	MessageID       string       `json:"messageId"` // RFC 2822 Message-ID
+	AccountID       string       `json:"accountId"`
+	AccountLabel    string       `json:"accountLabel"`
+	AccountColorHex string       `json:"accountColorHex"`
+	Provider        ProviderType `json:"provider"`
+
+	FromName    string       `json:"fromName"`
+	FromEmail   string       `json:"fromEmail"`
+	To          []string     `json:"to"`
+	Cc          []string     `json:"cc,omitempty"`
+	Subject     string       `json:"subject"`
+	Snippet     string       `json:"snippet"`
+	BodyText    string       `json:"bodyText"`
+	BodyHTML    string       `json:"bodyHtml,omitempty"`
+	Date        time.Time    `json:"date"`
+	Unread      bool         `json:"unread"`
+	Starred     bool         `json:"starred"`
+	Archived    bool         `json:"archived"`
+	Deleted     bool         `json:"deleted"`
+	FolderRole  FolderRole   `json:"folderRole"`
+	FolderIDs   []string     `json:"folderIds,omitempty"`
+	Attachments []Attachment `json:"attachments,omitempty"`
+	HasAttach   bool         `json:"hasAttach"`
+
+	AvatarText      string    `json:"avatarText"`
+	AvatarColorHex  string    `json:"avatarColorHex"`
+	AggregateHint   string    `json:"aggregateHint,omitempty"`
+	Hero            *HeroCard `json:"hero,omitempty"`
+	AISummaryPoints []string  `json:"aiSummaryPoints,omitempty"`
+	QuickReplies    []string  `json:"quickReplies,omitempty"`
+}
+
+// SyncOptions 控制同步范围与分页。
+type SyncOptions struct {
+	FolderID   string // 为空则默认同步主视图（INBOX + 最近重要邮件）
+	Query      string // 可选远端搜索关键字
+	MaxResults int    // 单次最大拉取封数（默认 40）
+	PageToken  string // 分页游标
+}
+
+// SyncResult 返回同步后的文件夹、邮件列表与下一页游标。
+type SyncResult struct {
+	Folders       []Folder  `json:"folders"`
+	Messages      []Message `json:"messages"`
+	NextPageToken string    `json:"nextPageToken,omitempty"`
+	SyncedAt      time.Time `json:"syncedAt"`
+}
+
+// SendRequest 表示发信、回复或存草稿的参数。
+type SendRequest struct {
+	AccountID  string
+	To         []string
+	Cc         []string
+	Subject    string
+	BodyText   string
+	InReplyTo  string
+	References string
+	ThreadID   string
+}
+
+// Provider 定义任意邮箱协议（Gmail REST / IMAP+SMTP）需实现的统一能力接口。
+type Provider interface {
+	TestConnection(ctx context.Context) error
+	Sync(ctx context.Context, opts SyncOptions) (*SyncResult, error)
+	SetRead(ctx context.Context, remoteID string, read bool) error
+	SetStarred(ctx context.Context, remoteID string, starred bool) error
+	Archive(ctx context.Context, remoteID string) error
+	Unarchive(ctx context.Context, remoteID string) error
+	Trash(ctx context.Context, remoteID string) error
+	Untrash(ctx context.Context, remoteID string) error
+	Send(ctx context.Context, req SendRequest) (*Message, error)
+	SaveDraft(ctx context.Context, req SendRequest) (*Message, error)
+	DownloadAttachment(ctx context.Context, remoteID, attachmentID string) ([]byte, error)
+}

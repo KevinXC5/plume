@@ -1,0 +1,303 @@
+package mail
+
+import (
+	"context"
+	"log"
+	"sync"
+	"time"
+
+	"github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapclient"
+)
+
+const (
+	// RFC 2177 建议客户端在 29 分钟内重发 IDLE；取 14 分钟兼顾 NAT / 家用路由超时与零开销。
+	imapIdleRefreshInterval = 14 * time.Minute
+	imapIdleDebounce        = 800 * time.Millisecond
+	imapIdleDialTimeout     = 25 * time.Second
+	imapIdleCmdTimeout      = 15 * time.Second
+	imapIdleCloseTimeout    = 8 * time.Second
+	imapNoopFallbackPeriod  = 60 * time.Second
+)
+
+var imapIdleBackoffSteps = []time.Duration{
+	3 * time.Second,
+	6 * time.Second,
+	15 * time.Second,
+	30 * time.Second,
+}
+
+// WatchInbox 在独立于常规连接池的专用 IMAP 长连接上运行 RFC 2177 IDLE 实时推送监听。
+// 阻塞等待服务端推送 * N EXISTS / EXPUNGE（内核级 socket 等待，0.0% CPU），
+// 并在断线时按 3s -> 6s -> 15s -> 30s 指数退避自动重连，直至 ctx 取消并干净关闭连接。
+func (p *IMAPProvider) WatchInbox(ctx context.Context, onChange func()) {
+	if ctx == nil {
+		return
+	}
+	backoffIdx := 0
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		stable, err := p.runIdleSession(ctx, onChange)
+		if ctx.Err() != nil {
+			return
+		}
+		if stable {
+			backoffIdx = 0
+		}
+
+		delay := imapIdleBackoffSteps[backoffIdx]
+		if backoffIdx < len(imapIdleBackoffSteps)-1 {
+			backoffIdx++
+		}
+		if err != nil {
+			log.Printf("[imap-idle] 账号 %s 推送连接中断，%v 后自动重连: %v", p.account.Email, delay, err)
+		}
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+// runIdleSession 建立一条专用 IDLE 推送连接并循环维护 INBOX 实时监听，
+// 返回 stable=true 表示该连接曾成功进入 IDLE 状态（用于重置退避计数）。
+func (p *IMAPProvider) runIdleSession(ctx context.Context, onChange func()) (bool, error) {
+	notifyCh := make(chan struct{}, 1)
+	triggerNotify := func() {
+		select {
+		case notifyCh <- struct{}{}:
+		default:
+		}
+	}
+
+	var (
+		stateMu         sync.Mutex
+		lastNumMessages uint32
+		initialized     bool
+	)
+
+	handler := &imapclient.UnilateralDataHandler{
+		Mailbox: func(data *imapclient.UnilateralDataMailbox) {
+			if data == nil || data.NumMessages == nil {
+				return
+			}
+			n := *data.NumMessages
+			stateMu.Lock()
+			if !initialized {
+				lastNumMessages = n
+				stateMu.Unlock()
+				return
+			}
+			changed := n != lastNumMessages
+			lastNumMessages = n
+			stateMu.Unlock()
+			if changed {
+				triggerNotify()
+			}
+		},
+		Expunge: func(_ uint32) {
+			stateMu.Lock()
+			if !initialized {
+				stateMu.Unlock()
+				return
+			}
+			if lastNumMessages > 0 {
+				lastNumMessages--
+			}
+			stateMu.Unlock()
+			triggerNotify()
+		},
+	}
+
+	dialCtx, dialCancel := context.WithTimeout(ctx, imapIdleDialTimeout)
+	c, conn, err := p.dialFreshWithOptions(dialCtx, &imapclient.Options{
+		UnilateralDataHandler: handler,
+	})
+	dialCancel()
+	if err != nil {
+		return false, err
+	}
+
+	// 监听 ctx 取消：立即关闭底层连接，确保任意阻塞中的 Select / Idle / Wait 毫秒级退出、零泄露。
+	sessionDone := make(chan struct{})
+	var closeOnce sync.Once
+	closeClient := func() {
+		closeOnce.Do(func() {
+			_ = c.Close()
+		})
+	}
+	go func() {
+		select {
+		case <-ctx.Done():
+			closeClient()
+		case <-sessionDone:
+		}
+	}()
+	defer func() {
+		close(sessionDone)
+		closeClient()
+	}()
+
+	caps := c.Caps()
+	supportsIdle := caps == nil || caps.Has(imap.CapIMAP4rev2) || caps.Has(imap.CapIdle)
+	stable := false
+	firstSelect := true
+
+	for {
+		if ctx.Err() != nil {
+			return stable, ctx.Err()
+		}
+
+		// 选择只读 INBOX 并记录最新邮件数量；若非首轮且计数较上次发生变化，说明续期间隙到达了新邮件。
+		applyConnDeadline(ctx, conn, imapIdleCmdTimeout)
+		sel, err := c.Select("INBOX", &imap.SelectOptions{ReadOnly: true}).Wait()
+		if conn != nil {
+			_ = conn.SetDeadline(time.Time{})
+		}
+		if err != nil {
+			return stable, err
+		}
+
+		stateMu.Lock()
+		prevNum := lastNumMessages
+		lastNumMessages = sel.NumMessages
+		initialized = true
+		stateMu.Unlock()
+
+		// 清空本轮 Select 响应期间可能产生的旧通道信号
+		drainSignal(notifyCh)
+
+		if !firstSelect && sel.NumMessages != prevNum {
+			if onChange != nil {
+				onChange()
+			}
+			if !sleepWithContext(ctx, imapIdleDebounce) {
+				return stable, ctx.Err()
+			}
+			continue
+		}
+		firstSelect = false
+
+		// 极少数不支持 RFC 2177 IDLE 的老服务器：降级为 60s 低频 NOOP 保活拉取单向通知
+		if !supportsIdle {
+			stable = true
+			if !sleepWithContext(ctx, imapNoopFallbackPeriod) {
+				return stable, ctx.Err()
+			}
+			applyConnDeadline(ctx, conn, imapIdleCmdTimeout)
+			err = c.Noop().Wait()
+			if conn != nil {
+				_ = conn.SetDeadline(time.Time{})
+			}
+			if err != nil {
+				return stable, err
+			}
+			select {
+			case <-notifyCh:
+				if onChange != nil {
+					onChange()
+				}
+				if !sleepWithContext(ctx, imapIdleDebounce) {
+					return stable, ctx.Err()
+				}
+			default:
+			}
+			continue
+		}
+
+		// 发送 IDLE 并等待服务端返回 continuation 确认，随后清除 deadline 进入零 CPU 内核阻塞等待。
+		applyConnDeadline(ctx, conn, imapIdleCmdTimeout)
+		idleCmd, err := c.Idle()
+		if conn != nil {
+			_ = conn.SetDeadline(time.Time{})
+		}
+		if err != nil {
+			return stable, err
+		}
+
+		if !stable {
+			stable = true
+			log.Printf("[imap-idle] 账号 %s 已建立 INBOX 实时推送通道 (messages=%d)", p.account.Email, sel.NumMessages)
+		}
+
+		waitErrCh := make(chan error, 1)
+		go func() {
+			waitErrCh <- idleCmd.Wait()
+		}()
+
+		refreshTimer := time.NewTimer(imapIdleRefreshInterval)
+		select {
+		case <-ctx.Done():
+			refreshTimer.Stop()
+			closeClient()
+			<-waitErrCh
+			return stable, ctx.Err()
+
+		case err = <-waitErrCh:
+			refreshTimer.Stop()
+			return stable, err
+
+		case <-refreshTimer.C:
+			// 按 RFC 2177 规范每 14 分钟优雅发送 DONE 退出并重发 IDLE，防止 NAT 静默断连。
+			if err := stopIdleGracefully(conn, idleCmd, waitErrCh); err != nil {
+				return stable, err
+			}
+
+		case <-notifyCh:
+			refreshTimer.Stop()
+			stopErr := stopIdleGracefully(conn, idleCmd, waitErrCh)
+			if onChange != nil && ctx.Err() == nil {
+				onChange()
+			}
+			if stopErr != nil {
+				return stable, stopErr
+			}
+			// 短暂去抖（800ms）后再重新 Select + IDLE，合并连续到达的多封新邮件
+			if !sleepWithContext(ctx, imapIdleDebounce) {
+				return stable, ctx.Err()
+			}
+		}
+	}
+}
+
+func stopIdleGracefully(conn interface{ SetDeadline(time.Time) error }, idleCmd *imapclient.IdleCommand, waitErrCh <-chan error) error {
+	if conn != nil {
+		_ = conn.SetDeadline(time.Now().Add(imapIdleCloseTimeout))
+		defer func() { _ = conn.SetDeadline(time.Time{}) }()
+	}
+	closeErr := idleCmd.Close()
+	waitErr := <-waitErrCh
+	if closeErr != nil {
+		return closeErr
+	}
+	return waitErr
+}
+
+func drainSignal(ch <-chan struct{}) {
+	for {
+		select {
+		case <-ch:
+		default:
+			return
+		}
+	}
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}

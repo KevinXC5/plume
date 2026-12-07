@@ -1,0 +1,33 @@
+{
+  "name": "Plume",
+  "slug": "plume",
+  "identifier": "com.kevinxc.plume",
+  "version": "0.1.0-dev",
+  "icon": "resources/icon.png",
+  "resourcesExclude": [
+    "icon.png",
+    "icon-light.png",
+    "icon-dark.png",
+    "icon-light.svg",
+    "icon-dark.svg",
+    "AppIcon.icon"
+  ],
+  "main": "./cmd/plume",
+  "out": "dist",
+  "macos": {
+    "icon": "resources/AppIcon.icon",
+    "minimumSystemVersion": "13.0",
+    "infoPlist": {
+      "CFBundleDevelopmentRegion": "zh_CN"
+    }
+  },
+  "windows": {
+    "installerInclude": "packaging/windows/installer.nsh"
+  },
+  "updates": {
+    "github": "KevinXC5/plume",
+    "publicKey": "Z6ODlXqt/0vntZQqlSi1HA99W6fIUU3LhpjkhHCZxMc=",
+    "deltas": 3,
+    "changelog": ".github/release-notes.md"
+  }
+}

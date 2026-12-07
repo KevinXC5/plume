@@ -1,0 +1,400 @@
+package ui
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	s "github.com/egoist/mygo/style"
+	myui "github.com/egoist/mygo/ui"
+
+	"github.com/KevinXC5/plume/internal/mail"
+)
+
+// NewMailPopupItem 描述右上角新邮件实时推送悬浮通知卡片的展示数据。
+type NewMailPopupItem struct {
+	Seq        uint64
+	Message    mail.Message
+	Account    mail.AccountConfig
+	ExtraCount int
+}
+
+// renderNewMailBanner 渲染位于窗口右上角的高颜值新邮件悬浮通知卡片（完全自包含，可一行挂接到叠加层）。
+// 采用有限时长的弹簧入场与平滑淡出动效，零无限循环动画，静置保持 0.0% CPU。
+func renderNewMailBanner(
+	item *myui.Signal[*NewMailPopupItem],
+	onOpen func(mail.Message),
+	onMarkRead func(mail.Message),
+	onDismiss func(),
+) {
+	if item == nil {
+		return
+	}
+
+	items := myui.NewMemoFunc(func() []NewMailPopupItem {
+		cur := item.Get()
+		if cur == nil {
+			return nil
+		}
+		return []NewMailPopupItem{*cur}
+	}, nil)
+
+	myui.For(items, func(ev NewMailPopupItem) string {
+		return fmt.Sprintf("new-mail-banner:%d:%s", ev.Seq, ev.Message.ID)
+	}, func(ev NewMailPopupItem) {
+		renderNewMailBannerCard(ev, onOpen, onMarkRead, onDismiss)
+	})
+}
+
+func renderNewMailBannerCard(
+	ev NewMailPopupItem,
+	onOpen func(mail.Message),
+	onMarkRead func(mail.Message),
+	onDismiss func(),
+) {
+	msg := ev.Message
+	acctLabel := strings.TrimSpace(ev.Account.Label)
+	if acctLabel == "" {
+		acctLabel = strings.TrimSpace(ev.Account.DisplayName)
+	}
+	if acctLabel == "" {
+		acctLabel = strings.TrimSpace(msg.AccountLabel)
+	}
+	if acctLabel == "" {
+		acctLabel = strings.TrimSpace(ev.Account.Email)
+	}
+
+	sender := strings.TrimSpace(msg.FromName)
+	if sender == "" {
+		sender = strings.TrimSpace(msg.FromEmail)
+	}
+	if sender == "" {
+		sender = "未知发件人"
+	}
+
+	subject := strings.TrimSpace(msg.Subject)
+	if subject == "" {
+		subject = "（无主题）"
+	}
+
+	preview := formatNotifyPreview(msg.Snippet, msg.BodyText)
+	arrivedAt := formatNotifyTime(msg.Date)
+
+	avatarSeed := strings.TrimSpace(msg.FromEmail)
+	if avatarSeed == "" {
+		avatarSeed = sender
+	}
+	avBg, avFg, avBorder := avatarColorsFor(avatarSeed)
+	avatarText := strings.TrimSpace(msg.AvatarText)
+	if avatarText == "" {
+		avatarText = mail.AvatarInitials(sender, msg.FromEmail)
+	}
+
+	provider := ev.Account.Provider
+	if provider == "" {
+		provider = msg.Provider
+	}
+
+	myui.Column().Style(
+		s.Position(s.Absolute),
+		s.Top(58),
+		s.Right(18),
+		s.Width(364),
+		s.Radius(14),
+		s.Background(colCardBg),
+		s.BorderWidth(1),
+		s.BorderColor(colBorder),
+		s.Shadow(s.BoxShadow{X: 0, Y: 14, Blur: 36, Color: colModalShadow}),
+		s.Overflow(s.Clip),
+		s.Enter(s.Opacity(0), s.X(28), s.Scale(0.97)),
+		s.Exit(s.Opacity(0), s.X(20), s.Scale(0.97)),
+		myui.Animate(trPopup),
+	).Children(func() {
+		// 顶部 3px 品牌柔光渐变细条
+		myui.Box().Style(
+			s.Width(s.Fill),
+			s.Height(3),
+			myui.GradientFill(notifyAccentGradient(provider)),
+		)
+
+		// 顶部微标签行：品牌徽标 + 新邮件·账号 + 到达时间 + 关闭按钮
+		myui.Row().Style(
+			s.Width(s.Fill),
+			s.Padding(10, 12, 6, 14),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.Gap(8),
+		).Children(func() {
+			myui.Row().Style(s.Align(s.Center), s.Gap(7), s.MinWidth(0), s.Grow(1)).Children(func() {
+				renderProviderBadge(provider, 15)
+				headerText := "新邮件"
+				if acctLabel != "" {
+					headerText = "新邮件 · " + acctLabel
+				}
+				myui.Text(headerText).Style(
+					s.FontSize(11.5),
+					s.FontWeight(s.Medium),
+					s.TextColor(colTextSecondary),
+					s.SingleLine(true),
+				)
+			})
+
+			myui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
+				myui.Text(arrivedAt).Style(
+					s.FontSize(11),
+					s.TextColor(colTextMuted),
+				)
+				myui.Row().Style(
+					s.Width(22),
+					s.Height(22),
+					s.Radius(6),
+					centerBoth,
+					s.Cursor(s.CursorPointer),
+					s.Hover(s.Background(colSubtleBg)),
+					s.Pressed(s.Scale(0.92)),
+					myui.Animate(trTactile),
+				).Tooltip("关闭通知").OnClick(func() {
+					if onDismiss != nil {
+						onDismiss()
+					}
+				}).Children(func() {
+					myui.Icon(icoClose).Style(s.Width(12.5), s.Height(12.5), s.TextColor(colTextMuted))
+				})
+			})
+		})
+
+		// 主体内容行（点击整块直接打开该邮件）：34px 柔和莫兰迪头像 + 发件人粗体 + 主题 + 两行以内摘要
+		myui.Row().Style(
+			s.Width(s.Fill),
+			s.Padding(4, 14, 12, 14),
+			s.Gap(11),
+			s.Align(s.Start),
+			s.Cursor(s.CursorPointer),
+			s.Hover(s.Background(colRowHover)),
+			myui.Animate(trTactile),
+		).OnClick(func() {
+			if onOpen != nil {
+				onOpen(msg)
+			}
+		}).Children(func() {
+			// 34px 莫兰迪磨砂头像
+			myui.Row().Style(
+				s.Width(34),
+				s.Height(34),
+				s.Radius(17),
+				s.NoShrink(true),
+				s.Margin(2, 0, 0, 0),
+				centerBoth,
+				s.Background(avBg),
+				s.BorderWidth(1),
+				s.BorderColor(avBorder),
+			).Children(func() {
+				myui.Text(avatarText).Style(
+					s.FontSize(13),
+					s.FontWeight(s.Semibold),
+					s.TextColor(avFg),
+				)
+			})
+
+			myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
+				// 发件人 + 附件标识
+				myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+					myui.Text(sender).Style(
+						s.FontSize(13),
+						s.FontWeight(s.Bold),
+						s.TextColor(colTextPrimary),
+						s.SingleLine(true),
+					)
+					if msg.HasAttach {
+						myui.Icon(icoPaperclip).Style(
+							s.Width(11.5),
+							s.Height(11.5),
+							s.NoShrink(true),
+							s.TextColor(colTextMuted),
+						)
+					}
+				})
+
+				// 邮件主题
+				myui.Text(subject).Style(
+					s.Width(s.Fill),
+					s.FontSize(12.5),
+					s.FontWeight(s.Medium),
+					s.TextColor(colTextPrimary),
+					s.SingleLine(true),
+				)
+
+				// 两行以内摘要预览
+				if preview != "" {
+					myui.Text(preview).Style(
+						s.Width(s.Fill),
+						s.FontSize(11.8),
+						s.LineHeight(1.45),
+						s.MaxHeight(36),
+						s.Overflow(s.Clip),
+						s.TextColor(colTextSecondary),
+					)
+				}
+			})
+		})
+
+		// 底部快捷操作条：剩余新邮件计数 + 「标为已读」次按钮 + 「查看」品牌蓝主按钮
+		myui.Row().Style(
+			s.Width(s.Fill),
+			s.Padding(8, 12, 9, 14),
+			s.Background(colMetaCardBg),
+			s.BorderWidth(1, 0, 0, 0),
+			s.BorderColor(colBorderSubtle),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.Gap(8),
+		).Children(func() {
+			if ev.ExtraCount > 0 {
+				myui.Row().Style(
+					s.Padding(2, 8),
+					s.Radius(999),
+					s.Background(colAccentSoft),
+					s.Align(s.Center),
+				).Children(func() {
+					myui.Text(fmt.Sprintf("还有 %d 封新邮件", ev.ExtraCount)).Style(
+						s.FontSize(11),
+						s.FontWeight(s.Medium),
+						s.TextColor(colAccentBlue),
+					)
+				})
+			} else {
+				myui.Text("实时推送已送达").Style(
+					s.FontSize(11),
+					s.TextColor(colTextMuted),
+				)
+			}
+
+			myui.Row().Style(s.Align(s.Center), s.Gap(7), s.NoShrink(true)).Children(func() {
+				// 「标为已读」次按钮
+				myui.Row().Style(
+					styleSecondaryBtn,
+					s.Height(26),
+					s.Padding(0, 10),
+					s.Radius(7),
+					s.Gap(4),
+					centerBoth,
+					s.Cursor(s.CursorPointer),
+				).OnClick(func() {
+					if onMarkRead != nil {
+						onMarkRead(msg)
+					}
+				}).Children(func() {
+					myui.Icon(icoCheck).Style(s.Width(12), s.Height(12), s.TextColor(colTextSecondary))
+					myui.Text("标为已读").Style(
+						s.FontSize(11.5),
+						s.FontWeight(s.Medium),
+						s.TextColor(colTextPrimary),
+					)
+				})
+
+				// 「查看」品牌蓝主按钮
+				myui.Row().Style(
+					s.Height(26),
+					s.Padding(0, 12),
+					s.Radius(7),
+					centerBoth,
+					s.Cursor(s.CursorPointer),
+					s.Background(colPrimaryBtnBg),
+					s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colPrimaryBtnShadow}),
+					s.Hover(s.Background(colPrimaryBtnHover)),
+					s.Pressed(s.Scale(0.96)),
+					myui.Animate(trTactile),
+				).OnClick(func() {
+					if onOpen != nil {
+						onOpen(msg)
+					}
+				}).Children(func() {
+					myui.Text("查看").Style(
+						s.FontSize(11.5),
+						s.FontWeight(s.Semibold),
+						s.TextColor(colPrimaryBtnFg),
+					)
+				})
+			})
+		})
+	})
+}
+
+func notifyAccentGradient(pt mail.ProviderType) myui.LinearGradient {
+	switch pt {
+	case mail.ProviderGmail:
+		return myui.LinearGradient{
+			Angle: 90,
+			Oklab: true,
+			Stops: []myui.GradientStop{
+				{Color: s.Hex("#EA4335"), At: 0},
+				{Color: s.Hex("#FBBC05"), At: 0.52},
+				{Color: s.Hex("#3B82F6"), At: 1},
+			},
+		}
+	case mail.Provider163:
+		return myui.LinearGradient{
+			Angle: 90,
+			Oklab: true,
+			Stops: []myui.GradientStop{
+				{Color: s.Hex("#D9232E"), At: 0},
+				{Color: s.Hex("#F97316"), At: 1},
+			},
+		}
+	case mail.ProviderICloud:
+		return myui.LinearGradient{
+			Angle: 90,
+			Oklab: true,
+			Stops: []myui.GradientStop{
+				{Color: s.Hex("#0EA5E9"), At: 0},
+				{Color: s.Hex("#6366F1"), At: 1},
+			},
+		}
+	default:
+		return myui.LinearGradient{
+			Angle: 90,
+			Oklab: true,
+			Stops: []myui.GradientStop{
+				{Color: s.Hex("#2563EB"), At: 0},
+				{Color: s.Hex("#6366F1"), At: 0.55},
+				{Color: s.Hex("#0EA5E9"), At: 1},
+			},
+		}
+	}
+}
+
+func formatNotifyTime(t time.Time) string {
+	if t.IsZero() {
+		return "刚刚"
+	}
+	diff := time.Since(t)
+	if diff >= -time.Minute && diff < 2*time.Minute {
+		return "刚刚"
+	}
+	now := time.Now()
+	if t.Year() == now.Year() && t.YearDay() == now.YearDay() {
+		return t.Format("15:04")
+	}
+	short, _, _ := mail.FormatMessageTimes(t)
+	if short != "" {
+		return short
+	}
+	return t.Format("01/02 15:04")
+}
+
+func formatNotifyPreview(snippet, bodyText string) string {
+	raw := strings.TrimSpace(snippet)
+	if raw == "" {
+		raw = strings.TrimSpace(bodyText)
+	}
+	if raw == "" {
+		return ""
+	}
+	// 规整连续空白与换行为单空格，保证在两行裁切容器内排版清爽
+	collapsed := strings.Join(strings.Fields(raw), " ")
+	runes := []rune(collapsed)
+	if len(runes) > 76 {
+		return string(runes[:76]) + "…"
+	}
+	return collapsed
+}

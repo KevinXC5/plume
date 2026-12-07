@@ -1,0 +1,117 @@
+package ui
+
+import (
+	s "github.com/egoist/mygo/style"
+	myui "github.com/egoist/mygo/ui"
+)
+
+// BuildAppView 构建 Plume 完整三栏原生界面（单次挂载 + 细粒度信号驱动，零空转动画）。
+func BuildAppView(m *MailModel) func() {
+	return func() {
+		c := myui.Current()
+
+		// Toast 事件桥接
+		myui.Watch(m.toastSig.Get, func(ev, prev toastEvent) {
+			if ev.seq == 0 || ev.seq == prev.seq || ev.toast == nil || ev.toast.Title == "" {
+				return
+			}
+			c.AddToast(*ev.toast)
+		})
+
+		// 深浅色主题与 macOS Dock 双图标实时联动
+		myui.Watch(m.darkMode.Get, func(dark, prev bool) {
+			if dark == prev || m.onThemeChange == nil {
+				return
+			}
+			m.onThemeChange(dark)
+		})
+
+		// HTML 邮件内容按需刷新至单例原生 WebView（仅在选中邮件、外观、远程图片策略或纯文本偏好变化时触发一次）
+		type htmlRenderKey struct {
+			id       string
+			dark     bool
+			plain    bool
+			blockImg bool
+			len      int
+		}
+		myui.Watch(func() htmlRenderKey {
+			cur := m.selectedMessage.Get()
+			if cur == nil {
+				return htmlRenderKey{
+					dark:     m.darkMode.Get(),
+					plain:    m.preferPlainText.Get(),
+					blockImg: m.blockRemoteImages.Get(),
+				}
+			}
+			return htmlRenderKey{
+				id:       cur.ID,
+				dark:     m.darkMode.Get(),
+				plain:    m.preferPlainText.Get(),
+				blockImg: m.blockRemoteImages.Get(),
+				len:      len(cur.BodyHTML),
+			}
+		}, func(next, prev htmlRenderKey) {
+			if next == prev || m.onLoadHTML == nil {
+				return
+			}
+			if next.plain || next.len == 0 {
+				return
+			}
+			if cur := m.selectedMessage.Peek(); cur != nil && cur.BodyHTML != "" {
+				m.onLoadHTML(cur.BodyHTML, next.dark)
+			}
+		})
+
+		// 全局快捷键
+		myui.Shortcut(myui.Cmd, myui.KeyK, func() {
+			m.palette.Open.Set(!m.palette.Open.Peek())
+		})
+		myui.Shortcut(myui.Cmd, myui.KeyN, func() {
+			m.OpenCompose("", "", "")
+		})
+		myui.Shortcut(myui.Cmd|myui.Shift, myui.KeyD, func() {
+			m.ToggleDarkMode()
+		})
+		myui.Shortcut(myui.Cmd, myui.KeyR, func() {
+			m.RefreshInbox()
+		})
+		myui.Shortcut(myui.Cmd, myui.KeyComma, func() {
+			m.settingsOpen.Set(!m.settingsOpen.Peek())
+		})
+
+		myui.Themed(func() *myui.Theme {
+			return arcTheme(m.darkMode.Get())
+		}).Style(
+			s.Width(s.Fill),
+			s.Height(s.Fill),
+			s.Background(colMainBg),
+		).Children(func() {
+			myui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+				// 后台签名增量更新下载/就绪横幅（平时高度为 0，仅在下载或就绪时丝滑滑出）
+				renderUpdateTopBanner(m)
+
+				// 三栏可拖拽主工作区（默认 236px | 364px | 自适应，双击分割线复位）
+				myui.Split(m.sidebarWidth, func() {
+					renderSidebar(m)
+				}, func() {
+					myui.Split(m.listWidth, func() {
+						renderEmailListPane(m)
+					}, func() {
+						renderReaderPane(m)
+					}).
+						Gap(0).
+						Reset(364).
+						Limits(myui.SplitLimits{FirstMin: 300, FirstMax: 480, SecondMin: 460}).
+						Style(s.Width(s.Fill), s.Height(s.Fill))
+				}).
+					Gap(0).
+					Reset(236).
+					Limits(myui.SplitLimits{FirstMin: 196, FirstMax: 310, SecondMin: 780}).
+					Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0))
+			})
+
+			// 弹窗、命令面板与定制 Arc Toast
+			renderOverlays(m)
+		})
+	}
+}

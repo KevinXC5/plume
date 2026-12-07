@@ -1,0 +1,1040 @@
+package mail
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/KevinXC5/plume/internal/store"
+)
+
+type cachedAccountData struct {
+	Folders  []Folder  `json:"folders"`
+	Messages []Message `json:"messages"`
+	SyncedAt time.Time `json:"syncedAt"`
+}
+
+// NewMailEvent 描述通过 IMAP IDLE 实时推送检测到的新到达未读邮件事件。
+type NewMailEvent struct {
+	Account  AccountConfig
+	Messages []Message
+}
+
+// inboxWatcher 由支持实时云端推送的 Provider（如 IMAPProvider）实现。
+type inboxWatcher interface {
+	WatchInbox(ctx context.Context, onChange func())
+}
+
+type pushWatcherEntry struct {
+	gen    uint64
+	cancel context.CancelFunc
+}
+
+// Engine 负责管理全部真实邮箱账号、本地秒开缓存、长连接复用池、常用文件夹预同步与 IMAP IDLE 实时推送。
+type Engine struct {
+	mu             sync.RWMutex
+	store          *store.Store
+	accounts       []AccountConfig
+	folders        map[string][]Folder
+	messages       map[string][]Message
+	providers      map[string]Provider
+	lastFolderSync map[string]time.Time // "accountID\x00folderID" -> 上次成功同步时间
+	inFlight       map[string]bool      // "accountID\x00folderID" -> 正在同步中去重
+
+	// 独立推送管理锁（绝不与 mu 嵌套加锁，杜绝死锁并支持动态增删账号启停 IDLE）
+	pushMu       sync.Mutex
+	pushCtx      context.Context
+	pushCancel   context.CancelFunc
+	pushGen      uint64
+	pushWatchers map[string]pushWatcherEntry
+	onNewMail    func(NewMailEvent)
+}
+
+func NewEngine(st *store.Store) (*Engine, error) {
+	e := &Engine{
+		store:          st,
+		folders:        map[string][]Folder{},
+		messages:       map[string][]Message{},
+		providers:      map[string]Provider{},
+		lastFolderSync: map[string]time.Time{},
+		inFlight:       map[string]bool{},
+		pushWatchers:   map[string]pushWatcherEntry{},
+	}
+	if err := e.loadAccounts(); err != nil {
+		return nil, err
+	}
+	e.loadCaches()
+	return e, nil
+}
+
+func (e *Engine) Store() *store.Store { return e.store }
+
+// Close 停止全部实时推送监听并释放所有账号的 IMAP 长连接池。
+func (e *Engine) Close() {
+	e.stopAllWatchers()
+
+	e.mu.Lock()
+	provs := make([]Provider, 0, len(e.providers))
+	for _, p := range e.providers {
+		provs = append(provs, p)
+	}
+	e.providers = map[string]Provider{}
+	e.mu.Unlock()
+
+	for _, p := range provs {
+		if c, ok := p.(interface{ Close() }); ok {
+			c.Close()
+		}
+	}
+}
+
+func (e *Engine) loadAccounts() error {
+	var list []AccountConfig
+	if err := e.store.LoadJSON("accounts.json", &list); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	e.mu.Lock()
+	e.accounts = list
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *Engine) saveAccountsLocked() error {
+	return e.store.SaveJSON("accounts.json", e.accounts)
+}
+
+func (e *Engine) loadCaches() {
+	e.mu.Lock()
+	accounts := append([]AccountConfig(nil), e.accounts...)
+	e.mu.Unlock()
+
+	for _, acct := range accounts {
+		var cached cachedAccountData
+		if err := e.store.LoadJSON(cachePath(acct.ID), &cached); err == nil {
+			e.mu.Lock()
+			e.folders[acct.ID] = cached.Folders
+			e.messages[acct.ID] = cached.Messages
+			e.mu.Unlock()
+		}
+	}
+}
+
+func cachePath(accountID string) string {
+	return filepath.Join("cache", accountID+".json")
+}
+
+func (e *Engine) Accounts() []AccountConfig {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	out := make([]AccountConfig, len(e.accounts))
+	copy(out, e.accounts)
+	return out
+}
+
+func (e *Engine) FoldersFor(accountID string) []Folder {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	src := e.folders[accountID]
+	out := make([]Folder, len(src))
+	copy(out, src)
+	return out
+}
+
+func (e *Engine) AllMessages() []Message {
+	e.mu.RLock()
+	var out []Message
+	for _, list := range e.messages {
+		out = append(out, list...)
+	}
+	e.mu.RUnlock()
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].Date.After(out[j].Date)
+	})
+	return out
+}
+
+// AddIMAPAccount 测试连接通过后保存 Gmail / QQ / 163 / iCloud / 自定义 IMAP 账号与授权码。
+func (e *Engine) AddIMAPAccount(ctx context.Context, cfg AccountConfig, password string) (AccountConfig, error) {
+	cfg.Email = strings.TrimSpace(cfg.Email)
+	if cfg.Email == "" {
+		return AccountConfig{}, errors.New("请填写邮箱地址")
+	}
+	if strings.TrimSpace(password) == "" {
+		return AccountConfig{}, errors.New("请填写授权码或密码")
+	}
+	ApplyPreset(&cfg)
+	if cfg.IMAPHost == "" {
+		return AccountConfig{}, errors.New("请填写 IMAP 服务器地址")
+	}
+
+	if cfg.ID == "" {
+		cfg.ID = fmt.Sprintf("%s-%d", cfg.Provider, time.Now().UnixNano())
+	}
+	if cfg.CreatedAt.IsZero() {
+		cfg.CreatedAt = time.Now()
+	}
+
+	sec := AccountSecrets{Password: password}
+	prov := NewIMAPProvider(cfg, sec)
+	if err := prov.TestConnection(ctx); err != nil {
+		prov.Close()
+		return AccountConfig{}, err
+	}
+
+	e.mu.Lock()
+	if len(e.accounts) == 0 {
+		cfg.IsDefault = true
+	}
+	replaced := false
+	for i, a := range e.accounts {
+		if strings.EqualFold(a.Email, cfg.Email) && a.Provider == cfg.Provider {
+			cfg.ID = a.ID
+			e.accounts[i] = cfg
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		e.accounts = append(e.accounts, cfg)
+	}
+	if err := e.saveSecret(cfg.ID, sec); err != nil {
+		e.mu.Unlock()
+		prov.Close()
+		return AccountConfig{}, fmt.Errorf("保存授权码失败: %w", err)
+	}
+	if err := e.saveAccountsLocked(); err != nil {
+		e.mu.Unlock()
+		prov.Close()
+		return AccountConfig{}, fmt.Errorf("保存账号配置失败: %w", err)
+	}
+	var oldProv Provider
+	if old, ok := e.providers[cfg.ID]; ok {
+		oldProv = old
+	}
+	e.providers[cfg.ID] = prov
+	e.mu.Unlock()
+
+	if oldProv != nil {
+		if c, cok := oldProv.(interface{ Close() }); cok {
+			c.Close()
+		}
+	}
+	// 若实时推送已启动，为新增/更新的账号自动开启或重启 IDLE 监听
+	e.ensureAccountWatcher(cfg)
+	return cfg, nil
+}
+
+// UpdateAccount 更新已有邮箱账号的配置（显示名、标签、标识颜色、默认发件、服务器参数及可选新授权码）。
+// 当 newPassword 为空时自动沿用系统钥匙串中已保存的原授权码；修改服务器参数或新授权码时会先验证连通性。
+func (e *Engine) UpdateAccount(ctx context.Context, cfg AccountConfig, newPassword string) (AccountConfig, error) {
+	cfg.Email = strings.TrimSpace(cfg.Email)
+	if cfg.ID == "" {
+		return AccountConfig{}, errors.New("缺少账号标识")
+	}
+	if cfg.Email == "" {
+		return AccountConfig{}, errors.New("请填写邮箱地址")
+	}
+	ApplyPreset(&cfg)
+	if cfg.IMAPHost == "" {
+		return AccountConfig{}, errors.New("请填写 IMAP 服务器地址")
+	}
+
+	e.mu.RLock()
+	var prev AccountConfig
+	found := false
+	for _, a := range e.accounts {
+		if a.ID == cfg.ID {
+			prev = a
+			found = true
+			break
+		}
+	}
+	e.mu.RUnlock()
+	if !found {
+		return AccountConfig{}, errors.New("账号不存在")
+	}
+
+	cfg.CreatedAt = prev.CreatedAt
+	cfg.LastSyncAt = prev.LastSyncAt
+
+	sec, err := e.loadSecret(cfg.ID)
+	if err != nil {
+		sec = AccountSecrets{}
+	}
+	passwordChanged := strings.TrimSpace(newPassword) != ""
+	if passwordChanged {
+		sec.Password = strings.TrimSpace(newPassword)
+	}
+	if strings.TrimSpace(sec.Password) == "" {
+		return AccountConfig{}, errors.New("请输入授权码或密码")
+	}
+
+	connChanged := passwordChanged ||
+		!strings.EqualFold(prev.Email, cfg.Email) ||
+		!strings.EqualFold(prev.Username, cfg.Username) ||
+		!strings.EqualFold(prev.IMAPHost, cfg.IMAPHost) ||
+		prev.IMAPPort != cfg.IMAPPort ||
+		!strings.EqualFold(prev.IMAPTLS, cfg.IMAPTLS) ||
+		!strings.EqualFold(prev.SMTPHost, cfg.SMTPHost) ||
+		prev.SMTPPort != cfg.SMTPPort ||
+		!strings.EqualFold(prev.SMTPTLS, cfg.SMTPTLS)
+
+	var newProv Provider
+	if connChanged {
+		prov := NewIMAPProvider(cfg, sec)
+		if err := prov.TestConnection(ctx); err != nil {
+			prov.Close()
+			return AccountConfig{}, err
+		}
+		newProv = prov
+	}
+
+	e.mu.Lock()
+	for i := range e.accounts {
+		if cfg.IsDefault && e.accounts[i].ID != cfg.ID {
+			e.accounts[i].IsDefault = false
+		}
+		if e.accounts[i].ID == cfg.ID {
+			e.accounts[i] = cfg
+		}
+	}
+	if passwordChanged {
+		if err := e.saveSecret(cfg.ID, sec); err != nil {
+			e.mu.Unlock()
+			if c, ok := newProv.(interface{ Close() }); ok {
+				c.Close()
+			}
+			return AccountConfig{}, fmt.Errorf("保存授权码失败: %w", err)
+		}
+	}
+	if err := e.saveAccountsLocked(); err != nil {
+		e.mu.Unlock()
+		if c, ok := newProv.(interface{ Close() }); ok {
+			c.Close()
+		}
+		return AccountConfig{}, fmt.Errorf("保存账号配置失败: %w", err)
+	}
+	// 同步刷新本地缓存消息中的账号标签与色值
+	if msgs, ok := e.messages[cfg.ID]; ok {
+		for i := range msgs {
+			msgs[i].AccountLabel = cfg.Label
+			msgs[i].AccountColorHex = cfg.ColorHex
+		}
+		e.messages[cfg.ID] = msgs
+	}
+	var oldProv Provider
+	if newProv != nil {
+		if old, ok := e.providers[cfg.ID]; ok {
+			oldProv = old
+		}
+		e.providers[cfg.ID] = newProv
+	}
+	e.mu.Unlock()
+
+	if oldProv != nil {
+		if c, cok := oldProv.(interface{ Close() }); cok {
+			c.Close()
+		}
+	}
+	if connChanged {
+		e.ensureAccountWatcher(cfg)
+	}
+	return cfg, nil
+}
+
+// TestAccountConnection 使用当前表单参数（未输入新密码则沿用原密码）测试账号连通性。
+func (e *Engine) TestAccountConnection(ctx context.Context, cfg AccountConfig, newPassword string) error {
+	ApplyPreset(&cfg)
+	pw := strings.TrimSpace(newPassword)
+	if pw == "" && cfg.ID != "" {
+		if sec, err := e.loadSecret(cfg.ID); err == nil {
+			pw = strings.TrimSpace(sec.Password)
+		}
+	}
+	if pw == "" {
+		return errors.New("请填写授权码或密码")
+	}
+	prov := NewIMAPProvider(cfg, AccountSecrets{Password: pw})
+	defer prov.Close()
+	return prov.TestConnection(ctx)
+}
+
+func (e *Engine) RemoveAccount(accountID string) error {
+	// 先立即停止对应账号的实时推送 goroutine，杜绝泄露
+	e.stopAccountWatcher(accountID)
+
+	e.mu.Lock()
+	next := make([]AccountConfig, 0, len(e.accounts))
+	for _, a := range e.accounts {
+		if a.ID != accountID {
+			next = append(next, a)
+		}
+	}
+	if len(next) > 0 {
+		hasDefault := false
+		for _, a := range next {
+			if a.IsDefault {
+				hasDefault = true
+				break
+			}
+		}
+		if !hasDefault {
+			next[0].IsDefault = true
+		}
+	}
+	e.accounts = next
+	delete(e.folders, accountID)
+	delete(e.messages, accountID)
+	oldProv := e.providers[accountID]
+	delete(e.providers, accountID)
+	err := e.saveAccountsLocked()
+	e.mu.Unlock()
+
+	if oldProv != nil {
+		if c, ok := oldProv.(interface{ Close() }); ok {
+			c.Close()
+		}
+	}
+	_ = e.store.DeleteSecret("acct:" + accountID)
+	_ = e.store.DeleteFile(cachePath(accountID))
+	return err
+}
+
+func (e *Engine) saveSecret(accountID string, sec AccountSecrets) error {
+	raw, err := json.Marshal(sec)
+	if err != nil {
+		return err
+	}
+	return e.store.SetSecret("acct:"+accountID, raw)
+}
+
+func (e *Engine) loadSecret(accountID string) (AccountSecrets, error) {
+	raw, err := e.store.GetSecret("acct:" + accountID)
+	if err != nil {
+		return AccountSecrets{}, err
+	}
+	var sec AccountSecrets
+	if err := json.Unmarshal(raw, &sec); err != nil {
+		return AccountSecrets{}, err
+	}
+	return sec, nil
+}
+
+func (e *Engine) providerFor(accountID string) (Provider, AccountConfig, error) {
+	e.mu.RLock()
+	var acct AccountConfig
+	found := false
+	for _, a := range e.accounts {
+		if a.ID == accountID {
+			acct = a
+			found = true
+			break
+		}
+	}
+	prov := e.providers[accountID]
+	e.mu.RUnlock()
+
+	if !found {
+		return nil, AccountConfig{}, fmt.Errorf("未找到账号 %s", accountID)
+	}
+	if prov != nil {
+		return prov, acct, nil
+	}
+
+	sec, err := e.loadSecret(accountID)
+	if err != nil {
+		return nil, acct, fmt.Errorf("读取账号凭据失败: %w", err)
+	}
+	prov = NewIMAPProvider(acct, sec)
+	e.mu.Lock()
+	if existing := e.providers[accountID]; existing != nil {
+		e.mu.Unlock()
+		return existing, acct, nil
+	}
+	e.providers[accountID] = prov
+	e.mu.Unlock()
+	return prov, acct, nil
+}
+
+// RecentlySyncedFolder 检查某文件夹是否在指定冷却窗口内刚同步过，避免用户快速连点重复打扰远端。
+func (e *Engine) RecentlySyncedFolder(accountID, folderID string, within time.Duration) bool {
+	if folderID == "" {
+		folderID = "INBOX"
+	}
+	key := accountID + "\x00" + folderID
+	e.mu.RLock()
+	last := e.lastFolderSync[key]
+	busy := e.inFlight[key]
+	e.mu.RUnlock()
+	return busy || (!last.IsZero() && time.Since(last) < within)
+}
+
+// SyncAccount 同步单个账号的指定文件夹（默认 INBOX），按文件夹维度局部更新缓存，绝不擦除其他已预同步文件夹。
+func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOptions) (*SyncResult, error) {
+	targetBox := strings.TrimSpace(opts.FolderID)
+	if targetBox == "" {
+		targetBox = "INBOX"
+	}
+	flightKey := accountID + "\x00" + targetBox
+	if opts.Query == "" {
+		e.mu.Lock()
+		if e.inFlight[flightKey] {
+			e.mu.Unlock()
+			return nil, nil
+		}
+		e.inFlight[flightKey] = true
+		e.mu.Unlock()
+		defer func() {
+			e.mu.Lock()
+			delete(e.inFlight, flightKey)
+			e.mu.Unlock()
+		}()
+	}
+
+	prov, acct, err := e.providerFor(accountID)
+	if err != nil {
+		e.recordAccountError(accountID, err.Error())
+		return nil, err
+	}
+	log.Printf("[mail] 开始同步账号 %s (%s) folder=%q query=%q", acct.Email, acct.Provider, targetBox, opts.Query)
+	res, err := prov.Sync(ctx, opts)
+	if err != nil {
+		log.Printf("[mail] 同步账号 %s (%s) 失败: %v", acct.Email, targetBox, err)
+		e.recordAccountError(accountID, err.Error())
+		return nil, err
+	}
+
+	e.mu.Lock()
+	if len(res.Folders) > 0 {
+		e.folders[accountID] = res.Folders
+	}
+	if opts.Query == "" {
+		e.messages[accountID] = replaceFolderMessages(e.messages[accountID], targetBox, res.Messages)
+		e.lastFolderSync[flightKey] = res.SyncedAt
+	}
+	for i := range e.accounts {
+		if e.accounts[i].ID == accountID {
+			e.accounts[i].LastSyncAt = res.SyncedAt
+			e.accounts[i].LastError = ""
+		}
+	}
+	_ = e.saveAccountsLocked()
+	cached := cachedAccountData{
+		Folders:  e.folders[accountID],
+		Messages: e.messages[accountID],
+		SyncedAt: res.SyncedAt,
+	}
+	e.mu.Unlock()
+
+	if opts.Query == "" {
+		_ = e.store.SaveJSON(cachePath(accountID), cached)
+	}
+	log.Printf("[mail] 同步账号 %s (%s) 完成: %d 封邮件, %d 个文件夹", acct.Email, targetBox, len(res.Messages), len(res.Folders))
+	return res, nil
+}
+
+// PresyncCommonFolders 复用同一条 IMAP 长连接，在后台静默顺序预拉取常用文件夹
+//（红旗邮件、已发送、草稿箱、所有邮件、已删除及前几个自定义标签），确保切文件夹 0ms 瞬出邮件。
+func (e *Engine) PresyncCommonFolders(ctx context.Context, accountID string, onFolderDone func()) {
+	folders := e.FoldersFor(accountID)
+	if len(folders) == 0 {
+		return
+	}
+
+	// 按优先级选出要预热的常用目录（跳过 INBOX，INBOX 已优先拉取完；跳过垃圾邮件节省流量）
+	var targets []Folder
+	customAdded := 0
+	for _, f := range folders {
+		if f.Role == RoleInbox || f.Role == RoleSpam {
+			continue
+		}
+		if f.Role == RoleCustom {
+			if customAdded >= 4 {
+				continue
+			}
+			customAdded++
+		}
+		targets = append(targets, f)
+	}
+
+	for _, f := range targets {
+		if ctx.Err() != nil {
+			return
+		}
+		if e.RecentlySyncedFolder(accountID, f.ID, 2*time.Minute) {
+			continue
+		}
+		fCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		_, err := e.SyncAccount(fCtx, accountID, SyncOptions{
+			FolderID:   f.ID,
+			MaxResults: 18,
+		})
+		cancel()
+		if err == nil && onFolderDone != nil {
+			onFolderDone()
+		}
+	}
+}
+
+// SyncAll 同步全部已连接账号的收件箱。
+func (e *Engine) SyncAll(ctx context.Context) (syncedCount int, firstErr error) {
+	accounts := e.Accounts()
+	if len(accounts) == 0 {
+		return 0, nil
+	}
+	var (
+		wg sync.WaitGroup
+		mu sync.Mutex
+	)
+	for _, a := range accounts {
+		acctID := a.ID
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := e.SyncAccount(ctx, acctID, SyncOptions{FolderID: "INBOX", MaxResults: 32})
+			mu.Lock()
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+			} else {
+				syncedCount++
+			}
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	return syncedCount, firstErr
+}
+
+func (e *Engine) recordAccountError(accountID, msg string) {
+	e.mu.Lock()
+	for i := range e.accounts {
+		if e.accounts[i].ID == accountID {
+			e.accounts[i].LastError = msg
+		}
+	}
+	e.mu.Unlock()
+}
+
+// replaceFolderMessages 仅替换指定文件夹的旧缓存并保留其余文件夹的全部已缓存邮件。
+func replaceFolderMessages(existing []Message, folderID string, incoming []Message) []Message {
+	out := make([]Message, 0, len(existing)+len(incoming))
+	for _, m := range existing {
+		if slices.Contains(m.FolderIDs, folderID) {
+			continue
+		}
+		out = append(out, m)
+	}
+	out = append(out, incoming...)
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].Date.After(out[j].Date)
+	})
+	return out
+}
+
+func mergeMessages(existing, incoming []Message) []Message {
+	byID := make(map[string]Message, len(existing)+len(incoming))
+	for _, m := range existing {
+		byID[m.ID] = m
+	}
+	for _, m := range incoming {
+		byID[m.ID] = m
+	}
+	out := make([]Message, 0, len(byID))
+	for _, m := range byID {
+		out = append(out, m)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].Date.After(out[j].Date)
+	})
+	return out
+}
+
+func (e *Engine) SetRead(ctx context.Context, accountID, remoteID string, read bool) error {
+	prov, _, err := e.providerFor(accountID)
+	if err != nil {
+		return err
+	}
+	if err := prov.SetRead(ctx, remoteID, read); err != nil {
+		return err
+	}
+	e.updateCachedMessage(accountID, remoteID, func(m *Message) bool {
+		m.Unread = !read
+		return true
+	})
+	return nil
+}
+
+func (e *Engine) SetStarred(ctx context.Context, accountID, remoteID string, starred bool) error {
+	prov, _, err := e.providerFor(accountID)
+	if err != nil {
+		return err
+	}
+	if err := prov.SetStarred(ctx, remoteID, starred); err != nil {
+		return err
+	}
+	e.updateCachedMessage(accountID, remoteID, func(m *Message) bool {
+		m.Starred = starred
+		return true
+	})
+	return nil
+}
+
+func (e *Engine) Archive(ctx context.Context, accountID, remoteID string) error {
+	prov, _, err := e.providerFor(accountID)
+	if err != nil {
+		return err
+	}
+	if err := prov.Archive(ctx, remoteID); err != nil {
+		return err
+	}
+	e.updateCachedMessage(accountID, remoteID, func(m *Message) bool {
+		m.Archived = true
+		return true
+	})
+	return nil
+}
+
+func (e *Engine) Unarchive(ctx context.Context, accountID, remoteID string) error {
+	prov, _, err := e.providerFor(accountID)
+	if err != nil {
+		return err
+	}
+	if err := prov.Unarchive(ctx, remoteID); err != nil {
+		return err
+	}
+	e.updateCachedMessage(accountID, remoteID, func(m *Message) bool {
+		m.Archived = false
+		return true
+	})
+	return nil
+}
+
+func (e *Engine) Trash(ctx context.Context, accountID, remoteID string) error {
+	prov, _, err := e.providerFor(accountID)
+	if err != nil {
+		return err
+	}
+	if err := prov.Trash(ctx, remoteID); err != nil {
+		return err
+	}
+	e.updateCachedMessage(accountID, remoteID, func(m *Message) bool {
+		// 若原邮件已在废纸篓中，说明本次已在云端彻底删除，从本地缓存直接移除。
+		if m.Deleted || m.FolderRole == RoleTrash {
+			return false
+		}
+		m.Deleted = true
+		m.FolderRole = RoleTrash
+		return true
+	})
+	return nil
+}
+
+func (e *Engine) Untrash(ctx context.Context, accountID, remoteID string) error {
+	prov, _, err := e.providerFor(accountID)
+	if err != nil {
+		return err
+	}
+	if err := prov.Untrash(ctx, remoteID); err != nil {
+		return err
+	}
+	e.updateCachedMessage(accountID, remoteID, func(m *Message) bool {
+		m.Deleted = false
+		if m.FolderRole == RoleTrash {
+			m.FolderRole = RoleInbox
+		}
+		return true
+	})
+	return nil
+}
+
+// updateCachedMessage 在远端状态变更成功后同步更新内存与本地磁盘缓存，确保云端与本地双向一致。
+// mutate 返回 false 时表示将该邮件从缓存中彻底移除（例如从废纸篓永久删除）。
+func (e *Engine) updateCachedMessage(accountID, remoteID string, mutate func(*Message) bool) {
+	e.mu.Lock()
+	list := e.messages[accountID]
+	changed := false
+	next := make([]Message, 0, len(list))
+	for _, m := range list {
+		if m.RemoteID == remoteID {
+			changed = true
+			if mutate(&m) {
+				next = append(next, m)
+			}
+			continue
+		}
+		next = append(next, m)
+	}
+	if !changed {
+		e.mu.Unlock()
+		return
+	}
+	e.messages[accountID] = next
+	cached := cachedAccountData{
+		Folders:  e.folders[accountID],
+		Messages: next,
+		SyncedAt: time.Now(),
+	}
+	e.mu.Unlock()
+
+	_ = e.store.SaveJSON(cachePath(accountID), cached)
+}
+
+// SetOnNewMail 注册新邮件实时到达回调，由 IMAP IDLE 推送触发后在后台 goroutine 中调用。
+func (e *Engine) SetOnNewMail(fn func(NewMailEvent)) {
+	e.pushMu.Lock()
+	e.onNewMail = fn
+	e.pushMu.Unlock()
+}
+
+// StartRealtimePush 为全部已连接真实账号启动 IMAP IDLE 实时云端推送监听。
+// 重复调用会自动优雅关闭旧的监听集合后再拉起新集合；退出 ctx 取消时自动清理全部 goroutine。
+func (e *Engine) StartRealtimePush(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	e.stopAllWatchers()
+
+	pushCtx, pushCancel := context.WithCancel(ctx)
+	e.pushMu.Lock()
+	e.pushCtx = pushCtx
+	e.pushCancel = pushCancel
+	e.pushWatchers = map[string]pushWatcherEntry{}
+	e.pushMu.Unlock()
+
+	for _, acct := range e.Accounts() {
+		e.ensureAccountWatcher(acct)
+	}
+}
+
+func (e *Engine) ensureAccountWatcher(acct AccountConfig) {
+	if acct.ID == "" || acct.Provider == ProviderDemo {
+		return
+	}
+
+	e.pushMu.Lock()
+	baseCtx := e.pushCtx
+	if baseCtx == nil || baseCtx.Err() != nil {
+		e.pushMu.Unlock()
+		return
+	}
+	if old, ok := e.pushWatchers[acct.ID]; ok {
+		old.cancel()
+		delete(e.pushWatchers, acct.ID)
+	}
+	e.pushGen++
+	gen := e.pushGen
+	wCtx, wCancel := context.WithCancel(baseCtx)
+	e.pushWatchers[acct.ID] = pushWatcherEntry{gen: gen, cancel: wCancel}
+	e.pushMu.Unlock()
+
+	acctID := acct.ID
+	go func() {
+		defer func() {
+			wCancel()
+			e.pushMu.Lock()
+			if cur, ok := e.pushWatchers[acctID]; ok && cur.gen == gen {
+				delete(e.pushWatchers, acctID)
+			}
+			e.pushMu.Unlock()
+		}()
+
+		prov, _, err := e.providerFor(acctID)
+		if err != nil {
+			log.Printf("[imap-idle] 账号 %s 初始化推送连接失败: %v", acct.Email, err)
+			return
+		}
+		watcher, ok := prov.(inboxWatcher)
+		if !ok {
+			return
+		}
+		watcher.WatchInbox(wCtx, func() {
+			e.handleRealtimeInboxChange(wCtx, acctID)
+		})
+	}()
+}
+
+func (e *Engine) stopAccountWatcher(accountID string) {
+	e.pushMu.Lock()
+	entry, ok := e.pushWatchers[accountID]
+	if ok {
+		delete(e.pushWatchers, accountID)
+	}
+	e.pushMu.Unlock()
+	if ok && entry.cancel != nil {
+		entry.cancel()
+	}
+}
+
+func (e *Engine) stopAllWatchers() {
+	e.pushMu.Lock()
+	oldCancel := e.pushCancel
+	watchers := e.pushWatchers
+	e.pushCancel = nil
+	e.pushCtx = nil
+	e.pushWatchers = map[string]pushWatcherEntry{}
+	e.pushMu.Unlock()
+
+	for _, entry := range watchers {
+		if entry.cancel != nil {
+			entry.cancel()
+		}
+	}
+	if oldCancel != nil {
+		oldCancel()
+	}
+}
+
+// handleRealtimeInboxChange 响应某个账号的 IMAP IDLE 变更推送：
+// 1. 快照同步前本地已知的 RemoteID 集合；
+// 2. 立即对 INBOX 执行增量同步（MaxResults=24，同时顺带刷新云端最新文件夹列表）；
+// 3. 比对同步前后 RemoteID 差集，筛选出真正新到达的未读邮件并通过 onNewMail 回调通知上层。
+func (e *Engine) handleRealtimeInboxChange(ctx context.Context, accountID string) {
+	if ctx.Err() != nil {
+		return
+	}
+
+	beforeRemoteIDs := e.snapshotRemoteIDs(accountID)
+
+	var (
+		res *SyncResult
+		err error
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		syncCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		res, err = e.SyncAccount(syncCtx, accountID, SyncOptions{
+			FolderID:   "INBOX",
+			MaxResults: 24,
+		})
+		cancel()
+		if err != nil {
+			log.Printf("[imap-idle] 推送触发增量同步失败 (%s): %v", accountID, err)
+			return
+		}
+		if res != nil {
+			break
+		}
+		// 若恰好撞上同文件夹正在同步（inFlight 去重返回 nil），稍等后补拉一次确保不漏新信
+		if !sleepWithContext(ctx, 600*time.Millisecond) {
+			return
+		}
+	}
+	if res == nil {
+		return
+	}
+
+	coldStart := len(beforeRemoteIDs) == 0
+	newUnread := make([]Message, 0)
+	for _, m := range res.Messages {
+		if !m.Unread || m.Deleted || m.Archived {
+			continue
+		}
+		if _, existed := beforeRemoteIDs[m.RemoteID]; existed {
+			continue
+		}
+		if coldStart && time.Since(m.Date) > 15*time.Minute {
+			continue
+		}
+		newUnread = append(newUnread, m)
+	}
+	if len(newUnread) == 0 {
+		return
+	}
+
+	sort.SliceStable(newUnread, func(i, j int) bool {
+		return newUnread[i].Date.After(newUnread[j].Date)
+	})
+
+	acct, ok := e.accountByID(accountID)
+	if !ok {
+		return
+	}
+	e.pushMu.Lock()
+	cb := e.onNewMail
+	e.pushMu.Unlock()
+	if cb != nil {
+		cb(NewMailEvent{
+			Account:  acct,
+			Messages: newUnread,
+		})
+	}
+}
+
+func (e *Engine) snapshotRemoteIDs(accountID string) map[string]struct{} {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	list := e.messages[accountID]
+	out := make(map[string]struct{}, len(list))
+	for _, m := range list {
+		if m.RemoteID != "" {
+			out[m.RemoteID] = struct{}{}
+		}
+	}
+	return out
+}
+
+func (e *Engine) accountByID(accountID string) (AccountConfig, bool) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	for _, a := range e.accounts {
+		if a.ID == accountID {
+			return a, true
+		}
+	}
+	return AccountConfig{}, false
+}
+
+func (e *Engine) Send(ctx context.Context, req SendRequest) (*Message, error) {
+	prov, _, err := e.providerFor(req.AccountID)
+	if err != nil {
+		return nil, err
+	}
+	msg, err := prov.Send(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if msg != nil {
+		e.mu.Lock()
+		e.messages[req.AccountID] = mergeMessages(e.messages[req.AccountID], []Message{*msg})
+		e.mu.Unlock()
+	}
+	return msg, nil
+}
+
+func (e *Engine) SaveDraft(ctx context.Context, req SendRequest) (*Message, error) {
+	prov, _, err := e.providerFor(req.AccountID)
+	if err != nil {
+		return nil, err
+	}
+	msg, err := prov.SaveDraft(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if msg != nil {
+		e.mu.Lock()
+		e.messages[req.AccountID] = mergeMessages(e.messages[req.AccountID], []Message{*msg})
+		e.mu.Unlock()
+	}
+	return msg, nil
+}
+
+func (e *Engine) DownloadAttachment(ctx context.Context, accountID, remoteID, attachmentID string) ([]byte, error) {
+	prov, _, err := e.providerFor(accountID)
+	if err != nil {
+		return nil, err
+	}
+	return prov.DownloadAttachment(ctx, remoteID, attachmentID)
+}

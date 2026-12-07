@@ -1,0 +1,460 @@
+package ui
+
+import (
+	"slices"
+	"strings"
+
+	s "github.com/egoist/mygo/style"
+	myui "github.com/egoist/mygo/ui"
+
+	"github.com/KevinXC5/plume/internal/mail"
+)
+
+type segTab struct {
+	id    string
+	label string
+}
+
+func renderEmailListPane(m *MailModel) {
+	segTabs := myui.NewMemoFunc(func() []segTab {
+		tabs := []segTab{{id: "", label: "全部"}}
+		for _, a := range m.accounts.Get() {
+			lbl := a.Label
+			if lbl == "" {
+				lbl = a.DisplayName
+			}
+			tabs = append(tabs, segTab{id: a.ID, label: lbl})
+			if len(tabs) >= 6 {
+				break
+			}
+		}
+		return tabs
+	}, slices.Equal)
+
+	myui.Column().Style(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.Background(colMainBg),
+		s.BorderWidth(0, 1, 0, 0),
+		s.BorderColor(colBorder),
+	).Children(func() {
+		// 顶部标题栏（可拖动窗口）
+		myui.Row().Style(
+			s.Width(s.Fill),
+			s.Height(50),
+			s.Padding(8, 14, 4, 14),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+		).DragWindow().Children(func() {
+			sortTrigger := myui.Row().Style(
+				s.Padding(4, 6),
+				s.Radius(7),
+				s.Align(s.Center),
+				s.Gap(4),
+				s.Cursor(s.CursorPointer),
+				s.Hover(s.Background(colSubtleBg)),
+				s.Pressed(s.Scale(0.97)),
+				myui.Animate(trTactile),
+			).OnClick(func() {
+				m.sortMenuOpen.Set(!m.sortMenuOpen.Peek())
+			}).Children(func() {
+				myui.Text(m.currentPaneTitle).Style(
+					s.FontSize(15),
+					s.FontWeight(s.Bold),
+					s.TextColor(colTextPrimary),
+				)
+				myui.Icon(icoChevronDown).Style(s.Width(13), s.Height(13), s.TextColor(colTextMuted))
+			})
+
+			myui.Popover(sortTrigger, m.sortMenuOpen, func(panel myui.Element) {
+				styleArcPopover(panel, 160)
+				renderCheckPopoverItem("最新优先", func() bool { return m.sortMode.Get() == "newest" }, func() {
+					m.sortMode.Set("newest")
+					m.sortMenuOpen.Set(false)
+				})
+				renderCheckPopoverItem("最早优先", func() bool { return m.sortMode.Get() == "oldest" }, func() {
+					m.sortMode.Set("oldest")
+					m.sortMenuOpen.Set(false)
+				})
+				renderCheckPopoverItem("未读置顶", func() bool { return m.sortMode.Get() == "unread" }, func() {
+					m.sortMode.Set("unread")
+					m.sortMenuOpen.Set(false)
+				})
+			})
+
+			myui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+				myui.Row().Style(
+					styleSecondaryBtn,
+					s.Width(30),
+					s.Height(28),
+					centerBoth,
+				).Tooltip("全部设为已读").OnClick(func() {
+					m.MarkAllCurrentRead()
+				}).Children(func() {
+					myui.Icon(icoCheckDouble).Style(
+						s.Width(14),
+						s.Height(14),
+						s.TextColor(colTextSecondary),
+					)
+				})
+
+				filterBtn := myui.Box().Style(
+					styleSecondaryBtn,
+					s.Width(30),
+					s.Height(28),
+				).Tooltip("筛选条件").OnClick(func() {
+					m.filterMenuOpen.Set(!m.filterMenuOpen.Peek())
+				}).Children(func() {
+					myui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), centerBoth).Children(func() {
+						myui.Icon(icoSliders).Style(
+							s.Width(13.5),
+							s.Height(13.5),
+							s.TextColor(func() s.Color {
+								if m.activeFilterN.Get() > 0 {
+									return colAccentBlue
+								}
+								return colTextSecondary
+							}),
+						)
+					})
+					hasFilters := myui.NewMemo(func() bool { return m.activeFilterN.Get() > 0 })
+					myui.Show(hasFilters, func() {
+						myui.Box().Style(
+							s.Position(s.Absolute),
+							s.Top(3), s.Right(3),
+							s.Width(6), s.Height(6),
+							s.Radius(3),
+							s.Background(colAccentBlue),
+						)
+					})
+				})
+
+				myui.Popover(filterBtn, m.filterMenuOpen, func(panel myui.Element) {
+					styleArcPopover(panel, 176)
+					renderCheckPopoverItem("仅看未读邮件", m.filterOnlyUnread.Get, func() {
+						m.filterOnlyUnread.Set(!m.filterOnlyUnread.Peek())
+						m.ensureSelectionVisible()
+					})
+					renderCheckPopoverItem("仅看含附件", m.filterOnlyAttach.Get, func() {
+						m.filterOnlyAttach.Set(!m.filterOnlyAttach.Peek())
+						m.ensureSelectionVisible()
+					})
+					renderCheckPopoverItem("仅看红旗标星", m.filterOnlyStar.Get, func() {
+						m.filterOnlyStar.Set(!m.filterOnlyStar.Peek())
+						m.ensureSelectionVisible()
+					})
+					myui.Show(func() bool { return m.activeFilterN.Get() > 0 }, func() {
+						myui.Column().Style(s.Width(s.Fill)).Children(func() {
+							myui.Box().Style(s.Width(s.Fill), s.Height(1), s.Margin(4, 0), s.Background(colBorderSubtle))
+							renderPopoverItem(icoClose, "清除所有筛选", "", func() {
+								m.filterOnlyUnread.Set(false)
+								m.filterOnlyAttach.Set(false)
+								m.filterOnlyStar.Set(false)
+								m.filterMenuOpen.Set(false)
+							})
+						})
+					})
+				})
+			})
+		})
+
+		// 搜索输入框（本地实时过滤 + 回车触发远端 Gmail 全文搜索）
+		myui.Row().Style(
+			s.Width(s.Fill),
+			s.Padding(4, 14, 8, 14),
+		).Children(func() {
+			myui.Row().Style(
+				s.Width(s.Fill),
+				s.Height(34),
+				s.Padding(0, 10),
+				s.Radius(9),
+				s.Background(colMetaCardBg),
+				s.BorderWidth(1),
+				s.BorderColor(colBorder),
+				s.Align(s.Center),
+				s.Gap(8),
+			).Children(func() {
+				myui.Icon(icoSearch).Style(s.Width(13.5), s.Height(13.5), s.TextColor(colTextMuted))
+				myui.TextInputBase(m.searchQuery).
+					Placeholder("搜索邮件").
+					OnSubmit(func() {
+						m.SearchRemote()
+					}).
+					Style(
+						s.Grow(1),
+						s.MinWidth(0),
+						s.FontSize(13),
+						s.TextColor(colTextPrimary),
+						s.Background(s.Transparent),
+					)
+			})
+		})
+
+		// 同心圆角账号分段控制器（仅在全局快捷视图且存在多个账号时显示，避免单账号或具体邮箱目录冗余占位）
+		showSegTabs := myui.NewMemo(func() bool {
+			return m.activeScope.Get() == ScopeQuick && len(m.accounts.Get()) > 1
+		})
+		myui.Show(showSegTabs, func() {
+			myui.Row().Style(
+				s.Width(s.Fill),
+				s.Padding(2, 14, 10, 14),
+			).Children(func() {
+				myui.Row().Style(
+					s.Width(s.Fill),
+					s.Height(32),
+					s.Padding(3),
+					s.Radius(10),
+					s.Background(colSegTrack),
+					s.Gap(2),
+				).Children(func() {
+					myui.For(segTabs, func(t segTab) string { return t.id }, func(seg segTab) {
+						isActive := myui.NewMemo(func() bool {
+							return m.activeAccountID.Get() == seg.id
+						})
+						myui.Box().Label("筛选账号：" + seg.label).Style(
+							s.Grow(1),
+							s.Height(s.Fill),
+							s.Radius(7),
+							s.Cursor(s.CursorPointer),
+							s.Pressed(s.Scale(0.97)),
+							myui.Animate(trTactile),
+						).OnClick(func() {
+							m.SelectAccount(seg.id)
+						}).Children(func() {
+							myui.Show(isActive, func() {
+								myui.Box().Style(
+									s.Position(s.Absolute),
+									s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
+									s.Radius(7),
+									s.Background(colSegThumb),
+									s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}),
+									myui.Animate(trSegThumb),
+								)
+							})
+							myui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), centerBoth).Children(func() {
+								myui.Text(seg.label).Style(
+									s.FontSize(12.5),
+									s.FontWeight(func() s.Weight {
+										if isActive.Get() {
+											return s.Medium
+										}
+										return s.Regular
+									}),
+									s.TextColor(func() s.Color {
+										if isActive.Get() {
+											return colTextPrimary
+										}
+										return colTextSecondary
+									}),
+									s.SingleLine(true),
+								)
+							})
+						})
+					})
+				})
+			})
+		})
+
+		// 邮件列表（ForStore 细粒度按行更新，零全量重建）
+		myui.ScrollView().Style(
+			s.Grow(1),
+			s.Width(s.Fill),
+			s.MinHeight(0),
+		).Children(func() {
+			myui.Column().Style(
+				s.Width(s.Fill),
+				s.Padding(2, 10, 16, 10),
+				s.Gap(4),
+			).Children(func() {
+				isEmpty := myui.NewMemo(func() bool { return len(m.filteredMessages.Get()) == 0 })
+				hasActiveFilter := myui.NewMemo(func() bool {
+					return !m.syncing.Get() && (m.activeFilterN.Get() > 0 || strings.TrimSpace(m.searchQuery.Get()) != "")
+				})
+				myui.Show(isEmpty, func() {
+					myui.Column().Style(
+						s.Width(s.Fill),
+						s.Padding(56, 20),
+						centerBoth,
+						s.Gap(10),
+					).Children(func() {
+						myui.Icon(icoInbox).Style(s.Width(28), s.Height(28), s.TextColor(colTextSubtle))
+						myui.Text(func() string {
+							if m.syncing.Get() {
+								return "正在同步该文件夹邮件…"
+							}
+							if m.activeFilterN.Get() > 0 || strings.TrimSpace(m.searchQuery.Get()) != "" {
+								return "当前筛选条件下没有匹配邮件"
+							}
+							return "该文件夹暂无邮件"
+						}).Style(s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
+						myui.Show(hasActiveFilter, func() {
+							myui.Row().Style(
+								styleSecondaryBtn,
+								s.Padding(6, 12),
+							).OnClick(func() {
+								m.ResetFilters()
+							}).Children(func() {
+								myui.Text("重置全部筛选").Style(s.FontSize(12), s.TextColor(colTextPrimary))
+							})
+						})
+					})
+				})
+
+				myui.ForStore(m.filteredMessages, func(e mail.Message) string { return e.ID }, func(item *myui.Store[mail.Message]) {
+					renderEmailRow(m, item)
+				})
+			})
+		})
+	})
+}
+
+func renderEmailRow(m *MailModel, item *myui.Store[mail.Message]) {
+	snap := item.Peek()
+	id := snap.ID
+	avatarText := snap.AvatarText
+	avatarSeed := snap.FromEmail
+	if avatarSeed == "" {
+		avatarSeed = snap.FromName
+	}
+	avBg, avFg, avBorder := avatarColorsFor(avatarSeed)
+	sender := snap.FromName
+	subject := snap.Subject
+	preview := snap.Snippet
+	acctLabel := snap.AccountLabel
+	hasAttach := snap.HasAttach
+	timeShort, _, _ := mail.FormatMessageTimes(snap.Date)
+	tagBg, tagFg := tagColorsForHex(snap.AccountColorHex)
+
+	isSelected := myui.NewMemo(func() bool { return m.selectedID.Get() == id })
+	isUnread := item.Select(func(e *mail.Message) bool { return e.Unread })
+	isStarred := item.Select(func(e *mail.Message) bool { return e.Starred })
+
+	myui.Row().Style(
+		s.Width(s.Fill),
+		s.Padding(func() s.Edges {
+			if m.listDensity != nil && m.listDensity.Get() == "compact" {
+				return s.Pad(7, 11)
+			}
+			return s.Pad(11, 12)
+		}),
+		s.Radius(11),
+		s.Gap(11),
+		s.Align(s.Start),
+		s.Cursor(s.CursorPointer),
+		s.Background(func() s.Color {
+			if isSelected.Get() {
+				return colRowSelected
+			}
+			return s.Transparent
+		}),
+		s.BorderWidth(1),
+		s.BorderColor(func() s.Color {
+			if isSelected.Get() {
+				return colSelBorder
+			}
+			return s.Transparent
+		}),
+		s.Shadow(func() s.BoxShadow {
+			if isSelected.Get() {
+				return s.BoxShadow{X: 0, Y: 1, Blur: 4, Color: colSecBtnShadow}
+			}
+			return s.BoxShadow{}
+		}),
+		s.Hover(s.Background(colRowHover)),
+		s.Pressed(s.Scale(0.99)),
+		myui.Animate(trRow),
+	).OnClick(func() {
+		m.SelectMessage(id)
+	}).Children(func() {
+		// 32px 低饱和莫兰迪磨砂圆形头像
+		myui.Row().Style(
+			s.Width(32),
+			s.Height(32),
+			s.Radius(16),
+			s.NoShrink(true),
+			s.Margin(2, 0, 0, 0),
+			centerBoth,
+			s.Background(avBg),
+			s.BorderWidth(1),
+			s.BorderColor(avBorder),
+		).Children(func() {
+			myui.Text(avatarText).Style(
+				s.FontSize(13),
+				s.FontWeight(s.Semibold),
+				s.TextColor(avFg),
+			)
+		})
+
+		myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
+			// 第 1 行：未读蓝点 + 发件人 | 标星 + 账号标签 + 时间
+			myui.Row().Style(
+				s.Width(s.Fill),
+				s.Align(s.Center),
+				s.Justify(s.SpaceBetween),
+				s.Gap(6),
+			).Children(func() {
+				myui.Row().Style(s.Align(s.Center), s.Gap(5), s.MinWidth(0), s.Grow(1)).Children(func() {
+					myui.Show(isUnread, func() {
+						myui.Box().Style(
+							s.Width(6),
+							s.Height(6),
+							s.Radius(3),
+							s.NoShrink(true),
+							s.Background(colAccentBlue),
+							s.Exit(s.Opacity(0), s.Scale(0.2)),
+							myui.Animate(trTactile),
+						)
+					})
+					myui.Text(sender).Style(
+						s.FontSize(13),
+						s.FontWeight(s.Semibold),
+						s.TextColor(colTextPrimary),
+						s.SingleLine(true),
+					)
+				})
+
+				myui.Row().Style(s.Align(s.Center), s.Gap(5), s.NoShrink(true)).Children(func() {
+					myui.Show(isStarred, func() {
+						myui.Icon(icoStarFilled).Style(s.Width(11), s.Height(11), s.TextColor(colAccentAmber))
+					})
+					myui.Text(timeShort).Style(s.FontSize(11), s.TextColor(colTextMuted), s.SingleLine(true))
+				})
+			})
+
+			// 第 2 行：主题 + 附件图标 | 账号标签靠最右严格垂直对齐
+			myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+				myui.Row().Style(s.Align(s.Center), s.Gap(5), s.MinWidth(0), s.Grow(1)).Children(func() {
+					myui.Text(subject).Style(
+						s.FontSize(12.5),
+						s.FontWeight(s.Medium),
+						s.TextColor(colTextPrimary),
+						s.SingleLine(true),
+					)
+					if hasAttach {
+						myui.Icon(icoPaperclip).Style(s.Width(12), s.Height(12), s.NoShrink(true), s.TextColor(colTextMuted))
+					}
+				})
+				if acctLabel != "" {
+					myui.Row().Style(
+						s.Height(17),
+						s.Padding(0, 6),
+						s.Radius(4),
+						s.NoShrink(true),
+						centerBoth,
+						s.Background(tagBg),
+					).Children(func() {
+						myui.Text(acctLabel).Style(s.FontSize(10.5), s.FontWeight(s.Medium), s.TextColor(tagFg))
+					})
+				}
+			})
+
+			// 第 3 行：摘要预览
+			myui.Text(preview).Style(
+				s.Width(s.Fill),
+				s.FontSize(12),
+				s.TextColor(colTextMuted),
+				s.SingleLine(true),
+			)
+		})
+	})
+}

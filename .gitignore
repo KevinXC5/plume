@@ -1,0 +1,13 @@
+# Plume 构建产物与本地运行文件
+/bin/
+/dist/
+/proto/bin/
+/.mygo/
+*.log
+.DS_Store
+
+# 严禁提交本地凭据与真实测试配置
+.env
+.env.*
+oauth-google.json
+client_secret*.json
