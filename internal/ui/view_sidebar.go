@@ -33,86 +33,24 @@ func renderSidebar(m *MailModel) {
 		s.BorderWidth(0, 1, 0, 0),
 		s.BorderColor(colBorder),
 	).Children(func() {
-		// 顶部标题栏安全区（macOS 红绿灯落位 + 可拖动窗口）
+		// 顶部标题栏安全区（舒展留白承接 macOS 红绿灯并支持拖动窗口，保持与中/右栏顶部基准一致）
 		myui.Row().Style(
 			s.Width(s.Fill),
-			s.Height(40),
-			s.Padding(0, 14),
-			s.Align(s.Center),
-			s.Justify(s.End),
-		).DragWindow().Children(func() {
-			myui.Show(func() bool { return m.syncStatus.Get() != "" }, func() {
-				myui.Text(m.syncStatus).Style(s.FontSize(10.5), s.TextColor(colTextMuted), s.SingleLine(true))
-			})
-		})
+			s.Height(48),
+		).DragWindow()
 
-		// 顶部操作行：简洁「写邮件」主按钮 + 刷新按钮
+		// 顶部操作行：全应用统一「写邮件」主按钮 + 刷新按钮
 		myui.Row().Style(
 			s.Width(s.Fill),
-			s.Padding(2, 12, 12, 12),
+			s.Padding(2, 12, 14, 12),
 			s.Gap(8),
 			s.Align(s.Center),
 		).Children(func() {
-			// Arc UI 极光羽染「写邮件」主按钮：严格对齐 34px 高度与 8px 圆角，取自 Plume 图标羽毛的薰衣草紫 × 冰川天蓝配色
-			myui.Row().Style(
-				s.Grow(1),
-				s.Height(34),
-				s.Radius(8),
-				centerBoth,
-				s.Gap(8),
-				s.Cursor(s.CursorPointer),
-				s.BorderWidth(1),
-				s.BorderColor(colComposeBorder),
-				myui.GradientFill(myui.LinearGradient{
-					Angle: 120,
-					Oklab: true,
-					Stops: []myui.GradientStop{
-						{Color: colComposeBgStart, At: 0},
-						{Color: colComposeBgEnd, At: 1},
-					},
-				}),
-				s.Shadow(
-					s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: colComposeInnerHi, Inset: true},
-					s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colComposeShadow},
-				),
-				s.Hover(
-					s.BorderColor(colComposeBorderHover),
-					myui.GradientFill(myui.LinearGradient{
-						Angle: 120,
-						Oklab: true,
-						Stops: []myui.GradientStop{
-							{Color: colComposeHoverStart, At: 0},
-							{Color: colComposeHoverEnd, At: 1},
-						},
-					}),
-				),
-				s.Pressed(s.Scale(0.975)),
-				myui.Animate(trTactile),
-			).OnClick(func() {
+			renderComposeButton(true, func() {
 				m.OpenCompose("", "", "")
-			}).Children(func() {
-				// 图标同源羽毛微徽标（薰衣草紫 → 冰川天蓝渐变底 + 洁白羽笔）
-				myui.Row().Style(
-					s.Width(20),
-					s.Height(20),
-					s.Radius(6),
-					centerBoth,
-					myui.GradientFill(myui.LinearGradient{
-						Angle: 135,
-						Oklab: true,
-						Stops: []myui.GradientStop{
-							{Color: colComposeBadgeStart, At: 0},
-							{Color: colComposeBadgeEnd, At: 1},
-						},
-					}),
-					s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colComposeBadgeShadow}),
-				).Children(func() {
-					myui.Icon(icoFeather).Style(s.Width(11.5), s.Height(11.5), s.TextColor(s.Hex("#FFFFFF")))
-				})
-				myui.Text("写邮件").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(colComposeFg))
 			})
 
-			// 刷新按钮（有界 520ms 顺时针旋转一次，绝无后台空转）
+			// 刷新按钮（有界 520ms 顺时针旋转一次，同步中轻亮品牌羽色，绝无后台空转）
 			myui.Row().Style(
 				styleSecondaryBtn,
 				s.Width(34),
@@ -126,7 +64,7 @@ func renderSidebar(m *MailModel) {
 					s.Height(14),
 					s.TextColor(func() s.Color {
 						if m.syncing.Get() {
-							return colAccentBlue
+							return colAccentIndigo
 						}
 						return colTextSecondary
 					}),
@@ -578,4 +516,54 @@ func folderIcon(role mail.FolderRole) *myui.SVG {
 	default:
 		return icoFolder
 	}
+}
+
+// renderComposeButton 渲染全应用统一风格的「写邮件」主按钮：
+// 取自 Plume 图标羽毛的薰衣草紫 → 冰川蓝 Oklab 清透渐变，直接呈现纯白羽笔图标与文字，无内嵌方框与霓虹光晕。
+func renderComposeButton(fullWidth bool, onClick func()) {
+	sizeAttrs := s.Of(s.Height(32), s.Padding(0, 14))
+	fontSize := float32(12.5)
+	iconSize := float32(13.5)
+	if fullWidth {
+		sizeAttrs = s.Of(s.Grow(1), s.Height(34))
+		fontSize = 13
+		iconSize = 14
+	}
+	myui.Row().Style(
+		sizeAttrs,
+		s.Radius(8),
+		centerBoth,
+		s.Gap(7),
+		s.Cursor(s.CursorPointer),
+		s.BorderWidth(1),
+		s.BorderColor(colComposeBorder),
+		myui.GradientFill(myui.LinearGradient{
+			Angle: 132,
+			Oklab: true,
+			Stops: []myui.GradientStop{
+				{Color: colComposeBgStart, At: 0},
+				{Color: colComposeBgEnd, At: 1},
+			},
+		}),
+		s.Shadow(
+			s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: colComposeInnerHi, Inset: true},
+			s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colComposeShadow},
+		),
+		s.Hover(
+			s.BorderColor(colComposeBorderHover),
+			myui.GradientFill(myui.LinearGradient{
+				Angle: 132,
+				Oklab: true,
+				Stops: []myui.GradientStop{
+					{Color: colComposeHoverStart, At: 0},
+					{Color: colComposeHoverEnd, At: 1},
+				},
+			}),
+		),
+		s.Pressed(s.Scale(0.97)),
+		myui.Animate(trTactile),
+	).OnClick(onClick).Children(func() {
+		myui.Icon(icoFeather).Style(s.Width(iconSize), s.Height(iconSize), s.TextColor(colComposeFg))
+		myui.Text("写邮件").Style(s.FontSize(fontSize), s.FontWeight(s.Medium), s.TextColor(colComposeFg))
+	})
 }

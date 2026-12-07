@@ -137,30 +137,44 @@ type Message struct {
 
 // SyncOptions 控制同步范围与分页。
 type SyncOptions struct {
-	FolderID   string // 为空则默认同步主视图（INBOX + 最近重要邮件）
-	Query      string // 可选远端搜索关键字
-	MaxResults int    // 单次最大拉取封数（默认 40）
-	PageToken  string // 分页游标
+	FolderID   string                 // 为空则默认同步主视图（INBOX + 最近重要邮件）
+	Query      string                 // 可选远端搜索关键字
+	MaxResults int                    // 单次最大拉取封数（默认 50）
+	PageToken  string                 // 分页游标
+	BeforeSeq  uint32                 // 分页拉取更早历史邮件时的上界序号：0 表示拉最新一批；>1 表示拉取序号 < BeforeSeq 的历史邮件
+	OnBatch    func(batch []Message)  // 流式批次回调：每从 IMAP 拉回一小批并解析完成即刻触发
 }
 
-// SyncResult 返回同步后的文件夹、邮件列表与下一页游标。
+// SyncResult 返回同步后的文件夹、邮件列表、分页信息与下一页游标。
 type SyncResult struct {
 	Folders       []Folder  `json:"folders"`
 	Messages      []Message `json:"messages"`
 	NextPageToken string    `json:"nextPageToken,omitempty"`
 	SyncedAt      time.Time `json:"syncedAt"`
+	TotalMessages uint32    `json:"totalMessages,omitempty"` // 远端文件夹总邮件数
+	OldestSeq     uint32    `json:"oldestSeq,omitempty"`     // 本次拉取到达的最小序号，用于下一次继续向前翻页
+	HasMore       bool      `json:"hasMore,omitempty"`       // 是否还有更早的历史邮件（OldestSeq > 1）
+}
+
+// OutgoingAttachment 表示发信时附带的本地文件。
+type OutgoingAttachment struct {
+	Path     string
+	Filename string
+	MIMEType string
+	Size     int64
 }
 
 // SendRequest 表示发信、回复或存草稿的参数。
 type SendRequest struct {
-	AccountID  string
-	To         []string
-	Cc         []string
-	Subject    string
-	BodyText   string
-	InReplyTo  string
-	References string
-	ThreadID   string
+	AccountID   string
+	To          []string
+	Cc          []string
+	Subject     string
+	BodyText    string
+	InReplyTo   string
+	References  string
+	ThreadID    string
+	Attachments []OutgoingAttachment
 }
 
 // Provider 定义任意邮箱协议（Gmail REST / IMAP+SMTP）需实现的统一能力接口。

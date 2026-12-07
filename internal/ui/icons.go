@@ -13,15 +13,16 @@ func lucideSVG(inner string) *myui.SVG {
 	return myui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">` + inner + `</svg>`))
 }
 
-//go:embed assets/providers/gmail.png assets/providers/qq.png assets/providers/163.png assets/providers/icloud.png
+//go:embed assets/providers/gmail.png assets/providers/qq.png assets/providers/163.png assets/providers/icloud.png assets/providers/custom.png
 var providerLogoFS embed.FS
 
-// 官方邮箱品牌高清 64×64 PNG 图标源（init 阶段一次性解码复用）。
+// 官方邮箱品牌与自定义邮局高清 64×64 PNG 图标源（init 阶段一次性解码复用）。
 var (
 	imgLogoGmail  myui.ImageSource
 	imgLogoQQ     myui.ImageSource
 	imgLogo163    myui.ImageSource
 	imgLogoICloud myui.ImageSource
+	imgLogoCustom myui.ImageSource
 )
 
 func init() {
@@ -40,9 +41,10 @@ func init() {
 	imgLogoQQ = decode("assets/providers/qq.png")
 	imgLogo163 = decode("assets/providers/163.png")
 	imgLogoICloud = decode("assets/providers/icloud.png")
+	imgLogoCustom = decode("assets/providers/custom.png")
 }
 
-// renderProviderBadge 渲染官方高清邮箱品牌 Logo（Gmail / QQ / 163 / iCloud）或柔和通用邮箱图标。
+// renderProviderBadge 渲染官方高清邮箱品牌 Logo（Gmail / QQ / 163 / iCloud）或同体量立体自定义邮局图标。
 func renderProviderBadge(pt mail.ProviderType, size float32) {
 	var src myui.ImageSource
 	switch pt {
@@ -54,6 +56,8 @@ func renderProviderBadge(pt mail.ProviderType, size float32) {
 		src = imgLogo163
 	case mail.ProviderICloud:
 		src = imgLogoICloud
+	default:
+		src = imgLogoCustom
 	}
 	if src != nil {
 		img := src

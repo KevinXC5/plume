@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -18,23 +19,30 @@ import (
 )
 
 const (
-	maxBodyRunes         = 6000
-	maxErrorBodyBytes    = 8 * 1024
-	maxResponseBodyBytes = 2 * 1024 * 1024
-	maxSummaryPoints     = 3
-	maxSummaryReplies    = 3
+	maxBodyRunes             = 6000
+	maxCustomPromptRunes     = 1000
+	maxErrorBodyBytes        = 8 * 1024
+	maxResponseBodyBytes     = 2 * 1024 * 1024
+	maxSummaryPoints         = 3
+	maxSummaryPointsAction   = 4
+	maxSummaryPointsDetailed = 5
+	maxSummaryReplies        = 3
 )
 
 // ProviderPreset 描述内置 OpenAI 兼容模型服务商预设。
 type ProviderPreset struct {
-	ID             string
-	Name           string
-	BaseURL        string
-	DefaultModel   string
-	PlaceholderKey string
+	ID              string
+	Name            string
+	BaseURL         string
+	DefaultModel    string
+	PlaceholderKey  string
+	SuggestedModels []string // 推荐常用模型清单，用于 UI 一键切换与离线参考
+	KeyHelpURL      string   // 官网 API Key 控制台地址，空串表示无需 Key
+	RequiresKey     bool     // 是否需要 API Key（如本地 Ollama 为 false）
 }
 
 // AllPresets 列出内置支持的模型服务商预设。
+// 注意：首项保持为 deepseek（默认预设），末项保持为 custom（未知 ID 回退项）。
 var AllPresets = []ProviderPreset{
 	{
 		ID:             "deepseek",
@@ -42,6 +50,12 @@ var AllPresets = []ProviderPreset{
 		BaseURL:        "https://api.deepseek.com/v1",
 		DefaultModel:   "deepseek-chat",
 		PlaceholderKey: "sk-...",
+		SuggestedModels: []string{
+			"deepseek-chat",
+			"deepseek-reasoner",
+		},
+		KeyHelpURL:  "https://platform.deepseek.com/api_keys",
+		RequiresKey: true,
 	},
 	{
 		ID:             "openai",
@@ -49,6 +63,15 @@ var AllPresets = []ProviderPreset{
 		BaseURL:        "https://api.openai.com/v1",
 		DefaultModel:   "gpt-4o-mini",
 		PlaceholderKey: "sk-...",
+		SuggestedModels: []string{
+			"gpt-4o-mini",
+			"gpt-4o",
+			"gpt-4.1-mini",
+			"gpt-4.1",
+			"o4-mini",
+		},
+		KeyHelpURL:  "https://platform.openai.com/api-keys",
+		RequiresKey: true,
 	},
 	{
 		ID:             "qwen",
@@ -56,6 +79,14 @@ var AllPresets = []ProviderPreset{
 		BaseURL:        "https://dashscope.aliyuncs.com/compatible-mode/v1",
 		DefaultModel:   "qwen-plus",
 		PlaceholderKey: "sk-...",
+		SuggestedModels: []string{
+			"qwen-plus",
+			"qwen-turbo",
+			"qwen-max",
+			"qwen-long",
+		},
+		KeyHelpURL:  "https://bailian.console.aliyun.com/?apiKey=1",
+		RequiresKey: true,
 	},
 	{
 		ID:             "zhipu",
@@ -63,6 +94,44 @@ var AllPresets = []ProviderPreset{
 		BaseURL:        "https://open.bigmodel.cn/api/paas/v4",
 		DefaultModel:   "glm-4-flash",
 		PlaceholderKey: "请输入智谱 API Key",
+		SuggestedModels: []string{
+			"glm-4-flash",
+			"glm-4-air",
+			"glm-4-plus",
+			"glm-4-long",
+		},
+		KeyHelpURL:  "https://open.bigmodel.cn/usercenter/apikeys",
+		RequiresKey: true,
+	},
+	{
+		ID:             "siliconflow",
+		Name:           "硅基流动",
+		BaseURL:        "https://api.siliconflow.cn/v1",
+		DefaultModel:   "deepseek-ai/DeepSeek-V3",
+		PlaceholderKey: "sk-...",
+		SuggestedModels: []string{
+			"deepseek-ai/DeepSeek-V3",
+			"deepseek-ai/DeepSeek-R1",
+			"Qwen/Qwen2.5-72B-Instruct",
+			"Qwen/Qwen2.5-7B-Instruct",
+		},
+		KeyHelpURL:  "https://cloud.siliconflow.cn/account/ak",
+		RequiresKey: true,
+	},
+	{
+		ID:             "moonshot",
+		Name:           "Moonshot Kimi",
+		BaseURL:        "https://api.moonshot.cn/v1",
+		DefaultModel:   "moonshot-v1-8k",
+		PlaceholderKey: "sk-...",
+		SuggestedModels: []string{
+			"moonshot-v1-8k",
+			"moonshot-v1-32k",
+			"moonshot-v1-128k",
+			"kimi-k2-0711-preview",
+		},
+		KeyHelpURL:  "https://platform.moonshot.cn/console/api-keys",
+		RequiresKey: true,
 	},
 	{
 		ID:             "openrouter",
@@ -70,6 +139,30 @@ var AllPresets = []ProviderPreset{
 		BaseURL:        "https://openrouter.ai/api/v1",
 		DefaultModel:   "openai/gpt-4o-mini",
 		PlaceholderKey: "sk-or-v1-...",
+		SuggestedModels: []string{
+			"openai/gpt-4o-mini",
+			"anthropic/claude-3.5-sonnet",
+			"google/gemini-2.5-flash",
+			"deepseek/deepseek-chat-v3-0324",
+		},
+		KeyHelpURL:  "https://openrouter.ai/keys",
+		RequiresKey: true,
+	},
+	{
+		ID:             "ollama",
+		Name:           "Ollama 本地",
+		BaseURL:        "http://127.0.0.1:11434/v1",
+		DefaultModel:   "qwen2.5:7b",
+		PlaceholderKey: "本地模型无需 API Key",
+		SuggestedModels: []string{
+			"qwen2.5:7b",
+			"qwen2.5:14b",
+			"llama3.2:latest",
+			"deepseek-r1:8b",
+			"gemma3:4b",
+		},
+		KeyHelpURL:  "",
+		RequiresKey: false,
 	},
 	{
 		ID:             "custom",
@@ -77,6 +170,8 @@ var AllPresets = []ProviderPreset{
 		BaseURL:        "",
 		DefaultModel:   "",
 		PlaceholderKey: "本地 Ollama 可留空",
+		KeyHelpURL:     "",
+		RequiresKey:    true,
 	},
 }
 
@@ -96,9 +191,12 @@ func PresetByID(id string) ProviderPreset {
 
 // Config 定义 OpenAI 兼容接口的调用参数。
 type Config struct {
-	Provider string
-	BaseURL  string
-	Model    string
+	Provider     string
+	BaseURL      string
+	Model        string
+	Language     string // 输出语言："auto" 跟随邮件 | "zh" 简体中文 | "en" English，空默认 "zh"
+	Style        string // 摘要风格："concise" 精炼要点 | "detailed" 详细解读 | "action" 行动待办，空默认 "concise"
+	CustomPrompt string // 用户自定义补充指令
 }
 
 // SummaryResult 保存邮件摘要要点与建议回复。
@@ -130,6 +228,17 @@ type chatCompletionResponse struct {
 	Error *apiErrorBody `json:"error,omitempty"`
 }
 
+type modelsListResponse struct {
+	Data []struct {
+		ID string `json:"id"`
+	} `json:"data"`
+	Models []struct {
+		Name  string `json:"name"`
+		Model string `json:"model"`
+	} `json:"models"`
+	Error *apiErrorBody `json:"error,omitempty"`
+}
+
 type apiErrorEnvelope struct {
 	Error   *apiErrorBody `json:"error,omitempty"`
 	Message string        `json:"message,omitempty"`
@@ -140,11 +249,39 @@ type apiErrorBody struct {
 	Type    string `json:"type"`
 }
 
+// nonChatModelKeywords 标识明显的非对话类模型（嵌入、语音、绘图、审核、重排等）。
+var nonChatModelKeywords = []string{
+	"embedding",
+	"embed",
+	"tts",
+	"whisper",
+	"dall-e",
+	"moderation",
+	"rerank",
+	"audio-preview",
+	"realtime",
+	"image-gen",
+	"transcribe",
+	"stable-diffusion",
+	"sdxl",
+	"flux",
+	"cogview",
+	"wanx",
+	"bge-",
+	"bce-",
+}
+
 // TestConnection 校验配置并向 OpenAI 兼容接口发送极简请求测试连通性。
 func TestConnection(ctx context.Context, cfg Config, apiKey string) error {
+	_, err := TestConnectionWithLatency(ctx, cfg, apiKey)
+	return err
+}
+
+// TestConnectionWithLatency 校验配置并测试连通性，同时返回端到端请求耗时。
+func TestConnectionWithLatency(ctx context.Context, cfg Config, apiKey string) (time.Duration, error) {
 	endpoint, model, key, err := resolveAndValidate(cfg, apiKey)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	temp := 0.0
 	reqPayload := chatCompletionRequest{
@@ -155,11 +292,63 @@ func TestConnection(ctx context.Context, cfg Config, apiKey string) error {
 		MaxTokens:   16,
 		Temperature: &temp,
 	}
+	start := time.Now()
 	_, err = doChatCompletion(ctx, endpoint, key, reqPayload, 20*time.Second)
-	return err
+	elapsed := time.Since(start)
+	if err != nil {
+		return elapsed, err
+	}
+	return elapsed, nil
 }
 
-// SummarizeEmail 对邮件内容生成简体中文摘要要点与建议回复。
+// ListModels 向 OpenAI 兼容接口拉取可用对话模型列表，自动过滤非对话模型并去重排序；
+// 若指向本地 Ollama（11434 端口或 ollama 预设）且 /models 失败或无结果，自动回退请求 /api/tags。
+func ListModels(ctx context.Context, cfg Config, apiKey string) ([]string, error) {
+	preset := PresetByID(cfg.Provider)
+
+	baseURL := strings.TrimSpace(cfg.BaseURL)
+	if baseURL == "" {
+		baseURL = preset.BaseURL
+	}
+	if baseURL == "" {
+		return nil, errors.New("请填写 API Base URL")
+	}
+
+	modelsURL, err := buildModelsURL(baseURL)
+	if err != nil {
+		return nil, err
+	}
+
+	key := strings.TrimSpace(apiKey)
+	if key == "" && preset.RequiresKey && !isLoopbackURL(modelsURL) {
+		return nil, errors.New("请填写 API Key")
+	}
+
+	models, statusCode, primaryErr := fetchModelsFromURL(ctx, modelsURL, key, 15*time.Second)
+	if primaryErr == nil && len(models) > 0 {
+		return filterAndSortModels(models), nil
+	}
+
+	// Ollama 兼容回退：当指向 Ollama 且非明确鉴权/取消错误时，尝试请求原生 /api/tags
+	if shouldFallbackOllamaTags(cfg.Provider, baseURL, statusCode, primaryErr, ctx) {
+		if tagsURL, urlErr := buildOllamaTagsURL(baseURL); urlErr == nil && tagsURL != modelsURL {
+			tagModels, _, tagErr := fetchModelsFromURL(ctx, tagsURL, key, 15*time.Second)
+			if tagErr == nil && len(tagModels) > 0 {
+				return filterAndSortModels(tagModels), nil
+			}
+			if primaryErr == nil && tagErr == nil {
+				return []string{}, nil
+			}
+		}
+	}
+
+	if primaryErr != nil {
+		return nil, primaryErr
+	}
+	return []string{}, nil
+}
+
+// SummarizeEmail 根据配置中的语言、风格与自定义指令生成邮件摘要要点与建议回复。
 func SummarizeEmail(ctx context.Context, cfg Config, apiKey, subject, from, body string) (*SummaryResult, error) {
 	endpoint, model, key, err := resolveAndValidate(cfg, apiKey)
 	if err != nil {
@@ -173,16 +362,8 @@ func SummarizeEmail(ctx context.Context, cfg Config, apiKey, subject, from, body
 		return nil, errors.New("邮件主题与正文均为空，无法生成摘要")
 	}
 
-	systemPrompt := `你是专业高效的中文邮件助手。请阅读用户提供的邮件，提炼核心信息并给出可选的简短回复建议。
-你必须严格输出一个合法 JSON 对象，格式如下：
-{"points":["要点1","要点2","要点3"],"replies":["简短回复1","简短回复2"]}
-
-要求：
-1. 全部使用简体中文输出。
-2. points 为 1 到 3 条简明扼要的核心要点，不超过 3 条，每条直击重点。
-3. replies 为 0 到 2 条可直接发送的礼貌、简短回复草稿。
-4. 如果邮件属于系统通知、验证码、账单、物流提醒、订阅推送或营销推广等无需人工回复的邮件，replies 必须返回空数组 []。
-5. 只输出纯 JSON 对象本身，不要包含 Markdown 代码块或任何额外解释文字。`
+	style := normalizeSummaryStyle(cfg.Style)
+	systemPrompt := buildSummarySystemPrompt(cfg.Language, style, cfg.CustomPrompt)
 
 	var userBuilder strings.Builder
 	if cleanSubject != "" {
@@ -198,6 +379,17 @@ func SummarizeEmail(ctx context.Context, cfg Config, apiKey, subject, from, body
 	userBuilder.WriteString("正文：\n")
 	userBuilder.WriteString(cleanBody)
 
+	maxTokens := 512
+	maxPoints := maxSummaryPoints
+	switch style {
+	case "detailed":
+		maxTokens = 768
+		maxPoints = maxSummaryPointsDetailed
+	case "action":
+		maxTokens = 640
+		maxPoints = maxSummaryPointsAction
+	}
+
 	temp := 0.2
 	reqPayload := chatCompletionRequest{
 		Model: model,
@@ -205,7 +397,7 @@ func SummarizeEmail(ctx context.Context, cfg Config, apiKey, subject, from, body
 			{Role: "system", Content: systemPrompt},
 			{Role: "user", Content: userBuilder.String()},
 		},
-		MaxTokens:   512,
+		MaxTokens:   maxTokens,
 		Temperature: &temp,
 	}
 
@@ -221,13 +413,85 @@ func SummarizeEmail(ctx context.Context, cfg Config, apiKey, subject, from, body
 		return nil, errors.New("模型返回内容为空")
 	}
 
-	result := parseSummaryContent(content)
+	result := parseSummaryContentWithLimit(content, maxPoints)
 	if strings.TrimSpace(resp.Model) != "" {
 		result.Model = strings.TrimSpace(resp.Model)
 	} else {
 		result.Model = model
 	}
 	return result, nil
+}
+
+func normalizeSummaryLanguage(lang string) string {
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "auto":
+		return "auto"
+	case "en", "english":
+		return "en"
+	default:
+		return "zh"
+	}
+}
+
+func normalizeSummaryStyle(style string) string {
+	switch strings.ToLower(strings.TrimSpace(style)) {
+	case "detailed":
+		return "detailed"
+	case "action":
+		return "action"
+	default:
+		return "concise"
+	}
+}
+
+// buildSummarySystemPrompt 根据输出语言、摘要风格与用户补充指令构造结构化 System Prompt。
+func buildSummarySystemPrompt(language, style, customPrompt string) string {
+	lang := normalizeSummaryLanguage(language)
+	st := normalizeSummaryStyle(style)
+
+	var langRule string
+	switch lang {
+	case "auto":
+		langRule = "输出语言自动跟随邮件正文的主体语言（例如中文邮件用简体中文，英文邮件用 English）。"
+	case "en":
+		langRule = "All points and replies MUST be written in natural, concise English."
+	default:
+		langRule = "全部使用简体中文输出。"
+	}
+
+	var styleRule string
+	var replyRule string
+	switch st {
+	case "detailed":
+		styleRule = "摘要风格为「详细解读」：points 输出 3 到 5 条结构化要点，完整覆盖邮件背景、核心结论、关键时间/金额/数据细节及潜在影响。"
+		replyRule = "replies 为 0 到 2 条可直接发送的礼貌回复草稿，针对邮件关键问题给出清晰回应。"
+	case "action":
+		styleRule = "摘要风格为「行动待办」：points 输出 1 到 4 条面向执行的待办要点，优先提取需要收件人处理的任务、截止日期、负责人、审批或确认事项；若邮件仅作知会无待办，则简明说明无需行动的原因。"
+		replyRule = "replies 为 0 到 2 条可直接发送的行动导向回复草稿（例如确认接手、同步进度、协调截止时间或请求补充信息）。"
+	default:
+		styleRule = "摘要风格为「精炼要点」：points 为 1 到 3 条简明扼要的核心要点，不超过 3 条，每条直击重点。"
+		replyRule = "replies 为 0 到 2 条可直接发送的礼貌、简短回复草稿。"
+	}
+
+	var b strings.Builder
+	b.WriteString("你是专业高效的邮件助手。请阅读用户提供的邮件，提炼核心信息并给出可选的回复建议。\n")
+	b.WriteString("你必须严格输出一个合法 JSON 对象，格式如下：\n")
+	b.WriteString(`{"points":["要点1","要点2"],"replies":["简短回复1","简短回复2"]}`)
+	b.WriteString("\n\n要求：\n")
+	b.WriteString("1. ")
+	b.WriteString(langRule)
+	b.WriteString("\n2. ")
+	b.WriteString(styleRule)
+	b.WriteString("\n3. ")
+	b.WriteString(replyRule)
+	b.WriteString("\n4. 如果邮件属于系统通知、验证码、账单、物流提醒、订阅推送或营销推广等无需人工回复的邮件，replies 必须返回空数组 []。\n")
+	b.WriteString("5. 只输出纯 JSON 对象本身，不要包含 Markdown 代码块或任何额外解释文字。")
+
+	if extra := truncateRunes(strings.TrimSpace(customPrompt), maxCustomPromptRunes); extra != "" {
+		b.WriteString("\n\n用户额外补充指令（请在严格保持上述 JSON 输出格式的前提下重点落实）：\n")
+		b.WriteString(extra)
+	}
+	return b.String()
 }
 
 // resolveAndValidate 标准化并校验 BaseURL、Model 与 API Key。
@@ -255,26 +519,194 @@ func resolveAndValidate(cfg Config, apiKey string) (endpoint, model, key string,
 	}
 
 	key = strings.TrimSpace(apiKey)
-	if key == "" && !isLoopbackURL(endpoint) {
+	if key == "" && preset.RequiresKey && !isLoopbackURL(endpoint) {
 		return "", "", "", errors.New("请填写 API Key")
 	}
 	return endpoint, model, key, nil
 }
 
-func buildChatCompletionsURL(baseURL string) (string, error) {
-	u, err := url.Parse(strings.TrimSpace(baseURL))
+func validateBaseURL(baseURL string) (*url.URL, string, error) {
+	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	u, err := url.Parse(trimmed)
 	if err != nil || u.Scheme == "" || u.Host == "" {
-		return "", errors.New("API Base URL 格式无效，请填写完整的 http(s) 地址")
+		return nil, "", errors.New("API Base URL 格式无效，请填写完整的 http(s) 地址")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
-		return "", errors.New("API Base URL 必须以 http:// 或 https:// 开头")
+		return nil, "", errors.New("API Base URL 必须以 http:// 或 https:// 开头")
 	}
-	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	return u, trimmed, nil
+}
+
+func buildChatCompletionsURL(baseURL string) (string, error) {
+	_, trimmed, err := validateBaseURL(baseURL)
+	if err != nil {
+		return "", err
+	}
 	if strings.HasSuffix(strings.ToLower(trimmed), "/chat/completions") {
 		return trimmed, nil
 	}
 	return trimmed + "/chat/completions", nil
+}
+
+func buildModelsURL(baseURL string) (string, error) {
+	_, trimmed, err := validateBaseURL(baseURL)
+	if err != nil {
+		return "", err
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasSuffix(lower, "/chat/completions") {
+		trimmed = trimmed[:len(trimmed)-len("/chat/completions")]
+		lower = strings.ToLower(trimmed)
+	}
+	if strings.HasSuffix(lower, "/models") {
+		return trimmed, nil
+	}
+	return trimmed + "/models", nil
+}
+
+func buildOllamaTagsURL(baseURL string) (string, error) {
+	_, trimmed, err := validateBaseURL(baseURL)
+	if err != nil {
+		return "", err
+	}
+	lower := strings.ToLower(trimmed)
+	for _, suffix := range []string{"/chat/completions", "/models"} {
+		if strings.HasSuffix(lower, suffix) {
+			trimmed = trimmed[:len(trimmed)-len(suffix)]
+			lower = strings.ToLower(trimmed)
+		}
+	}
+	if strings.HasSuffix(lower, "/api/tags") {
+		return trimmed, nil
+	}
+	if strings.HasSuffix(lower, "/v1") {
+		trimmed = trimmed[:len(trimmed)-len("/v1")]
+	}
+	return strings.TrimRight(trimmed, "/") + "/api/tags", nil
+}
+
+func shouldFallbackOllamaTags(provider, baseURL string, statusCode int, primaryErr error, ctx context.Context) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
+		return false
+	}
+	if primaryErr != nil && (errors.Is(primaryErr, context.Canceled) || errors.Is(primaryErr, context.DeadlineExceeded)) {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(provider), "ollama") {
+		return true
+	}
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return false
+	}
+	return u.Port() == "11434"
+}
+
+func fetchModelsFromURL(ctx context.Context, endpoint, apiKey string, timeout time.Duration) ([]string, int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, 0, fmt.Errorf("构造请求失败: %w", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+
+	client := newHTTPClient(endpoint, timeout)
+	resp, err := client.Do(req)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, 0, errors.New("拉取模型列表超时，请检查网络连接或代理配置")
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return nil, 0, errors.New("请求已取消")
+		}
+		return nil, 0, fmt.Errorf("连接 AI 服务失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		return nil, resp.StatusCode, formatHTTPError(resp.StatusCode, errBytes)
+	}
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
+	if err != nil {
+		return nil, resp.StatusCode, fmt.Errorf("读取模型列表响应失败: %w", err)
+	}
+
+	var parsed modelsListResponse
+	if err := json.Unmarshal(respBytes, &parsed); err != nil {
+		return nil, resp.StatusCode, fmt.Errorf("解析模型列表 JSON 失败: %w", err)
+	}
+	if parsed.Error != nil && strings.TrimSpace(parsed.Error.Message) != "" {
+		return nil, resp.StatusCode, fmt.Errorf("AI 服务返回错误: %s", strings.TrimSpace(parsed.Error.Message))
+	}
+
+	models := make([]string, 0, len(parsed.Data)+len(parsed.Models))
+	for _, item := range parsed.Data {
+		if id := strings.TrimSpace(item.ID); id != "" {
+			models = append(models, id)
+		}
+	}
+	if len(models) == 0 {
+		for _, item := range parsed.Models {
+			name := strings.TrimSpace(item.Name)
+			if name == "" {
+				name = strings.TrimSpace(item.Model)
+			}
+			if name != "" {
+				models = append(models, name)
+			}
+		}
+	}
+	return models, resp.StatusCode, nil
+}
+
+// filterAndSortModels 过滤明显的非对话模型、去重并按字典序排序；若过滤后为空则保留原始去重列表。
+func filterAndSortModels(raw []string) []string {
+	seenAll := make(map[string]struct{}, len(raw))
+	allUnique := make([]string, 0, len(raw))
+	chatUnique := make([]string, 0, len(raw))
+
+	for _, item := range raw {
+		id := strings.TrimSpace(item)
+		if id == "" {
+			continue
+		}
+		if _, dup := seenAll[id]; dup {
+			continue
+		}
+		seenAll[id] = struct{}{}
+		allUnique = append(allUnique, id)
+		if !isNonChatModel(id) {
+			chatUnique = append(chatUnique, id)
+		}
+	}
+
+	result := chatUnique
+	if len(result) == 0 {
+		result = allUnique
+	}
+	sort.Strings(result)
+	return result
+}
+
+func isNonChatModel(id string) bool {
+	lower := strings.ToLower(id)
+	for _, kw := range nonChatModelKeywords {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // newHTTPClient 创建遵循系统代理的 HTTP 客户端；本地回环地址强制直连。
@@ -414,6 +846,13 @@ func extractAPIErrorMessage(body []byte) string {
 
 // parseSummaryContent 解析模型返回的摘要 JSON，兼容 Markdown 代码块包裹并在格式异常时优雅降级。
 func parseSummaryContent(raw string) *SummaryResult {
+	return parseSummaryContentWithLimit(raw, maxSummaryPoints)
+}
+
+func parseSummaryContentWithLimit(raw string, maxPoints int) *SummaryResult {
+	if maxPoints <= 0 {
+		maxPoints = maxSummaryPoints
+	}
 	cleaned := stripMarkdownCodeFence(raw)
 	if obj := extractJSONObject(cleaned); obj != "" {
 		var parsed struct {
@@ -421,7 +860,7 @@ func parseSummaryContent(raw string) *SummaryResult {
 			Replies []string `json:"replies"`
 		}
 		if err := json.Unmarshal([]byte(obj), &parsed); err == nil {
-			points := normalizeLines(parsed.Points, maxSummaryPoints)
+			points := normalizeLines(parsed.Points, maxPoints)
 			replies := normalizeLines(parsed.Replies, maxSummaryReplies)
 			if len(points) > 0 {
 				return &SummaryResult{
@@ -441,7 +880,7 @@ func parseSummaryContent(raw string) *SummaryResult {
 			continue
 		}
 		fallbackPoints = append(fallbackPoints, item)
-		if len(fallbackPoints) >= maxSummaryPoints {
+		if len(fallbackPoints) >= maxPoints {
 			break
 		}
 	}

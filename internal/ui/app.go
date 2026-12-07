@@ -6,6 +6,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -102,16 +103,42 @@ func Run(opts RunOptions) error {
 			}
 		})
 
-		win := mygo.NewWindow(mygo.WindowOptions{
-			Title:         "Plume",
-			Width:         1440,
-			Height:        900,
-			MinWidth:      1060,
-			MinHeight:     680,
-			TitleBarStyle: mygo.TitleBarHiddenInset,
-			Content:       myui.View(BuildAppView(model)),
-		})
+		winOpts := buildInitialWindowOptions(model)
+		win := mygo.NewWindow(winOpts)
 		model.win = win
+		if _, _, _, _, _, wasMaxed := model.SavedWindowBounds(); wasMaxed {
+			win.Maximize()
+		}
+
+		// 监听窗口移动、缩放与最大化变化，300ms 防抖落盘，关闭或退出前强制立即保存
+		var saveGeomMu sync.Mutex
+		var saveGeomTimer *time.Timer
+		captureAndScheduleSave := func(immediate bool) {
+			if win.IsDestroyed() || win.IsMinimized() || win.IsFullScreen() {
+				return
+			}
+			b := win.Bounds()
+			model.RecordWindowBounds(b.X, b.Y, b.Width, b.Height, win.IsMaximized())
+			saveGeomMu.Lock()
+			if saveGeomTimer != nil {
+				saveGeomTimer.Stop()
+				saveGeomTimer = nil
+			}
+			if immediate {
+				saveGeomMu.Unlock()
+				model.SavePrefs()
+				return
+			}
+			saveGeomTimer = time.AfterFunc(300*time.Millisecond, func() {
+				model.SavePrefs()
+			})
+			saveGeomMu.Unlock()
+		}
+		win.OnMove(func() { captureAndScheduleSave(false) })
+		win.OnResize(func() { captureAndScheduleSave(false) })
+		win.OnMaximize(func() { captureAndScheduleSave(false) })
+		win.OnUnmaximize(func() { captureAndScheduleSave(false) })
+		win.OnClose(func(_ *mygo.CloseEvent) { captureAndScheduleSave(true) })
 
 		// 创建窗口级单例原生 WKWebView 复用渲染 HTML 邮件（ScrollToContainer 避免双滚动条）
 		if wv, werr := win.NewWebView(mygo.WebViewOptions{
@@ -265,6 +292,10 @@ func Run(opts RunOptions) error {
 	})
 
 	mygo.App.OnBeforeQuit(func(_ *mygo.QuitEvent) {
+		if model.win != nil && !model.win.IsDestroyed() && !model.win.IsMinimized() && !model.win.IsFullScreen() {
+			b := model.win.Bounds()
+			model.RecordWindowBounds(b.X, b.Y, b.Width, b.Height, model.win.IsMaximized())
+		}
 		select {
 		case <-model.stopCh:
 		default:
@@ -337,4 +368,70 @@ func toFloat32Height(v any) (float32, bool) {
 	default:
 		return 0, false
 	}
+}
+
+// buildInitialWindowOptions 从本地偏好还原上次窗口尺寸与坐标，并做多显示器可见性校验，防止拔掉外接屏后窗口越界。
+func buildInitialWindowOptions(model *MailModel) mygo.WindowOptions {
+	const (
+		defaultW = 1440
+		defaultH = 900
+		minW     = 1060
+		minH     = 680
+	)
+	x, y, w, h, hasPos, _ := model.SavedWindowBounds()
+	if w < minW {
+		w = defaultW
+	}
+	if h < minH {
+		h = defaultH
+	}
+
+	opts := mygo.WindowOptions{
+		Title:         "Plume",
+		Width:         w,
+		Height:        h,
+		MinWidth:      minW,
+		MinHeight:     minH,
+		TitleBarStyle: mygo.TitleBarHiddenInset,
+		Content:       myui.View(BuildAppView(model)),
+	}
+
+	displays := mygo.Screen.Displays()
+	if hasPos && isRectVisibleOnDisplays(mygo.Rectangle{X: x, Y: y, Width: w, Height: h}, displays) {
+		opts.Position = &mygo.Point{X: x, Y: y}
+		return opts
+	}
+
+	// 若上次所在外接屏已断开，按主屏工作区限制宽高并自动居中
+	if primary := mygo.Screen.PrimaryDisplay(); primary.WorkArea.Width > 0 && primary.WorkArea.Height > 0 {
+		if opts.Width > primary.WorkArea.Width {
+			opts.Width = max(minW, primary.WorkArea.Width-40)
+		}
+		if opts.Height > primary.WorkArea.Height {
+			opts.Height = max(minH, primary.WorkArea.Height-40)
+		}
+	}
+	return opts
+}
+
+// isRectVisibleOnDisplays 校验窗口矩形是否至少有足够标题栏与内容区域落在某个在线显示器的工作区内。
+func isRectVisibleOnDisplays(r mygo.Rectangle, displays []mygo.Display) bool {
+	if len(displays) == 0 {
+		return true
+	}
+	for _, d := range displays {
+		wa := d.WorkArea
+		if wa.Width <= 0 || wa.Height <= 0 {
+			wa = d.Bounds
+		}
+		left := max(r.X, wa.X)
+		top := max(r.Y, wa.Y)
+		right := min(r.X+r.Width, wa.X+wa.Width)
+		bottom := min(r.Y+r.Height, wa.Y+wa.Height)
+		// 至少有 200x100 在可见工作区内，且顶部标题栏未完全跑出屏幕上沿
+		if right-left >= 200 && bottom-top >= 100 && r.Y >= wa.Y-20 {
+			return true
+		}
+	}
+	return false
 }

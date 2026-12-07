@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -69,8 +70,12 @@ type MailModel struct {
 	activeFolderID  *myui.Signal[string] // ScopeAccountFolder 时表示具体某账号的远端文件夹 ID
 	activeFolderTxt *myui.Signal[string]
 	searchQuery     *myui.Signal[string]
-	selectedID      *myui.Signal[string]
-	readerScroll    *myui.ScrollState
+	selectedID        *myui.Signal[string]
+	readerScroll      *myui.ScrollState
+	listScroll        *myui.ScrollState
+	folderLoadingMore *myui.Signal[bool]
+	folderHasMore     *myui.Signal[bool]
+	folderTotalCount  *myui.Signal[int]
 
 	// 过滤与排序
 	filterOnlyUnread *myui.Signal[bool]
@@ -93,6 +98,7 @@ type MailModel struct {
 	darkMode            *myui.Signal[bool]
 	listDensity         *myui.Signal[string] // "comfortable" | "compact"
 	autoSyncMinutes     *myui.Signal[int]    // 0 / 1 / 3 / 5 / 15
+	syncLimit           *myui.Signal[int]    // 30 / 50 / 100 / 200（默认 50）
 	groupByThread       *myui.Signal[bool]
 	markReadOnOpen      *myui.Signal[bool]
 	blockRemoteImages   *myui.Signal[bool]
@@ -108,17 +114,41 @@ type MailModel struct {
 	aggregatedSenders   *myui.Signal[map[string]bool]
 
 	// AI 助手配置与摘要缓存
-	aiProvider       *myui.Signal[string]
-	aiBaseURL        *myui.Signal[string]
-	aiModel          *myui.Signal[string]
-	aiAPIKeyInput    *myui.Signal[string] // 表单临时输入，不回显旧 key
-	aiKeyConfigured  *myui.Signal[bool]
-	aiTesting        *myui.Signal[bool]
-	aiTestMsg        *myui.Signal[string]
-	aiTestErr        *myui.Signal[string]
-	aiSummaries      *myui.Signal[map[string]ai.SummaryResult]
-	aiSummaryLoading *myui.Signal[bool]
-	aiSummaryErr     *myui.Signal[string]
+	aiProvider        *myui.Signal[string]
+	aiBaseURL         *myui.Signal[string]
+	aiModel           *myui.Signal[string]
+	aiAPIKeyInput     *myui.Signal[string] // 表单临时输入，不回显旧 key
+	aiShowAPIKey      *myui.Signal[bool]
+	aiKeyConfigured   *myui.Signal[bool]
+	aiLanguage        *myui.Signal[string] // "auto" | "zh" | "en"
+	aiStyle           *myui.Signal[string] // "concise" | "detailed" | "action"
+	aiAutoSummary     *myui.Signal[bool]
+	aiCustomPrompt    *myui.Signal[string]
+	aiAvailableModels *myui.Signal[[]string]
+	aiModelsLoading   *myui.Signal[bool]
+	aiModelsErr       *myui.Signal[string]
+	aiModelFilter     *myui.Signal[string]
+	aiTesting         *myui.Signal[bool]
+	aiTestMsg         *myui.Signal[string]
+	aiTestErr         *myui.Signal[string]
+	aiSummaries       *myui.Signal[map[string]ai.SummaryResult]
+	aiSummaryLoading  *myui.Signal[bool]
+	aiSummaryErr      *myui.Signal[string]
+
+	// Arc UI 邮件列表右键菜单
+	contextMenu *myui.Signal[MailContextMenuState]
+
+	// 存储空间清理中心
+	storageStats        *myui.Signal[mail.LocalStorageStats]
+	cleanupAccountID    *myui.Signal[string]
+	cleanupMode         *myui.Signal[mail.CleanupMode]
+	cleanupMinSizeMB    *myui.Signal[int]
+	cleanupOlderDays    *myui.Signal[int]
+	cleanupSkipStarred  *myui.Signal[bool]
+	cleanupSelectedIDs  *myui.Signal[map[string]bool]
+	cleanupRunning      *myui.Signal[bool]
+	cleanupProgressText *myui.Signal[string]
+	cleanupConfirmPerm  *myui.Signal[bool]
 
 	// 弹出菜单
 	composeMenuOpen *myui.Signal[bool]
@@ -138,10 +168,12 @@ type MailModel struct {
 	composeQuotedHeader *myui.Signal[string]
 	composeQuotedBody   *myui.Signal[string]
 	composeIncludeQuote *myui.Signal[bool]
-	composeInReplyTo    *myui.Signal[string]
-	composeReferences   *myui.Signal[string]
-	composeThreadID     *myui.Signal[string]
-	composeSending      *myui.Signal[bool]
+	composeInReplyTo     *myui.Signal[string]
+	composeReferences    *myui.Signal[string]
+	composeThreadID      *myui.Signal[string]
+	composeSending       *myui.Signal[bool]
+	composeFormatBarOpen *myui.Signal[bool]
+	composeAttachments   *myui.Signal[[]mail.OutgoingAttachment]
 
 	// 邮箱账号管理大弹窗（左侧账号列表 + 右侧编辑/新建配置）
 	manageAccountsOpen *myui.Signal[bool]
@@ -196,6 +228,15 @@ type MailModel struct {
 	contactDialogName   *myui.Signal[string]
 	contactDialogEmail  *myui.Signal[string]
 	contactDialogSearch *myui.Signal[string]
+
+	// 主窗口上次大小、位置与最大化状态记忆（重启后精确还原）
+	winGeomMu   sync.Mutex
+	winWidth    int
+	winHeight   int
+	winX        int
+	winY        int
+	winHasPos   bool
+	winMaxed    bool
 
 	// 派生 Memo
 	filteredMessages *myui.Memo[[]mail.Message]
@@ -263,6 +304,22 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 	initAutoSync := prefs.AutoSyncMinutes
 	if initAutoSync < 0 {
 		initAutoSync = 3
+	}
+	initSyncLimit := prefs.SyncLimit
+	if initSyncLimit <= 0 {
+		initSyncLimit = 50
+	}
+	initAILang := prefs.AILanguage
+	if initAILang != "auto" && initAILang != "zh" && initAILang != "en" {
+		initAILang = "auto"
+	}
+	initAIStyle := prefs.AIStyle
+	if initAIStyle != "concise" && initAIStyle != "detailed" && initAIStyle != "action" {
+		initAIStyle = "concise"
+	}
+	var initStorage mail.LocalStorageStats
+	if engine != nil {
+		initStorage = mail.InspectLocalStorage(engine.Store().RootDir())
 	}
 
 	initAIProvider := strings.TrimSpace(prefs.AIProvider)
@@ -336,6 +393,10 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		searchQuery:            myui.NewSignal(""),
 		selectedID:             myui.NewSignal(initSelected),
 		readerScroll:           myui.NewScrollState(),
+		listScroll:             myui.NewScrollState(),
+		folderLoadingMore:      myui.NewSignal(false),
+		folderHasMore:          myui.NewSignal(false),
+		folderTotalCount:       myui.NewSignal(0),
 		filterOnlyUnread:       myui.NewSignal(false),
 		filterOnlyAttach:       myui.NewSignal(false),
 		filterOnlyStar:         myui.NewSignal(false),
@@ -350,6 +411,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		darkMode:               myui.NewSignal(initDark),
 		listDensity:            myui.NewSignal(initDensity),
 		autoSyncMinutes:        myui.NewSignal(initAutoSync),
+		syncLimit:              myui.NewSignal(initSyncLimit),
 		groupByThread:          myui.NewSignal(prefs.GroupByThread),
 		markReadOnOpen:         myui.NewSignal(prefs.MarkReadOnOpen),
 		blockRemoteImages:      myui.NewSignal(prefs.BlockRemoteImages),
@@ -363,17 +425,43 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		preferPlainText:        myui.NewSignal(prefs.PreferPlainText),
 		htmlBodyHeight:         myui.NewSignal[float32](540),
 		aggregatedSenders:      myui.NewSignalFunc(prefs.AggregatedSenders, nil),
+		winWidth:               prefs.WindowWidth,
+		winHeight:              prefs.WindowHeight,
+		winX:                   prefs.WindowX,
+		winY:                   prefs.WindowY,
+		winHasPos:              prefs.WindowHasPos,
+		winMaxed:               prefs.WindowMaximized,
 		aiProvider:             myui.NewSignal(initAIProvider),
 		aiBaseURL:              myui.NewSignal(initAIBaseURL),
 		aiModel:                myui.NewSignal(initAIModel),
 		aiAPIKeyInput:          myui.NewSignal(""),
+		aiShowAPIKey:           myui.NewSignal(false),
 		aiKeyConfigured:        myui.NewSignal(initAIConfigured),
+		aiLanguage:             myui.NewSignal(initAILang),
+		aiStyle:                myui.NewSignal(initAIStyle),
+		aiAutoSummary:          myui.NewSignal(prefs.AIAutoSummary),
+		aiCustomPrompt:         myui.NewSignal(prefs.AICustomPrompt),
+		aiAvailableModels:      myui.NewSignalFunc([]string(nil), slices.Equal),
+		aiModelsLoading:        myui.NewSignal(false),
+		aiModelsErr:            myui.NewSignal(""),
+		aiModelFilter:          myui.NewSignal(""),
 		aiTesting:              myui.NewSignal(false),
 		aiTestMsg:              myui.NewSignal(""),
 		aiTestErr:              myui.NewSignal(""),
 		aiSummaries:            myui.NewSignalFunc(map[string]ai.SummaryResult{}, nil),
 		aiSummaryLoading:       myui.NewSignal(false),
 		aiSummaryErr:           myui.NewSignal(""),
+		contextMenu:            newMailContextMenuState(),
+		storageStats:           myui.NewSignal(initStorage),
+		cleanupAccountID:       myui.NewSignal(""),
+		cleanupMode:            myui.NewSignal(mail.CleanupModeLarge),
+		cleanupMinSizeMB:       myui.NewSignal(1),
+		cleanupOlderDays:       myui.NewSignal(0),
+		cleanupSkipStarred:     myui.NewSignal(true),
+		cleanupSelectedIDs:     myui.NewSignalFunc(map[string]bool{}, nil),
+		cleanupRunning:         myui.NewSignal(false),
+		cleanupProgressText:    myui.NewSignal(""),
+		cleanupConfirmPerm:     myui.NewSignal(false),
 		composeMenuOpen:        myui.NewSignal(false),
 		sortMenuOpen:           myui.NewSignal(false),
 		filterMenuOpen:         myui.NewSignal(false),
@@ -393,6 +481,8 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		composeReferences:      myui.NewSignal(""),
 		composeThreadID:        myui.NewSignal(""),
 		composeSending:         myui.NewSignal(false),
+		composeFormatBarOpen:   myui.NewSignal(false),
+		composeAttachments:     myui.NewSignalFunc([]mail.OutgoingAttachment(nil), nil),
 		manageAccountsOpen:     myui.NewSignal(false),
 		manageSelectedID:       myui.NewSignal(""),
 		addProviderType:        myui.NewSignal(mail.ProviderGmail),
@@ -843,12 +933,17 @@ func (m *MailModel) SavePrefs() {
 	if density != "comfortable" && density != "compact" {
 		density = "comfortable"
 	}
+	m.winGeomMu.Lock()
+	ww, wh, wx, wy, wHasPos, wMaxed := m.winWidth, m.winHeight, m.winX, m.winY, m.winHasPos, m.winMaxed
+	m.winGeomMu.Unlock()
+
 	_ = m.engine.Store().SavePrefs(store.Prefs{
 		ThemeMode:           mode,
 		SidebarWidth:        m.sidebarWidth.Peek(),
 		ListWidth:           m.listWidth.Peek(),
 		AggregatedSenders:   m.aggregatedSenders.Peek(),
 		AutoSyncMinutes:     m.autoSyncMinutes.Peek(),
+		SyncLimit:           m.syncLimit.Peek(),
 		PreferPlainText:     m.preferPlainText.Peek(),
 		ListDensity:         density,
 		GroupByThread:       m.groupByThread.Peek(),
@@ -861,7 +956,38 @@ func (m *MailModel) SavePrefs() {
 		AIProvider:          m.aiProvider.Peek(),
 		AIBaseURL:           strings.TrimSpace(m.aiBaseURL.Peek()),
 		AIModel:             strings.TrimSpace(m.aiModel.Peek()),
+		AILanguage:          m.aiLanguage.Peek(),
+		AIStyle:             m.aiStyle.Peek(),
+		AIAutoSummary:       m.aiAutoSummary.Peek(),
+		AICustomPrompt:      strings.TrimSpace(m.aiCustomPrompt.Peek()),
+		WindowWidth:         ww,
+		WindowHeight:        wh,
+		WindowX:             wx,
+		WindowY:             wy,
+		WindowHasPos:        wHasPos,
+		WindowMaximized:     wMaxed,
 	})
+}
+
+// SavedWindowBounds 返回上次持久化保存的主窗口大小、位置与最大化状态。
+func (m *MailModel) SavedWindowBounds() (x, y, w, h int, hasPos, maximized bool) {
+	m.winGeomMu.Lock()
+	defer m.winGeomMu.Unlock()
+	return m.winX, m.winY, m.winWidth, m.winHeight, m.winHasPos, m.winMaxed
+}
+
+// RecordWindowBounds 记录主窗口当前位置与尺寸；最大化时仅更新最大化标志并保留普通态几何尺寸。
+func (m *MailModel) RecordWindowBounds(x, y, w, h int, maximized bool) {
+	m.winGeomMu.Lock()
+	defer m.winGeomMu.Unlock()
+	m.winMaxed = maximized
+	if !maximized && w >= 600 && h >= 400 {
+		m.winX = x
+		m.winY = y
+		m.winWidth = w
+		m.winHeight = h
+		m.winHasPos = true
+	}
 }
 
 // SetListDensity 设置邮件列表密度（"comfortable" | "compact"）并持久化。
@@ -1008,8 +1134,68 @@ func (m *MailModel) SelectAIProvider(id string) {
 	} else if isKnownAIPresetModel(m.aiModel.Peek()) {
 		m.aiModel.Set("")
 	}
+	m.aiAvailableModels.Set(nil)
+	m.aiModelsErr.Set("")
+	m.aiModelFilter.Set("")
 	m.aiTestMsg.Set("")
 	m.aiTestErr.Set("")
+}
+
+// FetchAIModels 调用远端 /models 接口拉取当前供应商支持的对话模型清单。
+func (m *MailModel) FetchAIModels() {
+	if m.aiModelsLoading.Peek() {
+		return
+	}
+	cfg := ai.Config{
+		Provider: m.aiProvider.Peek(),
+		BaseURL:  strings.TrimSpace(m.aiBaseURL.Peek()),
+		Model:    strings.TrimSpace(m.aiModel.Peek()),
+	}
+	apiKey := m.resolvedAIKey()
+	if cfg.BaseURL == "" {
+		m.aiModelsErr.Set("请先填写接口地址 Base URL")
+		return
+	}
+	if apiKey == "" && !isLocalAIBaseURL(cfg.BaseURL) && ai.PresetByID(cfg.Provider).RequiresKey {
+		m.aiModelsErr.Set("请先输入或保存 API Key 后再获取模型列表")
+		return
+	}
+	m.aiModelsLoading.Set(true)
+	m.aiModelsErr.Set("")
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		models, err := ai.ListModels(ctx, cfg, apiKey)
+		m.dispatch(func() {
+			m.aiModelsLoading.Set(false)
+			if err != nil {
+				m.aiModelsErr.Set(err.Error())
+				return
+			}
+			m.aiAvailableModels.Set(models)
+			if len(models) == 0 {
+				m.aiModelsErr.Set("接口未返回可用模型，请手动填写模型名称")
+				return
+			}
+			m.aiTestMsg.Set(fmt.Sprintf("已获取 %d 个可用模型", len(models)))
+		})
+	}()
+}
+
+// SetSyncLimit 设置单次默认同步封数（30 / 50 / 100 / 200）并持久化。
+func (m *MailModel) SetSyncLimit(limit int) {
+	if limit < 10 {
+		limit = 30
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	m.syncLimit.Set(limit)
+	if m.engine != nil {
+		m.engine.SetDefaultSyncLimit(limit)
+	}
+	m.SavePrefs()
+	m.Notify(fmt.Sprintf("已设置默认每次同步 %d 封邮件", limit))
 }
 
 // SaveAIConfig 持久化 AI 供应商与模型配置，并将新输入的 API Key 加密存入系统钥匙串。
@@ -1058,9 +1244,12 @@ func (m *MailModel) TestAIConnection() {
 		return
 	}
 	cfg := ai.Config{
-		Provider: m.aiProvider.Peek(),
-		BaseURL:  strings.TrimSpace(m.aiBaseURL.Peek()),
-		Model:    strings.TrimSpace(m.aiModel.Peek()),
+		Provider:     m.aiProvider.Peek(),
+		BaseURL:      strings.TrimSpace(m.aiBaseURL.Peek()),
+		Model:        strings.TrimSpace(m.aiModel.Peek()),
+		Language:     m.aiLanguage.Peek(),
+		Style:        m.aiStyle.Peek(),
+		CustomPrompt: strings.TrimSpace(m.aiCustomPrompt.Peek()),
 	}
 	apiKey := m.resolvedAIKey()
 
@@ -1082,14 +1271,14 @@ func (m *MailModel) TestAIConnection() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		err := ai.TestConnection(ctx, cfg, apiKey)
+		latency, err := ai.TestConnectionWithLatency(ctx, cfg, apiKey)
 		m.dispatch(func() {
 			m.aiTesting.Set(false)
 			if err != nil {
 				m.aiTestErr.Set(err.Error())
 				return
 			}
-			m.aiTestMsg.Set("连接成功，模型响应正常")
+			m.aiTestMsg.Set(fmt.Sprintf("连接成功 · %d ms · %s", latency.Milliseconds(), cfg.Model))
 		})
 	}()
 }
@@ -1108,9 +1297,12 @@ func (m *MailModel) fetchAISummaryForSelected(force bool) {
 		}
 	}
 	cfg := ai.Config{
-		Provider: m.aiProvider.Peek(),
-		BaseURL:  strings.TrimSpace(m.aiBaseURL.Peek()),
-		Model:    strings.TrimSpace(m.aiModel.Peek()),
+		Provider:     m.aiProvider.Peek(),
+		BaseURL:      strings.TrimSpace(m.aiBaseURL.Peek()),
+		Model:        strings.TrimSpace(m.aiModel.Peek()),
+		Language:     m.aiLanguage.Peek(),
+		Style:        m.aiStyle.Peek(),
+		CustomPrompt: strings.TrimSpace(m.aiCustomPrompt.Peek()),
 	}
 	apiKey := m.resolvedAIKey()
 	if apiKey == "" && !isLocalAIBaseURL(cfg.BaseURL) {
@@ -1236,9 +1428,14 @@ func (m *MailModel) SelectMessage(id string) {
 		}
 	}
 
-	if changed && m.aiSummaryOpen.Peek() && m.aiKeyConfigured.Peek() {
-		if _, ok := m.aiSummaries.Peek()[id]; !ok {
-			m.fetchAISummaryForSelected(false)
+	if changed && m.aiKeyConfigured.Peek() {
+		if m.aiAutoSummary.Peek() && !m.aiSummaryOpen.Peek() {
+			m.aiSummaryOpen.Set(true)
+		}
+		if m.aiSummaryOpen.Peek() {
+			if _, ok := m.aiSummaries.Peek()[id]; !ok {
+				m.fetchAISummaryForSelected(false)
+			}
 		}
 	}
 }
@@ -1294,12 +1491,43 @@ func (m *MailModel) SelectAccountFolder(acctID, folderID, folderName string, _ m
 	m.activeAccountID.Set(acctID)
 	m.activeFolderID.Set(folderID)
 	m.activeFolderTxt.Set(folderName)
+	m.listScroll.ScrollTo(0, 0)
+	m.syncCurrentFolderPageState()
 	m.ensureSelectionVisible()
 
-	// 若该远端文件夹尚未在冷却期内同步过，复用 IMAP 长连接按需后台静默拉取
+	// 若该远端文件夹尚未在冷却期内同步过，复用 IMAP 长连接按需流式分批拉取
 	if m.engine != nil && !m.isDemoMode.Peek() && folderID != "" && !m.engine.RecentlySyncedFolder(acctID, folderID, 45*time.Second) {
 		go m.syncSpecificFolder(acctID, folderID)
 	}
+}
+
+func (m *MailModel) syncCurrentFolderPageState() {
+	if m.engine == nil || m.isDemoMode.Peek() {
+		m.folderHasMore.Set(false)
+		m.folderLoadingMore.Set(false)
+		m.folderTotalCount.Set(0)
+		return
+	}
+	if m.activeScope.Peek() == ScopeAccountFolder {
+		acctID, folderID := m.activeAccountID.Peek(), m.activeFolderID.Peek()
+		ps := m.engine.FolderPage(acctID, folderID)
+		m.folderHasMore.Set(ps.HasMore)
+		m.folderLoadingMore.Set(ps.LoadingMore)
+		m.folderTotalCount.Set(int(ps.TotalMessages))
+		return
+	}
+	if m.activeScope.Peek() == ScopeQuick && m.activeView.Peek() == ViewAllInbox {
+		if acctID := m.activeAccountID.Peek(); acctID != "" {
+			ps := m.engine.FolderPage(acctID, "INBOX")
+			m.folderHasMore.Set(ps.HasMore)
+			m.folderLoadingMore.Set(ps.LoadingMore)
+			m.folderTotalCount.Set(int(ps.TotalMessages))
+			return
+		}
+	}
+	m.folderHasMore.Set(false)
+	m.folderLoadingMore.Set(false)
+	m.folderTotalCount.Set(0)
 }
 
 func (m *MailModel) syncSpecificFolder(acctID, folderID string) {
@@ -1307,18 +1535,72 @@ func (m *MailModel) syncSpecificFolder(acctID, folderID string) {
 		m.syncing.Set(true)
 		m.syncStatus.Set("同步中…")
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	limit := m.syncLimit.Peek()
+	if limit <= 0 {
+		limit = 50
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	_, err := m.engine.SyncAccount(ctx, acctID, mail.SyncOptions{FolderID: folderID, MaxResults: 24})
+	_, err := m.engine.SyncAccount(ctx, acctID, mail.SyncOptions{
+		FolderID:   folderID,
+		MaxResults: limit,
+		OnBatch: func(_ []mail.Message) {
+			m.reloadFromEngine()
+		},
+	})
 	m.reloadFromEngine()
 	m.dispatch(func() {
 		m.syncing.Set(false)
+		m.syncCurrentFolderPageState()
 		if err != nil {
 			m.syncStatus.Set("")
 			return
 		}
 		m.syncStatus.Set(time.Now().Format("15:04"))
 	})
+}
+
+// LoadMoreCurrentFolder 滚动接近分类文件夹（或单账号收件箱）底部时自动按页拉取更早的历史邮件。
+func (m *MailModel) LoadMoreCurrentFolder() {
+	if m.engine == nil || m.isDemoMode.Peek() || m.folderLoadingMore.Peek() {
+		return
+	}
+	acctID := m.activeAccountID.Peek()
+	folderID := m.activeFolderID.Peek()
+	if m.activeScope.Peek() == ScopeQuick && m.activeView.Peek() == ViewAllInbox && acctID != "" {
+		folderID = "INBOX"
+	} else if m.activeScope.Peek() != ScopeAccountFolder {
+		return
+	}
+	if acctID == "" || folderID == "" {
+		return
+	}
+	ps := m.engine.FolderPage(acctID, folderID)
+	if !ps.HasMore || ps.LoadingMore || ps.OldestSeq <= 1 {
+		m.folderHasMore.Set(false)
+		return
+	}
+	m.folderLoadingMore.Set(true)
+	limit := m.syncLimit.Peek()
+	if limit <= 0 {
+		limit = 50
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		_, hasMore, err := m.engine.LoadOlderMessages(ctx, acctID, folderID, limit, func() {
+			m.reloadFromEngine()
+		})
+		m.reloadFromEngine()
+		m.dispatch(func() {
+			m.folderLoadingMore.Set(false)
+			m.folderHasMore.Set(hasMore)
+			m.syncCurrentFolderPageState()
+			if err != nil {
+				m.Notify("加载更早邮件失败：" + err.Error())
+			}
+		})
+	}()
 }
 
 func (m *MailModel) ToggleAccountExpanded(acctID string) {
@@ -1509,16 +1791,23 @@ func (m *MailModel) RefreshInbox() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		n, err := m.engine.SyncAll(ctx)
-		// 若当前正停留在具体某个子文件夹，一并刷新它
+		n, err := m.engine.SyncAllStream(ctx, func() {
+			m.reloadFromEngine()
+		})
+		// 若当前正停留在具体某个子文件夹，一并流式刷新它
 		if m.activeScope.Peek() == ScopeAccountFolder {
 			if acctID, folderID := m.activeAccountID.Peek(), m.activeFolderID.Peek(); acctID != "" && folderID != "" && folderID != "INBOX" {
-				_, _ = m.engine.SyncAccount(ctx, acctID, mail.SyncOptions{FolderID: folderID, MaxResults: 24})
+				_, _ = m.engine.SyncAccount(ctx, acctID, mail.SyncOptions{
+					FolderID:   folderID,
+					MaxResults: m.syncLimit.Peek(),
+					OnBatch:    func(_ []mail.Message) { m.reloadFromEngine() },
+				})
 			}
 		}
 		m.reloadFromEngine()
 		m.dispatch(func() {
 			m.syncing.Set(false)
+			m.syncCurrentFolderPageState()
 			if err != nil {
 				m.syncStatus.Set("")
 				m.Notify("同步失败：" + err.Error())
@@ -2136,7 +2425,102 @@ func (m *MailModel) OpenReplyCompose(mode, presetBody string) {
 		m.composeReferences.Set("")
 		m.composeThreadID.Set("")
 	}
+	m.composeAttachments.Set(nil)
 	m.composeOpen.Set(true)
+}
+
+// PickComposeAttachments 打开系统原生文件选择器，为当前撰写/回复邮件添加本地附件。
+func (m *MailModel) PickComposeAttachments() {
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:   m.win,
+			Title:    "选择要添加的附件",
+			Multiple: true,
+		})
+		if err != nil || len(paths) == 0 {
+			return
+		}
+		var added []mail.OutgoingAttachment
+		for _, p := range paths {
+			info, serr := os.Stat(p)
+			if serr != nil || info.IsDir() {
+				continue
+			}
+			added = append(added, mail.OutgoingAttachment{
+				Path:     p,
+				Filename: filepath.Base(p),
+				Size:     info.Size(),
+			})
+		}
+		if len(added) == 0 {
+			return
+		}
+		m.dispatch(func() {
+			cur := append([]mail.OutgoingAttachment(nil), m.composeAttachments.Peek()...)
+			seen := map[string]bool{}
+			for _, a := range cur {
+				seen[a.Path] = true
+			}
+			for _, a := range added {
+				if !seen[a.Path] {
+					cur = append(cur, a)
+					seen[a.Path] = true
+				}
+			}
+			m.composeAttachments.Set(cur)
+		})
+	}()
+}
+
+// RemoveComposeAttachment 从当前撰写/回复邮件中移除指定本地附件。
+func (m *MailModel) RemoveComposeAttachment(path string) {
+	cur := m.composeAttachments.Peek()
+	out := make([]mail.OutgoingAttachment, 0, len(cur))
+	for _, a := range cur {
+		if a.Path != path {
+			out = append(out, a)
+		}
+	}
+	m.composeAttachments.Set(out)
+}
+
+// InsertComposeFormat 向撰写正文末尾追加快捷格式片段（供顶部格式工具条使用）。
+func (m *MailModel) InsertComposeFormat(snippet string) {
+	cur := m.composeBody.Peek()
+	if cur != "" && !strings.HasSuffix(cur, "\n") && strings.HasPrefix(snippet, "\n") {
+		m.composeBody.Set(cur + snippet)
+		return
+	}
+	if cur != "" && !strings.HasSuffix(cur, "\n") && !strings.HasSuffix(cur, " ") && !strings.HasPrefix(snippet, "\n") {
+		m.composeBody.Set(cur + " " + snippet)
+		return
+	}
+	m.composeBody.Set(cur + strings.TrimPrefix(snippet, "\n"))
+}
+
+// ToggleComposeSignatureInline 快速切换撰写时的签名状态，并在正文末尾实时同步追加或移除签名。
+func (m *MailModel) ToggleComposeSignatureInline() {
+	next := !m.signatureEnabled.Peek()
+	m.signatureEnabled.Set(next)
+	m.SavePrefs()
+	sig := strings.TrimSpace(m.signatureText.Peek())
+	if sig == "" {
+		if next {
+			m.Notify("已开启签名，可在「设置 → 撰写与签名」编辑签名内容")
+		}
+		return
+	}
+	block := "-- \n" + sig
+	cur := m.composeBody.Peek()
+	if next {
+		if !strings.Contains(cur, sig) {
+			m.composeBody.Set(m.withSignature(cur))
+		}
+	} else {
+		cleaned := strings.ReplaceAll(cur, "\n\n"+block, "")
+		cleaned = strings.ReplaceAll(cleaned, block, "")
+		m.composeBody.Set(strings.TrimRight(cleaned, "\n"))
+	}
 }
 
 func extractEmailAddr(raw string) string {
@@ -2276,26 +2660,35 @@ func (m *MailModel) MessagesWithContact(email string) []mail.Message {
 	if target == "" {
 		return nil
 	}
+	selfEmails := make(map[string]bool)
+	for _, a := range m.accounts.Get() {
+		if addr := strings.ToLower(strings.TrimSpace(a.Email)); addr != "" {
+			selfEmails[addr] = true
+		}
+	}
 	seen := map[string]bool{}
 	var out []mail.Message
 	for _, msg := range m.messages.Get() {
 		if msg.Deleted {
 			continue
 		}
-		matched := strings.EqualFold(extractEmailAddr(msg.FromEmail), target)
-		if !matched {
+		fromAddr := strings.ToLower(strings.TrimSpace(extractEmailAddr(msg.FromEmail)))
+		// 1. 对方直接发来的邮件
+		matched := fromAddr == target
+		// 2. 我方发出且收件人或抄送包含对方的邮件（过滤掉第三方群发给多人的无关通知）
+		if !matched && (msg.FolderRole == mail.RoleSent || selfEmails[fromAddr]) {
 			for _, addr := range msg.To {
 				if strings.EqualFold(extractEmailAddr(addr), target) {
 					matched = true
 					break
 				}
 			}
-		}
-		if !matched {
-			for _, addr := range msg.Cc {
-				if strings.EqualFold(extractEmailAddr(addr), target) {
-					matched = true
-					break
+			if !matched {
+				for _, addr := range msg.Cc {
+					if strings.EqualFold(extractEmailAddr(addr), target) {
+						matched = true
+						break
+					}
 				}
 			}
 		}
@@ -2478,6 +2871,7 @@ func (m *MailModel) OpenCompose(to, subject, body string) {
 	m.composeInReplyTo.Set("")
 	m.composeReferences.Set("")
 	m.composeThreadID.Set("")
+	m.composeAttachments.Set(nil)
 	if accts := m.accounts.Peek(); len(accts) > 0 && m.composeFromID.Peek() == "" {
 		m.composeFromID.Set(accts[0].ID)
 	}
@@ -2577,6 +2971,7 @@ func (m *MailModel) SendComposedEmail(asDraft bool) {
 		m.composeBody.Set("")
 		m.composeQuotedHeader.Set("")
 		m.composeQuotedBody.Set("")
+		m.composeAttachments.Set(nil)
 		m.Notify(msgTxt)
 		return
 	}
@@ -2584,20 +2979,22 @@ func (m *MailModel) SendComposedEmail(asDraft bool) {
 	inReplyTo := strings.TrimSpace(m.composeInReplyTo.Peek())
 	refs := strings.TrimSpace(m.composeReferences.Peek())
 	threadID := strings.TrimSpace(m.composeThreadID.Peek())
+	attachments := append([]mail.OutgoingAttachment(nil), m.composeAttachments.Peek()...)
 
 	m.composeSending.Set(true)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		req := mail.SendRequest{
-			AccountID:  fromAcct.ID,
-			To:         toList,
-			Cc:         ccList,
-			Subject:    sub,
-			BodyText:   body,
-			InReplyTo:  inReplyTo,
-			References: refs,
-			ThreadID:   threadID,
+			AccountID:   fromAcct.ID,
+			To:          toList,
+			Cc:          ccList,
+			Subject:     sub,
+			BodyText:    body,
+			InReplyTo:   inReplyTo,
+			References:  refs,
+			ThreadID:    threadID,
+			Attachments: attachments,
 		}
 		var err error
 		if asDraft {
@@ -2622,6 +3019,7 @@ func (m *MailModel) SendComposedEmail(asDraft bool) {
 			m.composeBody.Set("")
 			m.composeQuotedHeader.Set("")
 			m.composeQuotedBody.Set("")
+			m.composeAttachments.Set(nil)
 			if asDraft {
 				m.Notify("草稿已保存")
 			} else {
@@ -2894,4 +3292,236 @@ func foldersMapEqual(a, b map[string][]mail.Folder) bool {
 		}
 	}
 	return true
+}
+
+// CopyToClipboard 将文本复制到系统剪贴板并弹出轻提示。
+func (m *MailModel) CopyToClipboard(text, label string) {
+	txt := strings.TrimSpace(text)
+	if txt == "" {
+		return
+	}
+	mygo.Clipboard.WriteText(txt)
+	m.Notify("已复制" + label)
+}
+
+// ToggleReadByID 切换指定邮件的已读/未读状态并双向同步云端（供右键菜单使用）。
+func (m *MailModel) ToggleReadByID(msg mail.Message) {
+	nextUnread := !msg.Unread
+	m.mutateMessage(msg.ID, func(e *mail.Message) {
+		e.Unread = nextUnread
+	})
+	if m.engine != nil && msg.Provider != mail.ProviderDemo {
+		go func(acctID, remoteID string, read bool) {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_ = m.engine.SetRead(ctx, acctID, remoteID, read)
+		}(msg.AccountID, msg.RemoteID, !nextUnread)
+	}
+	if nextUnread {
+		m.Notify("已标记为未读")
+	} else {
+		m.Notify("已标记为已读")
+	}
+}
+
+// ToggleStarByID 切换指定邮件的红旗/星标状态并双向同步云端（供右键菜单使用）。
+func (m *MailModel) ToggleStarByID(msg mail.Message) {
+	nextStar := !msg.Starred
+	m.mutateMessage(msg.ID, func(e *mail.Message) {
+		e.Starred = nextStar
+	})
+	if m.engine != nil && msg.Provider != mail.ProviderDemo {
+		go func(acctID, remoteID string, starred bool) {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_ = m.engine.SetStarred(ctx, acctID, remoteID, starred)
+		}(msg.AccountID, msg.RemoteID, nextStar)
+	}
+	if nextStar {
+		m.Notify("已添加红旗标记")
+	} else {
+		m.Notify("已取消红旗标记")
+	}
+}
+
+// RefreshLocalStorageStats 刷新本机缓存与日志磁盘占用统计。
+func (m *MailModel) RefreshLocalStorageStats() {
+	if m.engine == nil {
+		return
+	}
+	m.storageStats.Set(mail.InspectLocalStorage(m.engine.Store().RootDir()))
+}
+
+// ClearLocalCacheNow 清除本地离线邮件缓存（保留账号与凭据），释放磁盘空间。
+func (m *MailModel) ClearLocalCacheNow() {
+	if m.engine == nil {
+		m.Notify("演示模式下无本地磁盘缓存")
+		return
+	}
+	m.engine.ClearLocalCache()
+	m.reloadFromEngine()
+	m.RefreshLocalStorageStats()
+	m.Notify("已清空本地邮件缓存，点击刷新可随时重新同步")
+}
+
+// ClearLocalLogsNow 清理本地历史运行日志释放磁盘空间。
+func (m *MailModel) ClearLocalLogsNow() {
+	if m.engine == nil {
+		return
+	}
+	freed, err := mail.ClearLocalLogs(m.engine.Store().RootDir())
+	m.RefreshLocalStorageStats()
+	if err != nil {
+		m.Notify("清理日志失败：" + err.Error())
+		return
+	}
+	m.Notify("已清理本地日志，释放 " + mail.FormatByteSize(freed))
+}
+
+// CleanupSummaryNow 根据当前清理筛选条件响应式计算命中的候选邮件清单与可释放空间。
+func (m *MailModel) CleanupSummaryNow() mail.CleanupSummary {
+	minMB := m.cleanupMinSizeMB.Get()
+	if minMB <= 0 {
+		minMB = 1
+	}
+	return mail.FilterCleanupCandidates(m.messages.Get(), mail.CleanupFilter{
+		AccountID:     m.cleanupAccountID.Get(),
+		Mode:          m.cleanupMode.Get(),
+		MinSizeBytes:  int64(minMB) * 1024 * 1024,
+		OlderThanDays: m.cleanupOlderDays.Get(),
+		SkipStarred:   m.cleanupSkipStarred.Get(),
+	})
+}
+
+// ToggleCleanupSelect 切换清理清单中单封邮件的勾选状态。
+func (m *MailModel) ToggleCleanupSelect(id string) {
+	m.cleanupConfirmPerm.Set(false)
+	cur := m.cleanupSelectedIDs.Peek()
+	next := make(map[string]bool, len(cur)+1)
+	for k, v := range cur {
+		next[k] = v
+	}
+	if next[id] {
+		delete(next, id)
+	} else {
+		next[id] = true
+	}
+	m.cleanupSelectedIDs.Set(next)
+}
+
+// SelectAllCleanupCandidates 全选或取消全选当前命中的全部清理候选邮件。
+func (m *MailModel) SelectAllCleanupCandidates(selectAll bool) {
+	m.cleanupConfirmPerm.Set(false)
+	if !selectAll {
+		m.cleanupSelectedIDs.Set(map[string]bool{})
+		return
+	}
+	minMB := m.cleanupMinSizeMB.Peek()
+	if minMB <= 0 {
+		minMB = 1
+	}
+	sum := mail.FilterCleanupCandidates(m.messages.Peek(), mail.CleanupFilter{
+		AccountID:     m.cleanupAccountID.Peek(),
+		Mode:          m.cleanupMode.Peek(),
+		MinSizeBytes:  int64(minMB) * 1024 * 1024,
+		OlderThanDays: m.cleanupOlderDays.Peek(),
+		SkipStarred:   m.cleanupSkipStarred.Peek(),
+	})
+	next := make(map[string]bool, len(sum.Candidates))
+	for _, c := range sum.Candidates {
+		next[c.Message.ID] = true
+	}
+	m.cleanupSelectedIDs.Set(next)
+}
+
+// ExecuteCleanup 对已勾选的候选邮件执行批量清理：permanent=false 移至废纸篓，permanent=true 云端彻底删除释放配额。
+func (m *MailModel) ExecuteCleanup(permanent bool) {
+	if m.cleanupRunning.Peek() {
+		return
+	}
+	sel := m.cleanupSelectedIDs.Peek()
+	if len(sel) == 0 {
+		m.Notify("请先勾选要清理的邮件")
+		return
+	}
+	if permanent && !m.cleanupConfirmPerm.Peek() {
+		m.cleanupConfirmPerm.Set(true)
+		return
+	}
+	m.cleanupConfirmPerm.Set(false)
+
+	// 收集勾选的目标邮件
+	var targets []mail.Message
+	var totalBytes int64
+	for _, msg := range m.messages.Peek() {
+		if sel[msg.ID] {
+			targets = append(targets, msg)
+			sz, _ := mail.EstimateMessageBytes(msg)
+			totalBytes += sz
+		}
+	}
+	if len(targets) == 0 {
+		m.Notify("未找到待清理的邮件")
+		return
+	}
+
+	if m.engine == nil || m.isDemoMode.Peek() {
+		cur := m.messages.Peek()
+		kept := make([]mail.Message, 0, len(cur))
+		for _, msg := range cur {
+			if sel[msg.ID] {
+				if !permanent {
+					msg.Deleted = true
+					kept = append(kept, msg)
+				}
+				continue
+			}
+			kept = append(kept, msg)
+		}
+		m.messages.Set(kept)
+		m.cleanupSelectedIDs.Set(map[string]bool{})
+		m.ensureSelectionVisible()
+		m.Notify(fmt.Sprintf("已清理 %d 封邮件，预计释放 %s", len(targets), mail.FormatByteSize(totalBytes)))
+		return
+	}
+
+	m.cleanupRunning.Set(true)
+	m.cleanupProgressText.Set(fmt.Sprintf("正在清理 0 / %d…", len(targets)))
+	go func() {
+		done := 0
+		failed := 0
+		for i, msg := range targets {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			var err error
+			if permanent {
+				err = m.engine.PermanentDeleteMessage(ctx, msg)
+			} else {
+				err = m.engine.Trash(ctx, msg.AccountID, msg.RemoteID)
+			}
+			cancel()
+			if err != nil {
+				failed++
+			} else {
+				done++
+			}
+			curIdx := i + 1
+			m.dispatch(func() {
+				m.cleanupProgressText.Set(fmt.Sprintf("正在清理 %d / %d…", curIdx, len(targets)))
+			})
+		}
+		m.reloadFromEngine()
+		m.dispatch(func() {
+			m.cleanupRunning.Set(false)
+			m.cleanupProgressText.Set("")
+			m.cleanupSelectedIDs.Set(map[string]bool{})
+			m.RefreshLocalStorageStats()
+			if failed > 0 {
+				m.Notify(fmt.Sprintf("已清理 %d 封（%d 封失败），约释放 %s", done, failed, mail.FormatByteSize(totalBytes)))
+			} else if permanent {
+				m.Notify(fmt.Sprintf("已永久彻底清除 %d 封邮件，约释放 %s", done, mail.FormatByteSize(totalBytes)))
+			} else {
+				m.Notify(fmt.Sprintf("已将 %d 封邮件移至废纸篓，约释放 %s", done, mail.FormatByteSize(totalBytes)))
+			}
+		})
+	}()
 }

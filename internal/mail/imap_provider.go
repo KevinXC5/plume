@@ -298,9 +298,10 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 		if targetBox == "" {
 			targetBox = "INBOX"
 		}
+		q := strings.TrimSpace(opts.Query)
 		// 手动刷新、定时同步或 IDLE 唤醒同步 INBOX 时总是强制向云端拉取最新文件夹列表，
-		// 确保网页端/手机端新建、重命名或删除的文件夹第一时间双向同步。
-		forceList := opts.Query == "" && (strings.TrimSpace(opts.FolderID) == "" || strings.EqualFold(targetBox, "INBOX"))
+		// 确保网页端/手机端新建、重命名或删除的文件夹第一时间双向同步；历史翻页复用缓存列表。
+		forceList := q == "" && opts.BeforeSeq == 0 && (strings.TrimSpace(opts.FolderID) == "" || strings.EqualFold(targetBox, "INBOX"))
 		folders, err := p.listFoldersLocked(c, forceList)
 		if err != nil {
 			return err
@@ -313,13 +314,34 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 
 		maxResults := opts.MaxResults
 		if maxResults <= 0 {
-			maxResults = 32
+			maxResults = 50
 		}
 
-		var messages []Message
-		if sel.NumMessages > 0 {
-			var seqSet imap.SeqSet
-			if q := strings.TrimSpace(opts.Query); q != "" {
+		// 列表同步每封仅抓取前 512 KiB（足够覆盖绝大多数邮件头、纯文本与 HTML 正文），
+		// 避免 1 封含超大附件的邮件阻塞 iCloud/Gmail 等整箱同步；大附件点击下载时再按需完整拉取。
+		bodySection := &imap.FetchItemBodySection{
+			Peek:    true,
+			Partial: &imap.SectionPartial{Offset: 0, Size: 512 * 1024},
+		}
+		fetchOpts := &imap.FetchOptions{
+			UID:          true,
+			Flags:        true,
+			Envelope:     true,
+			InternalDate: true,
+			BodySection:  []*imap.FetchItemBodySection{bodySection},
+		}
+		folderRole := roleForIMAPMailbox(targetBox, folders)
+
+		var (
+			messages  []Message
+			oldestSeq uint32
+			hasMore   bool
+		)
+
+		if q != "" {
+			// 搜索模式：保持既有远端 SEARCH + 一次性拉取逻辑
+			if sel.NumMessages > 0 {
+				var seqSet imap.SeqSet
 				sr, serr := c.Search(&imap.SearchCriteria{
 					Or: [][2]imap.SearchCriteria{{
 						{Header: []imap.SearchCriteriaHeaderField{{Key: "Subject", Value: q}}},
@@ -333,47 +355,113 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 					}
 					seqSet.AddNum(nums...)
 				}
-			} else {
-				var start uint32 = 1
-				if sel.NumMessages > uint32(maxResults) {
-					start = sel.NumMessages - uint32(maxResults) + 1
+				if len(seqSet) > 0 {
+					fetched, err := c.Fetch(seqSet, fetchOpts).Collect()
+					if err != nil {
+						return fmt.Errorf("拉取邮件内容失败: %w", err)
+					}
+					messages = make([]Message, 0, len(fetched))
+					for _, item := range fetched {
+						messages = append(messages, p.convertIMAPMessage(item, bodySection, targetBox, folderRole))
+					}
+					sort.SliceStable(messages, func(i, j int) bool {
+						return messages[i].Date.After(messages[j].Date)
+					})
 				}
-				seqSet.AddRange(start, sel.NumMessages)
 			}
+		} else {
+			// 非搜索模式：支持分页游标 BeforeSeq 与从新到旧流式分批拉取
+			if opts.BeforeSeq == 1 {
+				result = &SyncResult{
+					Folders:       folders,
+					Messages:      nil,
+					SyncedAt:      time.Now(),
+					TotalMessages: sel.NumMessages,
+					OldestSeq:     1,
+					HasMore:       false,
+				}
+				return nil
+			}
+			if sel.NumMessages > 0 {
+				var end uint32
+				if opts.BeforeSeq == 0 {
+					end = sel.NumMessages
+				} else {
+					end = opts.BeforeSeq - 1
+					if end > sel.NumMessages {
+						end = sel.NumMessages
+					}
+				}
+				if end == 0 {
+					result = &SyncResult{
+						Folders:       folders,
+						Messages:      nil,
+						SyncedAt:      time.Now(),
+						TotalMessages: sel.NumMessages,
+						OldestSeq:     1,
+						HasMore:       false,
+					}
+					return nil
+				}
 
-			if len(seqSet) > 0 {
-				// 列表同步每封仅抓取前 512 KiB（足够覆盖绝大多数邮件头、纯文本与 HTML 正文），
-				// 避免 1 封含超大附件的邮件阻塞 iCloud/Gmail 等整箱同步；大附件点击下载时再按需完整拉取。
-				bodySection := &imap.FetchItemBodySection{
-					Peek:    true,
-					Partial: &imap.SectionPartial{Offset: 0, Size: 512 * 1024},
+				var start uint32 = 1
+				if end > uint32(maxResults) {
+					start = end - uint32(maxResults) + 1
 				}
-				fetchOpts := &imap.FetchOptions{
-					UID:          true,
-					Flags:        true,
-					Envelope:     true,
-					InternalDate: true,
-					BodySection:  []*imap.FetchItemBodySection{bodySection},
-				}
-				fetched, err := c.Fetch(seqSet, fetchOpts).Collect()
-				if err != nil {
-					return fmt.Errorf("拉取邮件内容失败: %w", err)
-				}
-				folderRole := roleForIMAPMailbox(targetBox, folders)
-				for _, item := range fetched {
-					msg := p.convertIMAPMessage(item, bodySection, targetBox, folderRole)
-					messages = append(messages, msg)
+
+				// 从新到旧按每批 8 封分段 Fetch，每批解析完毕立即通过 OnBatch 流式回传给上层渲染
+				const batchSize uint32 = 8
+				messages = make([]Message, 0, end-start+1)
+				curEnd := end
+				for curEnd >= start {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					curStart := start
+					if curEnd-start >= batchSize {
+						curStart = curEnd - batchSize + 1
+					}
+					var batchSet imap.SeqSet
+					batchSet.AddRange(curStart, curEnd)
+
+					// 每批单独续期连接超时，避免大批量同步被单次默认超时误杀
+					applyConnDeadline(ctx, p.pooledConn, 25*time.Second)
+					fetched, err := c.Fetch(batchSet, fetchOpts).Collect()
+					if err != nil {
+						return fmt.Errorf("拉取邮件内容失败: %w", err)
+					}
+					batchMsgs := make([]Message, 0, len(fetched))
+					for _, item := range fetched {
+						batchMsgs = append(batchMsgs, p.convertIMAPMessage(item, bodySection, targetBox, folderRole))
+					}
+					sort.SliceStable(batchMsgs, func(i, j int) bool {
+						return batchMsgs[i].Date.After(batchMsgs[j].Date)
+					})
+					messages = append(messages, batchMsgs...)
+					if opts.OnBatch != nil && len(batchMsgs) > 0 {
+						opts.OnBatch(batchMsgs)
+					}
+
+					if curStart <= start {
+						break
+					}
+					curEnd = curStart - 1
 				}
 				sort.SliceStable(messages, func(i, j int) bool {
 					return messages[i].Date.After(messages[j].Date)
 				})
+				oldestSeq = start
+				hasMore = start > 1
 			}
 		}
 
 		result = &SyncResult{
-			Folders:  folders,
-			Messages: messages,
-			SyncedAt: time.Now(),
+			Folders:       folders,
+			Messages:      messages,
+			SyncedAt:      time.Now(),
+			TotalMessages: sel.NumMessages,
+			OldestSeq:     oldestSeq,
+			HasMore:       hasMore,
 		}
 		return nil
 	})
@@ -784,6 +872,29 @@ func (p *IMAPProvider) Trash(ctx context.Context, remoteID string) error {
 		}
 
 		// 极少数无废纸篓目录的自建服务器：直接标记删除并清除。
+		if err := c.Store(uidSet, &imap.StoreFlags{
+			Op:     imap.StoreFlagsAdd,
+			Silent: true,
+			Flags:  []imap.Flag{imap.FlagDeleted},
+		}, nil).Close(); err != nil {
+			return err
+		}
+		return p.expungeUIDLocked(c, uidSet)
+	})
+}
+
+// PermanentDelete 直接在云端对邮件标记 \Deleted 并执行 EXPUNGE，立即永久删除以释放邮箱服务器配额。
+func (p *IMAPProvider) PermanentDelete(ctx context.Context, remoteID string) error {
+	box, uid, err := splitRemoteID(remoteID)
+	if err != nil {
+		return err
+	}
+	return p.withPooledClient(ctx, func(c *imapclient.Client) error {
+		if _, err := c.Select(box, nil).Wait(); err != nil {
+			return err
+		}
+		var uidSet imap.UIDSet
+		uidSet.AddNum(uid)
 		if err := c.Store(uidSet, &imap.StoreFlags{
 			Op:     imap.StoreFlagsAdd,
 			Silent: true,

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
@@ -255,8 +256,21 @@ func renderEmailListPane(m *MailModel) {
 			})
 		})
 
-		// 邮件列表（ForStore 细粒度按行更新，零全量重建）
-		myui.ScrollView().Style(
+		// 监听列表滚动到底部附近，自动续载更早的历史邮件（零轮询，仅在滚近底部且有更多历史时异步触发）
+		myui.Effect(func() {
+			maxY := m.listScroll.MaxY()
+			y := m.listScroll.Y()
+			hasMore := m.folderHasMore.Get()
+			loading := m.folderLoadingMore.Get()
+			if hasMore && !loading && maxY > 60 && y >= maxY-140 {
+				go m.dispatch(func() {
+					m.LoadMoreCurrentFolder()
+				})
+			}
+		})
+
+		// 邮件列表（ForStore 细粒度按行更新，零全量重建；绑定 TrackScroll 实现滚动触底续载历史邮件）
+		myui.ScrollView().TrackScroll(m.listScroll).Style(
 			s.Grow(1),
 			s.Width(s.Fill),
 			s.MinHeight(0),
@@ -302,6 +316,41 @@ func renderEmailListPane(m *MailModel) {
 
 				myui.ForStore(m.filteredMessages, func(e mail.Message) string { return e.ID }, func(item *myui.Store[mail.Message]) {
 					renderEmailRow(m, item)
+				})
+
+				// 底部历史分页加载提示与手动触发按钮（向下滚动自动加载，也可直接点击）
+				showLoadMore := myui.NewMemo(func() bool {
+					return !isEmpty.Get() && (m.folderHasMore.Get() || m.folderLoadingMore.Get())
+				})
+				myui.Show(showLoadMore, func() {
+					myui.Row().Style(
+						s.Width(s.Fill),
+						s.Padding(8, 0, 4, 0),
+						centerBoth,
+					).Children(func() {
+						myui.Row().Style(
+							s.Height(30), s.Padding(0, 14), s.Radius(8), centerBoth, s.Gap(6),
+							s.Cursor(s.CursorPointer),
+							s.Background(colSubtleBg),
+							s.BorderWidth(1), s.BorderColor(colBorder),
+							s.Hover(s.Background(colNavHover), s.BorderColor(colBorderStrong)),
+							s.Pressed(s.Scale(0.97)),
+							myui.Animate(trTactile),
+						).OnClick(func() {
+							m.LoadMoreCurrentFolder()
+						}).Children(func() {
+							myui.Text(func() string {
+								if m.folderLoadingMore.Get() {
+									return "正在加载更早邮件…"
+								}
+								total := m.folderTotalCount.Get()
+								if total > 0 {
+									return "加载更早邮件（共 " + strconv.Itoa(total) + " 封）"
+								}
+								return "加载更早邮件"
+							}).Style(s.FontSize(12), s.TextColor(colTextSecondary))
+						})
+					})
 				})
 			})
 		})
@@ -371,6 +420,8 @@ func renderEmailRow(m *MailModel, item *myui.Store[mail.Message]) {
 		myui.Animate(trRow),
 	).OnClick(func() {
 		m.SelectMessage(id)
+	}).OnPointer(func(ev myui.PointerEvent) {
+		handleMailContextMenuPointer(m.contextMenu, ev, item.Peek())
 	}).Children(func() {
 		// 32px 低饱和莫兰迪磨砂圆形头像
 		myui.Row().Style(

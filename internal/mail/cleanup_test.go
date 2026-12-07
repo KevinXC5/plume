@@ -1,0 +1,498 @@
+package mail
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/KevinXC5/plume/internal/applog"
+)
+
+func TestEstimateMessageBytes(t *testing.T) {
+	// 1. 空邮件至少包含 1024 字节基础邮件头开销。
+	total, attachBytes := EstimateMessageBytes(Message{})
+	if total != 1024 || attachBytes != 0 {
+		t.Fatalf("空邮件估算错误: got total=%d attach=%d, want 1024 / 0", total, attachBytes)
+	}
+
+	// 2. 正文与多附件累加，且忽略异常负值附件大小。
+	msg := Message{
+		BodyText: strings.Repeat("a", 500),
+		BodyHTML: strings.Repeat("b", 1500),
+		Attachments: []Attachment{
+			{ID: "1", Filename: "doc.pdf", Size: 2 << 20},
+			{ID: "2", Filename: "img.png", Size: 512 << 10},
+			{ID: "3", Filename: "bad.bin", Size: -100},
+		},
+	}
+	wantAttach := int64((2 << 20) + (512 << 10))
+	wantTotal := int64(1024+500+1500) + wantAttach
+	total, attachBytes = EstimateMessageBytes(msg)
+	if attachBytes != wantAttach {
+		t.Fatalf("附件字节估算错误: got %d, want %d", attachBytes, wantAttach)
+	}
+	if total != wantTotal {
+		t.Fatalf("总字节估算错误: got %d, want %d", total, wantTotal)
+	}
+}
+
+func TestCleanupModes(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	messages := []Message{
+		{
+			ID:        "a1:large-10m",
+			AccountID: "a1",
+			Date:      now.AddDate(0, 0, -10),
+			BodyText:  "大附件视频",
+			HasAttach: true,
+			Attachments: []Attachment{
+				{ID: "att1", Filename: "video.mp4", Size: 10 << 20},
+			},
+			FolderRole: RoleInbox,
+		},
+		{
+			ID:        "a1:large-2m",
+			AccountID: "a1",
+			Date:      now.AddDate(0, 0, -20),
+			BodyText:  "中等文档",
+			HasAttach: true,
+			Attachments: []Attachment{
+				{ID: "att2", Filename: "deck.pdf", Size: 2 << 20},
+			},
+			FolderRole: RoleInbox,
+		},
+		{
+			ID:         "a1:small-attach-flag",
+			AccountID:  "a1",
+			Date:       now.AddDate(0, 0, -5),
+			BodyText:   "仅标记 HasAttach 的小邮件",
+			HasAttach:  true,
+			FolderRole: RoleInbox,
+		},
+		{
+			ID:        "a1:small-attach-slice",
+			AccountID: "a1",
+			Date:      now.AddDate(0, 0, -4),
+			BodyText:  "Attachments 非空但 HasAttach=false",
+			Attachments: []Attachment{
+				{ID: "att3", Filename: "note.txt", Size: 4096},
+			},
+			FolderRole: RoleSent,
+		},
+		{
+			ID:         "a1:plain-small",
+			AccountID:  "a1",
+			Date:       now.AddDate(0, 0, -3),
+			BodyText:   "普通纯文本邮件",
+			FolderRole: RoleInbox,
+		},
+		{
+			ID:        "a1:deleted-large",
+			AccountID: "a1",
+			Date:      now.AddDate(0, 0, -15),
+			Deleted:   true,
+			HasAttach: true,
+			Attachments: []Attachment{
+				{ID: "att4", Filename: "deleted.zip", Size: 15 << 20},
+			},
+			FolderRole: RoleInbox,
+		},
+		{
+			ID:         "a1:trash-role",
+			AccountID:  "a1",
+			Date:       now.AddDate(0, 0, -8),
+			BodyText:   "在废纸篓目录中",
+			FolderRole: RoleTrash,
+		},
+		{
+			ID:         "a1:spam-role",
+			AccountID:  "a1",
+			Date:       now.AddDate(0, 0, -12),
+			BodyText:   "垃圾广告邮件",
+			FolderRole: RoleSpam,
+		},
+	}
+
+	// 1. CleanupModeLarge：默认 1MB 阈值，过滤掉已删除邮件。
+	largeDefault := FilterCleanupCandidates(messages, CleanupFilter{
+		Mode:        CleanupModeLarge,
+		SkipStarred: true,
+		Now:         now,
+	})
+	assertCandidateIDs(t, "CleanupModeLarge(default 1MB)", largeDefault, []string{
+		"a1:large-10m",
+		"a1:large-2m",
+	})
+
+	// 2. CleanupModeLarge：自定义 5MB 阈值。
+	large5M := FilterCleanupCandidates(messages, CleanupFilter{
+		Mode:         CleanupModeLarge,
+		MinSizeBytes: 5 << 20,
+		SkipStarred:  true,
+		Now:          now,
+	})
+	assertCandidateIDs(t, "CleanupModeLarge(5MB)", large5M, []string{
+		"a1:large-10m",
+	})
+
+	// 3. CleanupModeLarge：自定义 20MB 阈值无命中。
+	large20M := FilterCleanupCandidates(messages, CleanupFilter{
+		Mode:         CleanupModeLarge,
+		MinSizeBytes: 20 << 20,
+		SkipStarred:  true,
+		Now:          now,
+	})
+	if large20M.TotalCount != 0 || large20M.TotalBytes != 0 {
+		t.Fatalf("20MB 阈值应无命中: got count=%d bytes=%d", large20M.TotalCount, large20M.TotalBytes)
+	}
+
+	// 4. CleanupModeAttachments：命中 HasAttach 或 len(Attachments)>0 的未删除邮件。
+	attRes := FilterCleanupCandidates(messages, CleanupFilter{
+		Mode:        CleanupModeAttachments,
+		SkipStarred: true,
+		Now:         now,
+	})
+	assertCandidateIDs(t, "CleanupModeAttachments", attRes, []string{
+		"a1:large-10m",
+		"a1:large-2m",
+		"a1:small-attach-slice",
+		"a1:small-attach-flag",
+	})
+	if attRes.TotalAttaches != 3 {
+		t.Fatalf("CleanupModeAttachments 附件总数错误: got %d, want 3", attRes.TotalAttaches)
+	}
+
+	// 5. CleanupModeAll：全部未删除邮件（包含 RoleTrash/RoleSpam 且 Deleted=false 的邮件，不含 Deleted=true）。
+	allRes := FilterCleanupCandidates(messages, CleanupFilter{
+		Mode:        CleanupModeAll,
+		SkipStarred: true,
+		Now:         now,
+	})
+	if allRes.TotalCount != 7 {
+		t.Fatalf("CleanupModeAll 命中数错误: got %d, want 7", allRes.TotalCount)
+	}
+	for _, c := range allRes.Candidates {
+		if c.Message.Deleted {
+			t.Fatalf("CleanupModeAll 不应包含已删除邮件: %s", c.Message.ID)
+		}
+	}
+
+	// 6. CleanupModeTrashSpam：仅命中 Deleted / RoleTrash / RoleSpam。
+	trashRes := FilterCleanupCandidates(messages, CleanupFilter{
+		Mode:        CleanupModeTrashSpam,
+		SkipStarred: true,
+		Now:         now,
+	})
+	assertCandidateIDs(t, "CleanupModeTrashSpam", trashRes, []string{
+		"a1:deleted-large",
+		"a1:trash-role",
+		"a1:spam-role",
+	})
+
+	// 7. 未知模式返回空结果。
+	unknownRes := FilterCleanupCandidates(messages, CleanupFilter{
+		Mode: CleanupMode("unknown"),
+		Now:  now,
+	})
+	if unknownRes.TotalCount != 0 {
+		t.Fatalf("未知模式应返回空结果: got %d", unknownRes.TotalCount)
+	}
+}
+
+func TestCleanupTimeThresholds(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	messages := []Message{
+		{ID: "d-10", AccountID: "a1", Date: now.AddDate(0, 0, -10)},
+		{ID: "d-30-exact", AccountID: "a1", Date: now.AddDate(0, 0, -30)}, // 恰好等于 cutoff，不算早于
+		{ID: "d-31", AccountID: "a1", Date: now.AddDate(0, 0, -31)},
+		{ID: "d-95", AccountID: "a1", Date: now.AddDate(0, 0, -95)},
+		{ID: "d-400", AccountID: "a1", Date: now.AddDate(0, 0, -400)},
+		{ID: "d-zero", AccountID: "a1", Date: time.Time{}}, // 零时间
+	}
+
+	// OlderThanDays=0：不限时间（包含所有未删除邮件，含零时间）。
+	res0 := FilterCleanupCandidates(messages, CleanupFilter{
+		Mode:          CleanupModeAll,
+		OlderThanDays: 0,
+		Now:           now,
+	})
+	if res0.TotalCount != 6 {
+		t.Fatalf("OlderThanDays=0 应命中全部 6 封: got %d", res0.TotalCount)
+	}
+
+	// OlderThanDays=30：命中 31/95/400 天前，排除 10/30(exact)/零时间。
+	res30 := FilterCleanupCandidates(messages, CleanupFilter{
+		Mode:          CleanupModeAll,
+		OlderThanDays: 30,
+		Now:           now,
+	})
+	assertCandidateIDs(t, "OlderThanDays=30", res30, []string{"d-400", "d-95", "d-31"})
+
+	// OlderThanDays=90：命中 95/400 天前。
+	res90 := FilterCleanupCandidates(messages, CleanupFilter{
+		Mode:          CleanupModeAll,
+		OlderThanDays: 90,
+		Now:           now,
+	})
+	assertCandidateIDs(t, "OlderThanDays=90", res90, []string{"d-400", "d-95"})
+
+	// OlderThanDays=365：仅命中 400 天前。
+	res365 := FilterCleanupCandidates(messages, CleanupFilter{
+		Mode:          CleanupModeAll,
+		OlderThanDays: 365,
+		Now:           now,
+	})
+	assertCandidateIDs(t, "OlderThanDays=365", res365, []string{"d-400"})
+
+	// Now 为零值时自动回退 time.Now()。
+	realNowMsgs := []Message{
+		{ID: "old-real", AccountID: "a1", Date: time.Now().AddDate(-2, 0, 0)},
+		{ID: "new-real", AccountID: "a1", Date: time.Now().Add(-time.Hour)},
+	}
+	resDefaultNow := FilterCleanupCandidates(realNowMsgs, CleanupFilter{
+		Mode:          CleanupModeAll,
+		OlderThanDays: 365,
+	})
+	assertCandidateIDs(t, "Now 默认取当前时间", resDefaultNow, []string{"old-real"})
+}
+
+func TestCleanupSkipStarredAndAccountFilter(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	messages := []Message{
+		{ID: "a1:star", AccountID: "a1", Date: now.AddDate(0, 0, -50), Starred: true, BodyText: strings.Repeat("x", 200)},
+		{ID: "a1:norm", AccountID: "a1", Date: now.AddDate(0, 0, -50), Starred: false, BodyText: strings.Repeat("x", 100)},
+		{ID: "a2:star", AccountID: "a2", Date: now.AddDate(0, 0, -50), Starred: true, BodyText: strings.Repeat("x", 300)},
+		{ID: "a2:norm", AccountID: "a2", Date: now.AddDate(0, 0, -50), Starred: false, BodyText: strings.Repeat("x", 50)},
+	}
+
+	// 1. 全部账号 + SkipStarred=true：仅返回非星标邮件。
+	resSkip := FilterCleanupCandidates(messages, CleanupFilter{
+		Mode:        CleanupModeAll,
+		SkipStarred: true,
+		Now:         now,
+	})
+	assertCandidateIDs(t, "SkipStarred=true", resSkip, []string{"a1:norm", "a2:norm"})
+
+	// 2. 全部账号 + SkipStarred=false：包含星标邮件。
+	resKeep := FilterCleanupCandidates(messages, CleanupFilter{
+		Mode:        CleanupModeAll,
+		SkipStarred: false,
+		Now:         now,
+	})
+	assertCandidateIDs(t, "SkipStarred=false", resKeep, []string{"a2:star", "a1:star", "a1:norm", "a2:norm"})
+
+	// 3. 指定账号 a1 + SkipStarred=false。
+	resAcct := FilterCleanupCandidates(messages, CleanupFilter{
+		AccountID:   "a1",
+		Mode:        CleanupModeAll,
+		SkipStarred: false,
+		Now:         now,
+	})
+	assertCandidateIDs(t, "AccountID=a1", resAcct, []string{"a1:star", "a1:norm"})
+}
+
+func TestCleanupDedupAndSorting(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	messages := []Message{
+		{
+			ID:        "same-size-newer",
+			AccountID: "a1",
+			Date:      now.AddDate(0, 0, -10),
+			BodyText:  strings.Repeat("a", 500),
+		},
+		{
+			ID:        "same-size-older",
+			AccountID: "a1",
+			Date:      now.AddDate(0, 0, -40),
+			BodyText:  strings.Repeat("b", 500),
+		},
+		{
+			ID:        "biggest",
+			AccountID: "a1",
+			Date:      now.AddDate(0, 0, -2),
+			BodyText:  strings.Repeat("c", 100),
+			Attachments: []Attachment{
+				{ID: "att1", Size: 3 << 20},
+				{ID: "att2", Size: 1 << 20},
+			},
+			HasAttach: true,
+		},
+		// 重复 ID 应被去重，不重复计入汇总。
+		{
+			ID:        "biggest",
+			AccountID: "a1",
+			Date:      now.AddDate(0, 0, -2),
+			BodyText:  strings.Repeat("c", 100),
+			Attachments: []Attachment{
+				{ID: "att1", Size: 3 << 20},
+				{ID: "att2", Size: 1 << 20},
+			},
+			HasAttach: true,
+		},
+	}
+
+	summary := FilterCleanupCandidates(messages, CleanupFilter{
+		Mode:        CleanupModeAll,
+		SkipStarred: true,
+		Now:         now,
+	})
+
+	// 排序应为：biggest (最大) -> same-size-older (同体积更旧) -> same-size-newer (同体积较新)。
+	assertCandidateIDs(t, "去重与排序", summary, []string{
+		"biggest",
+		"same-size-older",
+		"same-size-newer",
+	})
+
+	wantBigBytes := int64(1024 + 100 + (4 << 20))
+	wantSmallBytes := int64(1024 + 500)
+	wantTotalBytes := wantBigBytes + wantSmallBytes*2
+
+	if summary.TotalCount != 3 {
+		t.Fatalf("TotalCount 错误: got %d, want 3", summary.TotalCount)
+	}
+	if summary.TotalBytes != wantTotalBytes {
+		t.Fatalf("TotalBytes 错误: got %d, want %d", summary.TotalBytes, wantTotalBytes)
+	}
+	if summary.TotalAttaches != 2 {
+		t.Fatalf("TotalAttaches 错误: got %d, want 2", summary.TotalAttaches)
+	}
+	if summary.Candidates[0].AttachBytes != 4<<20 || summary.Candidates[0].AttachCount != 2 {
+		t.Fatalf("候选项附件统计错误: got bytes=%d count=%d",
+			summary.Candidates[0].AttachBytes, summary.Candidates[0].AttachCount)
+	}
+}
+
+func TestLocalStorageInspectAndClearLogs(t *testing.T) {
+	// 1. 空目录与不存在目录应安全返回零值，不报错。
+	if st := InspectLocalStorage(""); st != (LocalStorageStats{}) {
+		t.Fatalf("空路径应返回零值: got %+v", st)
+	}
+	missingDir := filepath.Join(t.TempDir(), "not-exists")
+	if st := InspectLocalStorage(missingDir); st != (LocalStorageStats{}) {
+		t.Fatalf("不存在目录应返回零值: got %+v", st)
+	}
+	if freed, err := ClearLocalLogs(missingDir); err != nil || freed != 0 {
+		t.Fatalf("清理不存在目录应返回 0, nil: got freed=%d err=%v", freed, err)
+	}
+
+	// 2. 构造 cache/ 与 logs/ 文件，验证统计精度。
+	root := t.TempDir()
+	cacheDir := filepath.Join(root, "cache")
+	cacheSub := filepath.Join(cacheDir, "nested")
+	logsDir := filepath.Join(root, "logs")
+	if err := os.MkdirAll(cacheSub, 0o700); err != nil {
+		t.Fatalf("创建 cache 子目录失败: %v", err)
+	}
+	if err := os.MkdirAll(logsDir, 0o700); err != nil {
+		t.Fatalf("创建 logs 目录失败: %v", err)
+	}
+
+	writeTestFile(t, filepath.Join(cacheDir, "a1.json"), 1200)
+	writeTestFile(t, filepath.Join(cacheSub, "a2.json"), 800)
+
+	// 初始化活跃日志，模拟正在写入的 plume.log 与历史滚动日志。
+	activeLogPath := filepath.Join(logsDir, "plume.log")
+	logger, err := applog.Init(applog.Options{
+		FilePath:     activeLogPath,
+		MaxFileBytes: 1 << 20,
+		MaxBackups:   3,
+	})
+	if err != nil {
+		t.Fatalf("初始化 applog 失败: %v", err)
+	}
+	t.Cleanup(func() {
+		applog.Close()
+		_ = logger.Close()
+	})
+
+	if _, err := logger.Write([]byte(strings.Repeat("L", 300))); err != nil {
+		t.Fatalf("写入活跃日志失败: %v", err)
+	}
+	writeTestFile(t, filepath.Join(logsDir, "plume.log.1"), 500)
+	writeTestFile(t, filepath.Join(logsDir, "plume.log.2"), 700)
+
+	stats := InspectLocalStorage(root)
+	if stats.CacheFiles != 2 || stats.CacheBytes != 2000 {
+		t.Fatalf("缓存统计错误: got files=%d bytes=%d, want 2 / 2000", stats.CacheFiles, stats.CacheBytes)
+	}
+	if stats.LogFiles != 3 || stats.LogBytes != 1500 {
+		t.Fatalf("日志统计错误: got files=%d bytes=%d, want 3 / 1500", stats.LogFiles, stats.LogBytes)
+	}
+	if stats.TotalBytes != 3500 {
+		t.Fatalf("总占用统计错误: got %d, want 3500", stats.TotalBytes)
+	}
+
+	// 3. 执行 ClearLocalLogs：旧备份日志被删除，当前活跃日志保留但清零，缓存不受影响。
+	freed, err := ClearLocalLogs(root)
+	if err != nil {
+		t.Fatalf("ClearLocalLogs 返回错误: %v", err)
+	}
+	if freed != 1500 {
+		t.Fatalf("释放字节数错误: got %d, want 1500", freed)
+	}
+
+	// 活跃日志文件应保留且已清零。
+	activeInfo, err := os.Stat(activeLogPath)
+	if err != nil {
+		t.Fatalf("活跃日志文件应被保留: %v", err)
+	}
+	if activeInfo.Size() != 0 {
+		t.Fatalf("活跃日志文件应被清零: got size=%d", activeInfo.Size())
+	}
+
+	// 历史备份日志应已被删除。
+	for _, oldName := range []string{"plume.log.1", "plume.log.2"} {
+		if _, err := os.Stat(filepath.Join(logsDir, oldName)); !os.IsNotExist(err) {
+			t.Fatalf("旧日志文件 %s 应已被删除: err=%v", oldName, err)
+		}
+	}
+
+	// 再次巡检确认缓存未受影响且日志占用归零。
+	after := InspectLocalStorage(root)
+	if after.CacheFiles != 2 || after.CacheBytes != 2000 {
+		t.Fatalf("清理日志不应影响缓存: got %+v", after)
+	}
+	if after.LogBytes != 0 || after.LogFiles != 1 {
+		t.Fatalf("清理后日志统计异常: got %+v", after)
+	}
+}
+
+// 编译期验证 PermanentDeleter 接口签名符合预期。
+type stubPermanentDeleter struct{}
+
+func (stubPermanentDeleter) PermanentDelete(ctx context.Context, remoteID string) error {
+	return nil
+}
+
+var _ PermanentDeleter = stubPermanentDeleter{}
+
+func writeTestFile(t *testing.T, path string, size int) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(strings.Repeat("x", size)), 0o600); err != nil {
+		t.Fatalf("写入测试文件失败 (%s): %v", path, err)
+	}
+}
+
+func assertCandidateIDs(t *testing.T, label string, summary CleanupSummary, wantIDs []string) {
+	t.Helper()
+	if len(summary.Candidates) != len(wantIDs) {
+		got := make([]string, 0, len(summary.Candidates))
+		for _, c := range summary.Candidates {
+			got = append(got, c.Message.ID)
+		}
+		t.Fatalf("%s 命中数量不符: got %v (%d), want %v (%d)", label, got, len(got), wantIDs, len(wantIDs))
+	}
+	for i, want := range wantIDs {
+		if got := summary.Candidates[i].Message.ID; got != want {
+			t.Fatalf("%s 第 %d 项不符: got %q, want %q", label, i, got, want)
+		}
+	}
+}

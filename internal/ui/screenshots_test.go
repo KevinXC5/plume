@@ -270,7 +270,7 @@ func frameAsMacOSWindow(src *image.RGBA, dark bool, scale float64) *image.RGBA {
 		{cxPt: 40, fill: color.RGBA{0xFE, 0xBC, 0x2E, 0xFF}, stroke: color.RGBA{0xD8, 0x9E, 0x24, 0xFF}},
 		{cxPt: 60, fill: color.RGBA{0x28, 0xC8, 0x40, 0xFF}, stroke: color.RGBA{0x1A, 0xAB, 0x29, 0xFF}},
 	}
-	cy := ry + 20.0*scale
+	cy := ry + 24.0*scale
 	btnR := 6.0 * scale
 
 	for _, l := range lights {

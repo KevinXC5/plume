@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"mime/multipart"
 	"net/mail"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -271,6 +274,8 @@ func WrapEmailHTMLWithOptions(rawHTML string, dark bool, seq uint64, blockRemote
 	rootExtraCSS := "padding: 6px 4px 16px 4px;"
 	darkOverrideCSS := ""
 
+	scrollThumb := "rgba(100, 116, 139, 0.28)"
+	scrollHover := "rgba(84, 98, 234, 0.56)"
 	if dark {
 		outerBg = "#1A1B1E"
 		cardBg = "#1A1B1E"
@@ -279,6 +284,8 @@ func WrapEmailHTMLWithOptions(rawHTML string, dark bool, seq uint64, blockRemote
 		link = "#60A5FA"
 		border = "#2D3039"
 		quoteBg = "#22242B"
+		scrollThumb = "rgba(148, 163, 184, 0.28)"
+		scrollHover = "rgba(129, 140, 248, 0.62)"
 		colorScheme = "dark"
 		rootExtraCSS = "background: #1A1B1E; color: #E6E8EE; padding: 10px 6px 18px 6px;"
 		if rich {
@@ -316,24 +323,49 @@ func WrapEmailHTMLWithOptions(rawHTML string, dark bool, seq uint64, blockRemote
     font-size: 14.5px;
     line-height: 1.72;
     -webkit-font-smoothing: antialiased;
-    overflow: hidden !important;
+    overflow-x: hidden !important;
+    overflow-y: hidden !important;
     word-break: break-word;
   }
   #plume-mail-root {
     display: flow-root;
     max-width: 100%%;
     box-sizing: border-box;
-    overflow: hidden;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
     background: %s;
     %s
+  }
+  .plume-table-scroll {
+    max-width: 100%%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    padding-bottom: 4px;
+  }
+  #plume-mail-root::-webkit-scrollbar,
+  .plume-table-scroll::-webkit-scrollbar {
+    height: 6px;
+    width: 6px;
+  }
+  #plume-mail-root::-webkit-scrollbar-track,
+  .plume-table-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  #plume-mail-root::-webkit-scrollbar-thumb,
+  .plume-table-scroll::-webkit-scrollbar-thumb {
+    background: %s;
+    border-radius: 3px;
+  }
+  #plume-mail-root::-webkit-scrollbar-thumb:hover,
+  .plume-table-scroll::-webkit-scrollbar-thumb:hover {
+    background: %s;
   }
   img {
     max-width: 100%% !important;
     height: auto !important;
     border-radius: 6px;
-  }
-  table {
-    max-width: 100%% !important;
   }
   a {
     color: %s;
@@ -381,10 +413,23 @@ func WrapEmailHTMLWithOptions(rawHTML string, dark bool, seq uint64, blockRemote
       const b = r.bottom - rect.top;
       if (b > maxB) maxB = b;
     }
-    const h = Math.ceil(Math.max(rect.height, maxB));
+    const h = Math.ceil(Math.max(rect.height, maxB, root.scrollHeight));
     if (h > 0 && h !== lastH) {
       lastH = h;
       document.title = 'plume-h:' + seq + ':' + h;
+    }
+  }
+  function wrapWideTables(root) {
+    if (!root) return;
+    const tables = root.querySelectorAll('table');
+    for (let i = 0; i < tables.length; i++) {
+      const tbl = tables[i];
+      if (!tbl.parentNode || (tbl.parentElement && tbl.parentElement.closest('table'))) continue;
+      if (tbl.parentElement && tbl.parentElement.classList && tbl.parentElement.classList.contains('plume-table-scroll')) continue;
+      const wrap = document.createElement('div');
+      wrap.className = 'plume-table-scroll';
+      tbl.parentNode.insertBefore(wrap, tbl);
+      wrap.appendChild(tbl);
     }
   }
   function bindImages() {
@@ -463,6 +508,7 @@ func WrapEmailHTMLWithOptions(rawHTML string, dark bool, seq uint64, blockRemote
     }
   }
   const root = document.getElementById('plume-mail-root');
+  wrapWideTables(root);
   adaptDarkReader(root);
   if (root && typeof ResizeObserver !== 'undefined') {
     new ResizeObserver(() => report()).observe(root);
@@ -473,7 +519,7 @@ func WrapEmailHTMLWithOptions(rawHTML string, dark bool, seq uint64, blockRemote
 })();
 </script>
 </body>
-</html>`, colorScheme, imgSrcPolicy, outerBg, fg, cardBg, rootExtraCSS, link, border, quoteBg, muted, border, darkOverrideCSS, clean, seq, dark)
+</html>`, colorScheme, imgSrcPolicy, outerBg, fg, cardBg, rootExtraCSS, scrollThumb, scrollHover, link, border, quoteBg, muted, border, darkOverrideCSS, clean, seq, dark)
 }
 
 // HTMLToPlainText 将 HTML 邮件转为干净易读的纯文本（用于列表预览、搜索索引与纯文本阅读模式）。
@@ -611,7 +657,7 @@ func BuildLocalSummary(msg *Message) (points []string, replies []string) {
 	return points, replies
 }
 
-// BuildRFC2822Message 构造符合标准 RFC 2822 的 UTF-8 邮件原始字节（用于 Gmail API 与 SMTP 发信）。
+// BuildRFC2822Message 构造符合标准 RFC 2822 的 UTF-8 邮件原始字节（无附件走单段纯文本，有附件自动封装 multipart/mixed）。
 func BuildRFC2822Message(fromName, fromEmail string, req SendRequest) []byte {
 	var b bytes.Buffer
 	fromHeader := fromEmail
@@ -632,16 +678,72 @@ func BuildRFC2822Message(fromName, fromEmail string, req SendRequest) []byte {
 		fmt.Fprintf(&b, "References: %s\r\n", strings.TrimSpace(req.References))
 	}
 	fmt.Fprintf(&b, "MIME-Version: 1.0\r\n")
-	fmt.Fprintf(&b, "Content-Type: text/plain; charset=UTF-8\r\n")
-	fmt.Fprintf(&b, "Content-Transfer-Encoding: base64\r\n")
 	fmt.Fprintf(&b, "X-Mailer: Plume Mail\r\n")
-	fmt.Fprintf(&b, "\r\n")
-	encoded := base64.StdEncoding.EncodeToString([]byte(req.BodyText))
-	for i := 0; i < len(encoded); i += 76 {
-		end := min(i+76, len(encoded))
-		b.WriteString(encoded[i:end])
-		b.WriteString("\r\n")
+
+	writeBase64Lines := func(dst *bytes.Buffer, raw []byte) {
+		encoded := base64.StdEncoding.EncodeToString(raw)
+		for i := 0; i < len(encoded); i += 76 {
+			end := min(i+76, len(encoded))
+			dst.WriteString(encoded[i:end])
+			dst.WriteString("\r\n")
+		}
 	}
+
+	// 读取有效本地附件
+	type loadedAttach struct {
+		filename string
+		mimeType string
+		data     []byte
+	}
+	var loaded []loadedAttach
+	for _, att := range req.Attachments {
+		raw, err := os.ReadFile(att.Path)
+		if err != nil {
+			continue
+		}
+		fname := strings.TrimSpace(att.Filename)
+		if fname == "" {
+			fname = filepath.Base(att.Path)
+		}
+		mt := strings.TrimSpace(att.MIMEType)
+		if mt == "" {
+			if byExt := mime.TypeByExtension(filepath.Ext(fname)); byExt != "" {
+				mt = byExt
+			} else {
+				mt = "application/octet-stream"
+			}
+		}
+		loaded = append(loaded, loadedAttach{filename: fname, mimeType: mt, data: raw})
+	}
+
+	if len(loaded) == 0 {
+		fmt.Fprintf(&b, "Content-Type: text/plain; charset=UTF-8\r\n")
+		fmt.Fprintf(&b, "Content-Transfer-Encoding: base64\r\n")
+		fmt.Fprintf(&b, "\r\n")
+		writeBase64Lines(&b, []byte(req.BodyText))
+		return b.Bytes()
+	}
+
+	mw := multipart.NewWriter(&b)
+	boundary := mw.Boundary()
+	fmt.Fprintf(&b, "Content-Type: multipart/mixed; boundary=%q\r\n\r\n", boundary)
+
+	// 第一部分：UTF-8 正文
+	fmt.Fprintf(&b, "--%s\r\n", boundary)
+	fmt.Fprintf(&b, "Content-Type: text/plain; charset=UTF-8\r\n")
+	fmt.Fprintf(&b, "Content-Transfer-Encoding: base64\r\n\r\n")
+	writeBase64Lines(&b, []byte(req.BodyText))
+
+	// 其余部分：本地文件附件
+	for _, att := range loaded {
+		encName := mime.QEncoding.Encode("utf-8", att.filename)
+		fmt.Fprintf(&b, "\r\n--%s\r\n", boundary)
+		fmt.Fprintf(&b, "Content-Type: %s; name=%q\r\n", att.mimeType, encName)
+		fmt.Fprintf(&b, "Content-Disposition: attachment; filename=%q\r\n", encName)
+		fmt.Fprintf(&b, "Content-Transfer-Encoding: base64\r\n\r\n")
+		writeBase64Lines(&b, att.data)
+	}
+	fmt.Fprintf(&b, "\r\n--%s--\r\n", boundary)
 	return b.Bytes()
 }
 

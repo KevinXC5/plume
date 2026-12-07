@@ -42,6 +42,17 @@ type Prefs struct {
 	AIProvider          string          `json:"aiProvider,omitempty"`
 	AIBaseURL           string          `json:"aiBaseUrl,omitempty"`
 	AIModel             string          `json:"aiModel,omitempty"`
+	SyncLimit           int             `json:"syncLimit,omitempty"`      // 单次默认同步封数（0/默认视为 50）
+	AILanguage          string          `json:"aiLanguage,omitempty"`     // "auto" | "zh" | "en"
+	AIStyle             string          `json:"aiStyle,omitempty"`        // "concise" | "detailed" | "action"
+	AIAutoSummary       bool            `json:"aiAutoSummary,omitempty"`  // 打开邮件时自动生成 AI 摘要
+	AICustomPrompt      string          `json:"aiCustomPrompt,omitempty"` // 用户自定义 AI 附加提示词
+	WindowWidth         int             `json:"windowWidth,omitempty"`
+	WindowHeight        int             `json:"windowHeight,omitempty"`
+	WindowX             int             `json:"windowX,omitempty"`
+	WindowY             int             `json:"windowY,omitempty"`
+	WindowHasPos        bool            `json:"windowHasPos,omitempty"`
+	WindowMaximized     bool            `json:"windowMaximized,omitempty"`
 }
 
 // OAuthClientFile 兼容 Plume 扁平格式与 Google Cloud Console 导出的 installed JSON。
@@ -189,6 +200,10 @@ func (s *Store) LoadPrefs() Prefs {
 		AIProvider:          "deepseek",
 		AIBaseURL:           "https://api.deepseek.com/v1",
 		AIModel:             "deepseek-chat",
+		SyncLimit:           50,
+		AILanguage:          "auto",
+		AIStyle:             "concise",
+		AIAutoSummary:       false,
 	}
 	_ = s.LoadJSON("prefs.json", &p)
 	if p.ThemeMode != "light" && p.ThemeMode != "dark" && p.ThemeMode != "system" {
@@ -220,6 +235,15 @@ func (s *Store) LoadPrefs() Prefs {
 		if strings.TrimSpace(p.AIModel) == "" {
 			p.AIModel = "deepseek-chat"
 		}
+	}
+	if p.SyncLimit <= 0 {
+		p.SyncLimit = 50
+	}
+	if p.AILanguage != "auto" && p.AILanguage != "zh" && p.AILanguage != "en" {
+		p.AILanguage = "auto"
+	}
+	if p.AIStyle != "concise" && p.AIStyle != "detailed" && p.AIStyle != "action" {
+		p.AIStyle = "concise"
 	}
 	return p
 }

@@ -5,26 +5,51 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
 func TestPresets(t *testing.T) {
-	if len(AllPresets) != 6 {
-		t.Fatalf("期望 6 个预设服务商，实际为 %d", len(AllPresets))
+	if len(AllPresets) != 9 {
+		t.Fatalf("期望 9 个预设服务商，实际为 %d", len(AllPresets))
 	}
+	if AllPresets[0].ID != "deepseek" {
+		t.Fatalf("首项预设应保持 deepseek，实际为 %q", AllPresets[0].ID)
+	}
+	if AllPresets[len(AllPresets)-1].ID != "custom" {
+		t.Fatalf("末项预设应保持 custom，实际为 %q", AllPresets[len(AllPresets)-1].ID)
+	}
+
 	ds := PresetByID("deepseek")
-	if ds.BaseURL != "https://api.deepseek.com/v1" || ds.DefaultModel != "deepseek-chat" {
+	if ds.BaseURL != "https://api.deepseek.com/v1" || ds.DefaultModel != "deepseek-chat" || !ds.RequiresKey || ds.KeyHelpURL == "" || len(ds.SuggestedModels) == 0 {
 		t.Fatalf("DeepSeek 预设不符合预期: %+v", ds)
 	}
 	qwen := PresetByID("QWEN")
-	if qwen.ID != "qwen" || qwen.DefaultModel != "qwen-plus" {
+	if qwen.ID != "qwen" || qwen.DefaultModel != "qwen-plus" || !qwen.RequiresKey || len(qwen.SuggestedModels) == 0 {
 		t.Fatalf("通义千问预设匹配失败: %+v", qwen)
+	}
+	sf := PresetByID("siliconflow")
+	if sf.ID != "siliconflow" || sf.BaseURL != "https://api.siliconflow.cn/v1" || sf.DefaultModel != "deepseek-ai/DeepSeek-V3" || !sf.RequiresKey || sf.KeyHelpURL == "" || len(sf.SuggestedModels) == 0 {
+		t.Fatalf("硅基流动预设不符合预期: %+v", sf)
+	}
+	ms := PresetByID("moonshot")
+	if ms.ID != "moonshot" || ms.BaseURL != "https://api.moonshot.cn/v1" || ms.DefaultModel != "moonshot-v1-8k" || !ms.RequiresKey || ms.KeyHelpURL == "" || len(ms.SuggestedModels) == 0 {
+		t.Fatalf("Moonshot 预设不符合预期: %+v", ms)
+	}
+	ol := PresetByID("ollama")
+	if ol.ID != "ollama" || ol.BaseURL != "http://127.0.0.1:11434/v1" || ol.DefaultModel != "qwen2.5:7b" || ol.RequiresKey || ol.KeyHelpURL != "" || len(ol.SuggestedModels) == 0 {
+		t.Fatalf("Ollama 预设不符合预期: %+v", ol)
 	}
 	unknown := PresetByID("not-exists")
 	if unknown.ID != "custom" {
 		t.Fatalf("未知预设应回退 custom，实际为 %q", unknown.ID)
+	}
+	empty := PresetByID("")
+	if empty.ID != "deepseek" {
+		t.Fatalf("空 ID 应返回 deepseek，实际为 %q", empty.ID)
 	}
 }
 
@@ -62,6 +87,40 @@ func TestTestConnectionSuccessAndTrailingSlash(t *testing.T) {
 	}
 	if gotMaxTokens != 16 {
 		t.Fatalf("max_tokens 应为 16，实际为 %d", gotMaxTokens)
+	}
+}
+
+func TestTestConnectionWithLatency(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(15 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-latency","model":"gpt-4o-mini","choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+	}))
+	defer srv.Close()
+
+	latency, err := TestConnectionWithLatency(context.Background(), Config{
+		Provider: "custom",
+		BaseURL:  srv.URL + "/v1",
+		Model:    "gpt-4o-mini",
+	}, "sk-latency")
+	if err != nil {
+		t.Fatalf("TestConnectionWithLatency 预期成功，实际报错: %v", err)
+	}
+	if latency < 10*time.Millisecond {
+		t.Fatalf("期望耗时 >= 10ms，实际为 %v", latency)
+	}
+
+	// 校验失败时直接返回 0 耗时与参数错误
+	zeroLatency, err := TestConnectionWithLatency(context.Background(), Config{
+		Provider: "openai",
+		BaseURL:  "https://api.openai.com/v1",
+		Model:    "gpt-4o-mini",
+	}, "")
+	if err == nil || !strings.Contains(err.Error(), "API Key") {
+		t.Fatalf("缺失 API Key 应返回错误，实际: %v", err)
+	}
+	if zeroLatency != 0 {
+		t.Fatalf("参数校验失败耗时应为 0，实际: %v", zeroLatency)
 	}
 }
 
@@ -145,6 +204,186 @@ func TestTestConnectionHTTP404And429(t *testing.T) {
 	}
 }
 
+func TestListModelsOpenAIAndFilterSort(t *testing.T) {
+	var gotMethod, gotPath, gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"object": "list",
+			"data": [
+				{"id": "gpt-4o"},
+				{"id": "text-embedding-3-small"},
+				{"id": "tts-1-hd"},
+				{"id": "whisper-1"},
+				{"id": "dall-e-3"},
+				{"id": "omni-moderation-latest"},
+				{"id": "bge-rerank-v2-m3"},
+				{"id": "gpt-4o-audio-preview"},
+				{"id": "gpt-4o-realtime-preview"},
+				{"id": "custom-image-gen-v1"},
+				{"id": "deepseek-chat"},
+				{"id": "gpt-4o"},
+				{"id": "claude-3.5-sonnet"}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	models, err := ListModels(context.Background(), Config{
+		Provider: "custom",
+		BaseURL:  srv.URL + "/v1/",
+	}, "sk-list-test")
+	if err != nil {
+		t.Fatalf("ListModels 预期成功，返回错误: %v", err)
+	}
+	if gotMethod != http.MethodGet || gotPath != "/v1/models" {
+		t.Fatalf("请求方法或路径不正确: method=%q path=%q", gotMethod, gotPath)
+	}
+	if gotAuth != "Bearer sk-list-test" {
+		t.Fatalf("Authorization 头不正确: got=%q", gotAuth)
+	}
+	want := []string{"claude-3.5-sonnet", "deepseek-chat", "gpt-4o"}
+	if !reflect.DeepEqual(models, want) {
+		t.Fatalf("过滤排序结果不符: got=%v, want=%v", models, want)
+	}
+}
+
+func TestListModelsFilterFallbackAllNonChat(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"data": [
+				{"id": "whisper-1"},
+				{"id": "text-embedding-3-large"},
+				{"id": "whisper-1"}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	models, err := ListModels(context.Background(), Config{
+		Provider: "custom",
+		BaseURL:  srv.URL + "/v1",
+	}, "")
+	if err != nil {
+		t.Fatalf("全为非对话模型时不应报错，实际: %v", err)
+	}
+	want := []string{"text-embedding-3-large", "whisper-1"}
+	if !reflect.DeepEqual(models, want) {
+		t.Fatalf("过滤后为空应回退保留原始去重排序列表: got=%v, want=%v", models, want)
+	}
+}
+
+func TestListModelsOllamaTagsFallback(t *testing.T) {
+	var paths []string
+	var auths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		auths = append(auths, r.Header.Get("Authorization"))
+		if r.URL.Path == "/v1/models" {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"message":"not found"}}`))
+			return
+		}
+		if r.URL.Path == "/api/tags" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"models": [
+					{"name": "qwen2.5:14b"},
+					{"name": "nomic-embed-text:latest"},
+					{"name": "deepseek-r1:8b"},
+					{"name": "qwen2.5:14b"}
+				]
+			}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	models, err := ListModels(context.Background(), Config{
+		Provider: "ollama",
+		BaseURL:  srv.URL + "/v1",
+	}, "")
+	if err != nil {
+		t.Fatalf("Ollama /api/tags 回退预期成功，实际报错: %v", err)
+	}
+	wantPaths := []string{"/v1/models", "/api/tags"}
+	if !reflect.DeepEqual(paths, wantPaths) {
+		t.Fatalf("请求路径序列不符: got=%v, want=%v", paths, wantPaths)
+	}
+	for _, a := range auths {
+		if a != "" {
+			t.Fatalf("本地免 Key 不应携带 Authorization 头，实际: %q", a)
+		}
+	}
+	wantModels := []string{"deepseek-r1:8b", "qwen2.5:14b"}
+	if !reflect.DeepEqual(models, wantModels) {
+		t.Fatalf("Ollama 回退模型列表不符: got=%v, want=%v", models, wantModels)
+	}
+}
+
+func TestListModelsHTTP401AndValidation(t *testing.T) {
+	// 远端无 Key 报错
+	if _, err := ListModels(context.Background(), Config{
+		Provider: "openai",
+		BaseURL:  "https://api.openai.com/v1",
+	}, ""); err == nil || !strings.Contains(err.Error(), "API Key") {
+		t.Fatalf("远端拉取模型缺失 API Key 应明确报错，实际: %v", err)
+	}
+
+	// 空 BaseURL（custom）报错
+	if _, err := ListModels(context.Background(), Config{
+		Provider: "custom",
+		BaseURL:  "",
+	}, "sk-test"); err == nil || !strings.Contains(err.Error(), "Base URL") {
+		t.Fatalf("空 BaseURL 应明确报错，实际: %v", err)
+	}
+
+	// 401 鉴权报错
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"message":"invalid api key"}}`))
+	}))
+	defer srv.Close()
+
+	_, err := ListModels(context.Background(), Config{
+		Provider: "custom",
+		BaseURL:  srv.URL + "/v1",
+	}, "sk-bad")
+	if err == nil || !strings.Contains(err.Error(), "401") || !strings.Contains(err.Error(), "invalid api key") {
+		t.Fatalf("401 鉴权报错不符合预期: %v", err)
+	}
+}
+
+func TestListModelsLocalhostAllowsEmptyKey(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"llama3.2:latest"}]}`))
+	}))
+	defer srv.Close()
+
+	models, err := ListModels(context.Background(), Config{
+		Provider: "custom",
+		BaseURL:  srv.URL + "/v1",
+	}, "")
+	if err != nil {
+		t.Fatalf("本地服务拉取模型允许免 Key，实际报错: %v", err)
+	}
+	if gotAuth != "" {
+		t.Fatalf("空 Key 不应发送 Authorization 头，实际: %q", gotAuth)
+	}
+	if !reflect.DeepEqual(models, []string{"llama3.2:latest"}) {
+		t.Fatalf("返回模型不符: %v", models)
+	}
+}
+
 func TestSummarizeEmailFencedJSON(t *testing.T) {
 	var receivedUserMsg string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -199,6 +438,128 @@ func TestSummarizeEmailFencedJSON(t *testing.T) {
 	// 验证发送给模型的正文被截断到安全上限以内（主题+发件人元数据极短）
 	if utf8.RuneCountInString(receivedUserMsg) > maxBodyRunes+200 {
 		t.Fatalf("超长邮件正文未被安全截断，发送长度=%d runes", utf8.RuneCountInString(receivedUserMsg))
+	}
+}
+
+func TestSummarizeEmailLanguageStyleCustomPrompt(t *testing.T) {
+	cases := []struct {
+		name           string
+		language       string
+		style          string
+		customPrompt   string
+		wantSubstrings []string
+		wantMaxTokens  int
+		responsePoints []string
+		wantPointCount int
+	}{
+		{
+			name:         "英文详细解读与自定义指令",
+			language:     "en",
+			style:        "detailed",
+			customPrompt: "重点提取截止日期、金额和需要我回复的事项",
+			wantSubstrings: []string{
+				"English",
+				"详细解读",
+				"重点提取截止日期、金额和需要我回复的事项",
+			},
+			wantMaxTokens:  768,
+			responsePoints: []string{"Point 1", "Point 2", "Point 3", "Point 4", "Point 5"},
+			wantPointCount: 5,
+		},
+		{
+			name:         "跟随语言与行动待办风格",
+			language:     "auto",
+			style:        "action",
+			customPrompt: "",
+			wantSubstrings: []string{
+				"跟随邮件正文",
+				"行动待办",
+			},
+			wantMaxTokens:  640,
+			responsePoints: []string{"确认合同条款", "周五前签署回传", "同步财务付款", "安排启动会"},
+			wantPointCount: 4,
+		},
+		{
+			name:         "默认中文精炼风格",
+			language:     "",
+			style:        "",
+			customPrompt: "",
+			wantSubstrings: []string{
+				"简体中文",
+				"精炼要点",
+			},
+			wantMaxTokens:  512,
+			responsePoints: []string{"要点1", "要点2", "要点3", "要点4"},
+			wantPointCount: 3,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotSystemPrompt string
+			var gotMaxTokens int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req chatCompletionRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Errorf("解码请求失败: %v", err)
+					http.Error(w, "bad request", http.StatusBadRequest)
+					return
+				}
+				if len(req.Messages) > 0 {
+					gotSystemPrompt = req.Messages[0].Content
+				}
+				gotMaxTokens = req.MaxTokens
+
+				contentBytes, _ := json.Marshal(map[string]any{
+					"points":  tc.responsePoints,
+					"replies": []string{"收到，马上处理。"},
+				})
+				resp := map[string]any{
+					"model": "gpt-4o-mini",
+					"choices": []map[string]any{
+						{
+							"message": map[string]string{
+								"role":    "assistant",
+								"content": string(contentBytes),
+							},
+						},
+					},
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(resp)
+			}))
+			defer srv.Close()
+
+			res, err := SummarizeEmail(
+				context.Background(),
+				Config{
+					Provider:     "custom",
+					BaseURL:      srv.URL + "/v1",
+					Model:        "gpt-4o-mini",
+					Language:     tc.language,
+					Style:        tc.style,
+					CustomPrompt: tc.customPrompt,
+				},
+				"sk-test",
+				"Q4 预算审批",
+				"finance@example.com",
+				"请于本周五前确认 50,000 元 Q4 预算并回复审批意见。",
+			)
+			if err != nil {
+				t.Fatalf("SummarizeEmail 返回错误: %v", err)
+			}
+			for _, sub := range tc.wantSubstrings {
+				if !strings.Contains(gotSystemPrompt, sub) {
+					t.Fatalf("System Prompt 缺少预期内容 %q，实际 Prompt:\n%s", sub, gotSystemPrompt)
+				}
+			}
+			if gotMaxTokens != tc.wantMaxTokens {
+				t.Fatalf("MaxTokens 不符合预期: got=%d, want=%d", gotMaxTokens, tc.wantMaxTokens)
+			}
+			if len(res.Points) != tc.wantPointCount {
+				t.Fatalf("返回要点数量不符: got=%d, want=%d", len(res.Points), tc.wantPointCount)
+			}
+		})
 	}
 }
 

@@ -4,7 +4,7 @@ import "fmt"
 
 // 构建时可通过 -ldflags 注入以下版本元信息。
 var (
-	Version    = "0.1.0-dev"
+	Version    = "0.1.0"
 	Commit     = "none"
 	BuildDate  = "unknown"
 	GithubRepo = "KevinXC5/plume"
