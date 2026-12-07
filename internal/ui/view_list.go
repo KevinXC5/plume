@@ -293,6 +293,9 @@ func renderEmailListPane(m *MailModel) {
 					).Children(func() {
 						myui.Icon(icoInbox).Style(s.Width(28), s.Height(28), s.TextColor(colTextSubtle))
 						myui.Text(func() string {
+							if len(m.accounts.Get()) == 0 {
+								return "尚未添加邮箱"
+							}
 							if m.syncing.Get() {
 								return "正在同步该文件夹邮件…"
 							}
@@ -301,6 +304,18 @@ func renderEmailListPane(m *MailModel) {
 							}
 							return "该文件夹暂无邮件"
 						}).Style(s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
+						myui.Show(func() bool { return len(m.accounts.Get()) == 0 }, func() {
+							myui.Row().Style(
+								styleSecondaryBtn,
+								s.Padding(6, 14),
+								s.Gap(5),
+							).OnClick(func() {
+								m.OpenManageAccounts()
+							}).Children(func() {
+								myui.Icon(icoPlus).Style(s.Width(12), s.Height(12), s.TextColor(colAccentIndigo))
+								myui.Text("添加邮箱").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+							})
+						})
 						myui.Show(hasActiveFilter, func() {
 							myui.Row().Style(
 								styleSecondaryBtn,

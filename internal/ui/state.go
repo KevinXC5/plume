@@ -336,7 +336,8 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		initAIModel = aiPreset.DefaultModel
 	}
 
-	demo := forceDemo || len(realAccts) == 0
+	// 仅在显式 --demo 或单测 forceDemo 时进入演示模式；全新安装无账号时保持干净空态，绝不注入假示例数据。
+	demo := forceDemo
 
 	initAIConfigured := false
 	if engine != nil && !demo {
@@ -1780,7 +1781,11 @@ func (m *MailModel) AggregateSender(sender string) {
 func (m *MailModel) RefreshInbox() {
 	m.refreshAngle.Set(m.refreshAngle.Peek() + 360)
 	if m.engine == nil || m.isDemoMode.Peek() {
-		m.Notify("演示收件箱已是最新，点击「连接邮箱」接入真实账号")
+		m.Notify("当前处于演示模式")
+		return
+	}
+	if len(m.accounts.Peek()) == 0 {
+		m.Notify("尚未添加邮箱账号，点击「+ 添加邮箱」接入真实邮箱")
 		return
 	}
 	if m.syncing.Peek() {
@@ -1902,11 +1907,11 @@ func (m *MailModel) reloadFromEngine() {
 	}
 	m.dispatch(func() {
 		if len(accts) == 0 {
-			m.isDemoMode.Set(true)
-			m.accounts.Set(mail.DemoAccounts())
-			m.messages.Set(mail.DemoMessages())
+			m.isDemoMode.Set(false)
+			m.accounts.Set(nil)
+			m.messages.Set(nil)
 			m.foldersByAcct.Set(map[string][]mail.Folder{})
-			m.ensureSelectionVisible()
+			m.selectedID.Set("")
 			return
 		}
 		wasDemo := m.isDemoMode.Peek()

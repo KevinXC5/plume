@@ -100,49 +100,6 @@ func renderSidebar(m *MailModel) {
 				renderSidebarQuickItem(m, ViewArchive, "归档", icoArchive, colTextSecondary, nil, false)
 				renderSidebarQuickItem(m, ViewTrash, "已删除", icoTrash, colTextSecondary, nil, false)
 
-				// 演示模式引导卡片：提醒可一键连接真实 Gmail / QQ / 163 / iCloud / IMAP
-				myui.Show(m.isDemoMode, func() {
-					myui.Column().Style(
-						s.Width(s.Fill),
-						s.Margin(12, 2, 4, 2),
-						s.Padding(11, 12),
-						s.Radius(11),
-						s.Background(colAIBannerBg),
-						s.BorderWidth(1),
-						s.BorderColor(colAIBannerEdge),
-						s.Gap(8),
-						s.Enter(s.Opacity(0), s.Y(4)),
-						myui.Animate(trExpandPanel),
-					).Children(func() {
-						myui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-							myui.Icon(icoFeather).Style(s.Width(13), s.Height(13), s.TextColor(colAccentIndigo))
-							myui.Text("演示收件箱").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(colAccentIndigo))
-						})
-						myui.Text("支持 Gmail、QQ、163、iCloud 授权码与自定义 IMAP。").Style(
-							s.FontSize(11),
-							s.LineHeight(1.45),
-							s.TextColor(colTextSecondary),
-						)
-						myui.Row().Style(
-							s.Width(s.Fill),
-							s.Height(28),
-							s.Radius(7),
-							centerBoth,
-							s.Gap(5),
-							s.Cursor(s.CursorPointer),
-							s.Background(colPrimaryBtnBg),
-							s.Hover(s.Background(colPrimaryBtnHover)),
-							s.Pressed(s.Scale(0.96)),
-							myui.Animate(trTactile),
-						).OnClick(func() {
-							m.OpenManageAccounts()
-						}).Children(func() {
-							myui.Icon(icoPlus).Style(s.Width(12), s.Height(12), s.TextColor(colPrimaryBtnFg))
-							myui.Text("添加邮箱").Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(colPrimaryBtnFg))
-						})
-					})
-				})
-
 				// 邮箱分组标题 + 管理
 				myui.Row().Style(
 					s.Width(s.Fill),
@@ -184,10 +141,38 @@ func renderSidebar(m *MailModel) {
 				myui.For(sidebarAccts, func(a sidebarAccountItem) string { return a.id }, func(acct sidebarAccountItem) {
 					renderSidebarAccountTree(m, acct)
 				})
+
+				// 尚未添加任何邮箱时，在邮箱分组下提供清爽空态入口
+				myui.Show(func() bool { return len(sidebarAccts.Get()) == 0 }, func() {
+					myui.Row().Style(
+						s.Width(s.Fill),
+						s.Height(32),
+						s.Margin(4, 2, 0, 2),
+						s.Padding(0, 10),
+						s.Radius(8),
+						s.Align(s.Center),
+						s.Gap(7),
+						s.Cursor(s.CursorPointer),
+						s.Background(colSubtleBg),
+						s.BorderWidth(1),
+						s.BorderColor(colBorder),
+						s.Hover(s.Background(colNavHover), s.BorderColor(colBorderStrong)),
+						s.Pressed(s.Scale(0.98)),
+						myui.Animate(trTactile),
+					).OnClick(func() {
+						m.OpenManageAccounts()
+					}).Children(func() {
+						myui.Icon(icoPlus).Style(s.Width(13), s.Height(13), s.TextColor(colAccentIndigo))
+						myui.Text("添加第一个邮箱").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
+					})
+				})
 			})
 		})
 
-		// 左栏底部仅保留极简「设置」入口（外观默认跟随系统，归入系统设置）
+		// 左栏底部极简「设置」入口（有新版本可用或已就绪时右侧点亮克制提示圆点）
+		hasUpdateBadge := myui.NewMemo(func() bool {
+			return m.updateInstalledSig.Get() || m.updateDownloadingSig.Get() || m.updateAvailableSig.Get() != ""
+		})
 		myui.Row().Style(
 			s.Width(s.Fill),
 			s.Height(42),
@@ -195,6 +180,7 @@ func renderSidebar(m *MailModel) {
 			s.BorderWidth(1, 0, 0, 0),
 			s.BorderColor(colBorderSubtle),
 			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
 		).Children(func() {
 			myui.Row().Style(
 				s.Padding(6, 8),
@@ -206,10 +192,24 @@ func renderSidebar(m *MailModel) {
 				s.Pressed(s.Scale(0.96)),
 				myui.Animate(trTactile),
 			).OnClick(func() {
+				if hasUpdateBadge.Peek() {
+					m.settingsTab.Set("updates")
+				}
 				m.settingsOpen.Set(true)
 			}).Children(func() {
 				myui.Icon(icoSettings).Style(s.Width(14), s.Height(14), s.TextColor(colTextSecondary))
 				myui.Text("设置").Style(s.FontSize(12.5), s.TextColor(colTextSecondary))
+				myui.Show(hasUpdateBadge, func() {
+					myui.Box().Style(
+						s.Width(7), s.Height(7), s.Radius(4),
+						s.Background(func() s.Color {
+							if m.updateInstalledSig.Get() {
+								return colAccentGreen
+							}
+							return colAccentIndigo
+						}),
+					)
+				})
 			})
 		})
 	})

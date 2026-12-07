@@ -146,6 +146,7 @@ func renderOverlays(m *MailModel) {
 			m.DeleteMessage(msg.ID)
 		},
 	})
+	renderUpdateFloatingCard(m)
 	renderArcToastViewport()
 }
 

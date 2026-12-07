@@ -87,9 +87,6 @@ func BuildAppView(m *MailModel) func() {
 			s.Background(colMainBg),
 		).Children(func() {
 			myui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-				// 后台签名增量更新下载/就绪横幅（平时高度为 0，仅在下载或就绪时丝滑滑出）
-				renderUpdateTopBanner(m)
-
 				// 三栏可拖拽主工作区（默认 236px | 364px | 自适应，双击分割线复位）
 				myui.Split(m.sidebarWidth, func() {
 					renderSidebar(m)

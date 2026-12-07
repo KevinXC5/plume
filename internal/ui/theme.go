@@ -160,6 +160,14 @@ var (
 		Animation: myui.Animation{Duration: 520 * time.Millisecond, Ease: myui.EaseInOut},
 		Pose:      true,
 	}
+
+	// trProgress 驱动在线增量更新羽色进度条的平滑阻尼宽度过渡（仅在进度变动时绘制，静止 0% CPU）
+	trProgress = &myui.Transition{
+		Animation: myui.Animation{Duration: 260 * time.Millisecond, Ease: myui.EaseOut},
+		Width:     true,
+		Colors:    true,
+		Opacity:   true,
+	}
 )
 
 var (

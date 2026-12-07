@@ -32,9 +32,72 @@ func renderReaderPane(m *MailModel) {
 			myui.DynamicOn(m.selectedID.Get, func(string) {
 				cur := m.selectedMessage.Peek()
 				if cur == nil {
-					myui.Column().Style(s.Width(s.Fill), s.Padding(80, 24), centerBoth, s.Gap(8)).Children(func() {
-						myui.Icon(icoMail).Style(s.Width(32), s.Height(32), s.TextColor(colTextSubtle))
-						myui.Text("选择一封邮件开始阅读").Style(s.FontSize(14), s.TextColor(colTextMuted))
+					hasNoAccts := myui.NewMemo(func() bool { return len(m.accounts.Get()) == 0 })
+					myui.Show(hasNoAccts, func() {
+						// 全新安装无账号时的 Arc UI 干净欢迎页（零虚假示例数据）
+						myui.Column().Style(s.Width(s.Fill), s.Padding(120, 32), centerBoth, s.Gap(16)).Children(func() {
+							myui.Row().Style(
+								s.Width(54), s.Height(54), s.Radius(15), centerBoth,
+								myui.GradientFill(myui.LinearGradient{
+									Angle: 132,
+									Oklab: true,
+									Stops: []myui.GradientStop{
+										{Color: colComposeBgStart, At: 0},
+										{Color: colComposeBgEnd, At: 1},
+									},
+								}),
+								s.Shadow(
+									s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: colComposeInnerHi, Inset: true},
+									s.BoxShadow{X: 0, Y: 8, Blur: 22, Color: colComposeShadow},
+								),
+							).Children(func() {
+								myui.Icon(icoFeather).Style(s.Width(26), s.Height(26), s.TextColor(s.Hex("#FFFFFF")))
+							})
+							myui.Column().Style(centerBoth, s.Gap(6)).Children(func() {
+								myui.Text("欢迎使用 Plume").Style(s.FontSize(20), s.FontWeight(s.Bold), s.TextColor(colTextPrimary))
+								myui.Text("轻盈如羽，信达瞬息 · 添加你的邮箱账号立即开始收发邮件").Style(s.FontSize(13), s.TextColor(colTextMuted))
+							})
+							myui.Row().Style(
+								s.Height(36), s.Padding(0, 20), s.Radius(9), centerBoth, s.Gap(7),
+								s.Cursor(s.CursorPointer),
+								s.BorderWidth(1), s.BorderColor(colComposeBorder),
+								myui.GradientFill(myui.LinearGradient{
+									Angle: 132,
+									Oklab: true,
+									Stops: []myui.GradientStop{
+										{Color: colComposeBgStart, At: 0},
+										{Color: colComposeBgEnd, At: 1},
+									},
+								}),
+								s.Shadow(
+									s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: colComposeInnerHi, Inset: true},
+									s.BoxShadow{X: 0, Y: 2, Blur: 8, Color: colComposeShadow},
+								),
+								s.Hover(
+									s.BorderColor(colComposeBorderHover),
+									myui.GradientFill(myui.LinearGradient{
+										Angle: 132,
+										Oklab: true,
+										Stops: []myui.GradientStop{
+											{Color: colComposeHoverStart, At: 0},
+											{Color: colComposeHoverEnd, At: 1},
+										},
+									}),
+								),
+								s.Pressed(s.Scale(0.97)),
+								myui.Animate(trTactile),
+							).OnClick(func() {
+								m.OpenManageAccounts()
+							}).Children(func() {
+								myui.Icon(icoPlus).Style(s.Width(14), s.Height(14), s.TextColor(colComposeFg))
+								myui.Text("添加第一个邮箱").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(colComposeFg))
+							})
+						})
+					}, func() {
+						myui.Column().Style(s.Width(s.Fill), s.Padding(80, 24), centerBoth, s.Gap(8)).Children(func() {
+							myui.Icon(icoMail).Style(s.Width(32), s.Height(32), s.TextColor(colTextSubtle))
+							myui.Text("选择一封邮件开始阅读").Style(s.FontSize(14), s.TextColor(colTextMuted))
+						})
 					})
 					return
 				}
