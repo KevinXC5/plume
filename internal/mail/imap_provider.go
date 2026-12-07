@@ -50,6 +50,14 @@ func NewIMAPProvider(account AccountConfig, secrets AccountSecrets) *IMAPProvide
 	}
 }
 
+// UpdateAccountConfig 在账号展示名、侧栏标签或标识色修改后同步刷新 Provider 内持有的配置，避免后续同步写回旧标签。
+func (p *IMAPProvider) UpdateAccountConfig(cfg AccountConfig) {
+	ApplyPreset(&cfg)
+	p.poolMu.Lock()
+	p.account = cfg
+	p.poolMu.Unlock()
+}
+
 // Close 主动关闭并释放长连接（移除账号或退出应用时调用）。
 func (p *IMAPProvider) Close() {
 	p.poolMu.Lock()

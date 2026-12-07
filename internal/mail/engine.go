@@ -123,6 +123,14 @@ func (e *Engine) loadCaches() {
 	for _, acct := range accounts {
 		var cached cachedAccountData
 		if err := e.store.LoadJSON(cachePath(acct.ID), &cached); err == nil {
+			for i := range cached.Messages {
+				if acct.Label != "" {
+					cached.Messages[i].AccountLabel = acct.Label
+				}
+				if acct.ColorHex != "" {
+					cached.Messages[i].AccountColorHex = acct.ColorHex
+				}
+			}
 			e.mu.Lock()
 			e.folders[acct.ID] = cached.Folders
 			e.messages[acct.ID] = cached.Messages
@@ -326,13 +334,18 @@ func (e *Engine) UpdateAccount(ctx context.Context, cfg AccountConfig, newPasswo
 		}
 		return AccountConfig{}, fmt.Errorf("保存账号配置失败: %w", err)
 	}
-	// 同步刷新本地缓存消息中的账号标签与色值
+	// 同步刷新本地缓存消息中的账号标签与色值，并写回磁盘缓存
+	var updatedCache *cachedAccountData
 	if msgs, ok := e.messages[cfg.ID]; ok {
 		for i := range msgs {
 			msgs[i].AccountLabel = cfg.Label
 			msgs[i].AccountColorHex = cfg.ColorHex
 		}
 		e.messages[cfg.ID] = msgs
+		updatedCache = &cachedAccountData{
+			Folders:  append([]Folder(nil), e.folders[cfg.ID]...),
+			Messages: append([]Message(nil), msgs...),
+		}
 	}
 	var oldProv Provider
 	if newProv != nil {
@@ -340,8 +353,15 @@ func (e *Engine) UpdateAccount(ctx context.Context, cfg AccountConfig, newPasswo
 			oldProv = old
 		}
 		e.providers[cfg.ID] = newProv
+	} else if curProv, ok := e.providers[cfg.ID]; ok {
+		if upd, ok := curProv.(interface{ UpdateAccountConfig(AccountConfig) }); ok {
+			upd.UpdateAccountConfig(cfg)
+		}
 	}
 	e.mu.Unlock()
+	if updatedCache != nil {
+		_ = e.store.SaveJSON(cachePath(cfg.ID), updatedCache)
+	}
 
 	if oldProv != nil {
 		if c, cok := oldProv.(interface{ Close() }); cok {

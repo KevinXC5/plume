@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/egoist/mygo"
 	myui "github.com/egoist/mygo/ui"
@@ -199,6 +200,7 @@ type MailModel struct {
 	// 派生 Memo
 	filteredMessages *myui.Memo[[]mail.Message]
 	knownContacts    *myui.Memo[[]ContactEntry]
+	contactNameMap   *myui.Memo[map[string]string]
 	inboxCount       *myui.Memo[int]
 	unreadCount      *myui.Memo[int]
 	flaggedCount     *myui.Memo[int]
@@ -619,7 +621,7 @@ func (m *MailModel) initMemos() {
 		return nil
 	})
 
-	// 自动从全部历史邮件与已连接账号中聚合高频联系人库（供收件人/抄送/@联系人实时自动补全）
+	// 自动从全部历史邮件与已连接账号中聚合高频联系人库（优先择优中文姓名，供收件人/发件人智能显示与自动补全）
 	m.knownContacts = myui.NewMemoFunc(func() []ContactEntry {
 		byEmail := map[string]*ContactEntry{}
 		add := func(name, rawAddr string) {
@@ -627,16 +629,14 @@ func (m *MailModel) initMemos() {
 			if email == "" || !strings.Contains(email, "@") {
 				return
 			}
-			cleanName := strings.TrimSpace(name)
+			cleanName := strings.Trim(strings.TrimSpace(name), `"' `)
 			if cleanName == "" {
 				cleanName = extractDisplayName(rawAddr)
 			}
 			if existing, ok := byEmail[email]; ok {
 				existing.Count++
-				if existing.Name == "" || strings.EqualFold(existing.Name, email) {
-					if cleanName != "" {
-						existing.Name = cleanName
-					}
+				if contactNameRank(cleanName, email) > contactNameRank(existing.Name, email) {
+					existing.Name = cleanName
 				}
 				return
 			}
@@ -675,6 +675,18 @@ func (m *MailModel) initMemos() {
 			return strings.Compare(a.Email, b.Email)
 		})
 		return out
+	}, nil)
+
+	// 联系人邮箱 -> 最佳显示名索引表（优先中文姓名，供列表与详情页实时解析）
+	m.contactNameMap = myui.NewMemoFunc(func() map[string]string {
+		contacts := m.knownContacts.Get()
+		idx := make(map[string]string, len(contacts))
+		for _, c := range contacts {
+			if c.Email != "" && c.Name != "" {
+				idx[strings.ToLower(c.Email)] = c.Name
+			}
+		}
+		return idx
 	}, nil)
 }
 
@@ -2150,21 +2162,9 @@ func extractDisplayName(raw string) string {
 
 // OpenContactHistory 点击任意发件人 / 收件人 / 抄送人，打开与该联系人的往来邮件记录弹窗。
 func (m *MailModel) OpenContactHistory(name, rawAddr string) {
-	email := strings.TrimSpace(extractEmailAddr(rawAddr))
+	displayName, email := m.ResolveContactDisplayPeek(name, rawAddr)
 	if email == "" {
 		return
-	}
-	displayName := strings.TrimSpace(name)
-	if displayName == "" {
-		displayName = extractDisplayName(rawAddr)
-	}
-	if displayName == "" {
-		for _, c := range m.knownContacts.Peek() {
-			if strings.EqualFold(c.Email, email) && c.Name != "" {
-				displayName = c.Name
-				break
-			}
-		}
 	}
 	if displayName == "" {
 		displayName = email
@@ -2173,6 +2173,101 @@ func (m *MailModel) OpenContactHistory(name, rawAddr string) {
 	m.contactDialogEmail.Set(email)
 	m.contactDialogSearch.Set("")
 	m.contactDialogOpen.Set(true)
+}
+
+// ResolveContactDisplay 响应式解析联系人的最佳显示名称（优先历史往来中出现过的中文名）与纯邮箱地址。
+func (m *MailModel) ResolveContactDisplay(rawName, rawAddr string) (displayName, email string) {
+	var nameIdx map[string]string
+	if m.contactNameMap != nil {
+		nameIdx = m.contactNameMap.Get()
+	}
+	return resolveContactWithIndex(nameIdx, rawName, rawAddr)
+}
+
+// ResolveContactDisplayPeek 非响应式读取联系人最佳显示名称与纯邮箱地址（用于点击回调与静态 Tooltip）。
+func (m *MailModel) ResolveContactDisplayPeek(rawName, rawAddr string) (displayName, email string) {
+	var nameIdx map[string]string
+	if m.contactNameMap != nil {
+		nameIdx = m.contactNameMap.Peek()
+	}
+	return resolveContactWithIndex(nameIdx, rawName, rawAddr)
+}
+
+func resolveContactWithIndex(nameIdx map[string]string, rawName, rawAddr string) (displayName, email string) {
+	email = strings.TrimSpace(extractEmailAddr(rawAddr))
+	key := strings.ToLower(email)
+
+	localName := strings.Trim(strings.TrimSpace(rawName), `"' `)
+	if localName == "" {
+		localName = extractDisplayName(rawAddr)
+	}
+	best := localName
+	if key != "" && nameIdx != nil {
+		if known := strings.TrimSpace(nameIdx[key]); known != "" {
+			if contactNameRank(known, key) > contactNameRank(best, key) {
+				best = known
+			}
+		}
+	}
+	if best == "" || strings.EqualFold(best, email) {
+		if at := strings.IndexByte(email, '@'); at > 0 {
+			best = email[:at]
+		} else {
+			best = email
+		}
+	}
+	return best, email
+}
+
+// contactNameRank 评估联系人姓名质量：中文名(3) > 真实英文/组织名(2) > 邮箱前缀(1) > 空或纯邮箱(0)。
+func contactNameRank(name, emailLower string) int {
+	n := strings.Trim(strings.TrimSpace(name), `"' `)
+	if n == "" {
+		return 0
+	}
+	nl := strings.ToLower(n)
+	if emailLower != "" && nl == emailLower {
+		return 0
+	}
+	for _, r := range n {
+		if unicode.Is(unicode.Han, r) {
+			return 3
+		}
+	}
+	if emailLower != "" {
+		if at := strings.IndexByte(emailLower, '@'); at > 0 && nl == emailLower[:at] {
+			return 1
+		}
+	}
+	return 2
+}
+
+// contactAvatarInitial 提取联系人显示名称的首字符作为圆形磨砂头像文字。
+func contactAvatarInitial(displayName, fallback string) string {
+	for _, r := range strings.TrimSpace(displayName) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.Is(unicode.Han, r) {
+			return strings.ToUpper(string(r))
+		}
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return "?"
+}
+
+// AccountBadgeFor 响应式返回指定账号最新的侧栏标签与标识色，保证编辑账号标签后列表实时更新。
+func (m *MailModel) AccountBadgeFor(accountID, fallbackLabel, fallbackColor string) (label, colorHex string) {
+	for _, a := range m.accounts.Get() {
+		if a.ID == accountID {
+			lbl := accountSidebarTitle(a)
+			col := a.ColorHex
+			if col == "" {
+				col = fallbackColor
+			}
+			return lbl, col
+		}
+	}
+	return fallbackLabel, fallbackColor
 }
 
 // MessagesWithContact 返回与指定邮箱地址有关的全部历史往来邮件（含发件人、收件人、抄送人命中，去重倒序）。

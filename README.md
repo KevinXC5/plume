@@ -93,7 +93,3 @@ make build-macos
 # 零 CGO 交叉编译 Windows amd64 安装包与更新产物
 make build-win
 ```
-
-### 图标定制
-
-应用图标源稿位于 `resources/icon-light.svg`、`resources/icon-dark.svg` 与 Apple Icon Composer 包 `resources/AppIcon.icon/`，修改矢量稿后执行 `make icons` 即可同步刷新 1024×1024 PNG 与内嵌双形态图标资源。

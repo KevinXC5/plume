@@ -318,16 +318,22 @@ func renderEmailRow(m *MailModel, item *myui.Store[mail.Message]) {
 	}
 	avBg, avFg, avBorder := avatarColorsFor(avatarSeed)
 	sender := snap.FromName
+	fromEmail := snap.FromEmail
 	subject := snap.Subject
 	preview := snap.Snippet
-	acctLabel := snap.AccountLabel
+	acctID := snap.AccountID
+	fallbackLabel := snap.AccountLabel
+	fallbackColorHex := snap.AccountColorHex
 	hasAttach := snap.HasAttach
 	timeShort, _, _ := mail.FormatMessageTimes(snap.Date)
-	tagBg, tagFg := tagColorsForHex(snap.AccountColorHex)
 
 	isSelected := myui.NewMemo(func() bool { return m.selectedID.Get() == id })
 	isUnread := item.Select(func(e *mail.Message) bool { return e.Unread })
 	isStarred := item.Select(func(e *mail.Message) bool { return e.Starred })
+	hasAcctBadge := myui.NewMemo(func() bool {
+		lbl, _ := m.AccountBadgeFor(acctID, fallbackLabel, fallbackColorHex)
+		return lbl != ""
+	})
 
 	myui.Row().Style(
 		s.Width(s.Fill),
@@ -378,7 +384,10 @@ func renderEmailRow(m *MailModel, item *myui.Store[mail.Message]) {
 			s.BorderWidth(1),
 			s.BorderColor(avBorder),
 		).Children(func() {
-			myui.Text(avatarText).Style(
+			myui.Text(func() string {
+				name, _ := m.ResolveContactDisplay(sender, fromEmail)
+				return contactAvatarInitial(name, avatarText)
+			}).Style(
 				s.FontSize(13),
 				s.FontWeight(s.Semibold),
 				s.TextColor(avFg),
@@ -405,7 +414,10 @@ func renderEmailRow(m *MailModel, item *myui.Store[mail.Message]) {
 							myui.Animate(trTactile),
 						)
 					})
-					myui.Text(sender).Style(
+					myui.Text(func() string {
+						name, _ := m.ResolveContactDisplay(sender, fromEmail)
+						return name
+					}).Style(
 						s.FontSize(13),
 						s.FontWeight(s.Semibold),
 						s.TextColor(colTextPrimary),
@@ -434,18 +446,33 @@ func renderEmailRow(m *MailModel, item *myui.Store[mail.Message]) {
 						myui.Icon(icoPaperclip).Style(s.Width(12), s.Height(12), s.NoShrink(true), s.TextColor(colTextMuted))
 					}
 				})
-				if acctLabel != "" {
+				myui.Show(hasAcctBadge, func() {
 					myui.Row().Style(
 						s.Height(17),
 						s.Padding(0, 6),
 						s.Radius(4),
 						s.NoShrink(true),
 						centerBoth,
-						s.Background(tagBg),
+						s.Background(func() s.Color {
+							_, colHex := m.AccountBadgeFor(acctID, fallbackLabel, fallbackColorHex)
+							bg, _ := tagColorsForHex(colHex)
+							return bg
+						}),
 					).Children(func() {
-						myui.Text(acctLabel).Style(s.FontSize(10.5), s.FontWeight(s.Medium), s.TextColor(tagFg))
+						myui.Text(func() string {
+							lbl, _ := m.AccountBadgeFor(acctID, fallbackLabel, fallbackColorHex)
+							return lbl
+						}).Style(
+							s.FontSize(10.5),
+							s.FontWeight(s.Medium),
+							s.TextColor(func() s.Color {
+								_, colHex := m.AccountBadgeFor(acctID, fallbackLabel, fallbackColorHex)
+								_, fg := tagColorsForHex(colHex)
+								return fg
+							}),
+						)
 					})
-				}
+				})
 			})
 
 			// 第 3 行：摘要预览

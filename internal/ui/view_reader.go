@@ -430,7 +430,7 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 			s.TextColor(colTextPrimary),
 		)
 
-		// 4. 发件人行
+		// 4. 发件人行（自动从往来联系人簿解析中文名）
 		myui.Row().Style(
 			s.Width(s.Fill),
 			s.Align(s.Center),
@@ -445,7 +445,10 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 					s.BorderWidth(1),
 					s.BorderColor(avBorder),
 				).Children(func() {
-					myui.Text(email.AvatarText).Style(
+					myui.Text(func() string {
+						name, _ := m.ResolveContactDisplay(email.FromName, email.FromEmail)
+						return contactAvatarInitial(name, email.AvatarText)
+					}).Style(
 						s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(avFg),
 					)
 				})
@@ -455,10 +458,13 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 					s.Cursor(s.CursorPointer),
 					s.Hover(s.Background(colSubtleBg)),
 					myui.Animate(trTactile),
-				).Tooltip("查看与该联系人的往来邮件").OnClick(func() {
+				).Tooltip(email.FromEmail).OnClick(func() {
 					m.OpenContactHistory(email.FromName, email.FromEmail)
 				}).Children(func() {
-					myui.Text(email.FromName).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
+					myui.Text(func() string {
+						name, _ := m.ResolveContactDisplay(email.FromName, email.FromEmail)
+						return name
+					}).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
 					myui.Text(email.FromEmail).Style(s.FontSize(13), s.TextColor(colTextMuted))
 				})
 			})
@@ -599,29 +605,92 @@ func renderMetaRow(label, value string) {
 	})
 }
 
+const maxVisibleMetaContacts = 6
+
 func renderMetaContactRow(m *MailModel, label string, addrs []string) {
-	myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
-		myui.Text(label).Style(s.Width(44), s.NoShrink(true), s.FontSize(12), s.TextColor(colTextMuted))
-		myui.Row().Style(s.Grow(1), s.Wrap(true), s.Gap(6), s.Align(s.Center)).Children(func() {
-			for _, raw := range addrs {
-				raw := strings.TrimSpace(raw)
-				if raw == "" {
-					continue
-				}
+	valid := make([]string, 0, len(addrs))
+	for _, raw := range addrs {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			valid = append(valid, trimmed)
+		}
+	}
+	if len(valid) == 0 {
+		return
+	}
+
+	needCollapse := len(valid) > maxVisibleMetaContacts
+	expanded := myui.NewSignal(false)
+
+	renderChip := func(raw string) {
+		rawName := extractDisplayName(raw)
+		emailAddr := strings.TrimSpace(extractEmailAddr(raw))
+		tip := emailAddr
+		if tip == "" {
+			tip = raw
+		}
+		myui.Row().Style(
+			s.Padding(2, 8),
+			s.Radius(6),
+			s.Cursor(s.CursorPointer),
+			s.Background(colCardBg),
+			s.BorderWidth(1),
+			s.BorderColor(colBorderSubtle),
+			s.Hover(s.Background(colAccentSoft), s.BorderColor(colSelBorder)),
+			s.Pressed(s.Scale(0.97)),
+			myui.Animate(trTactile),
+		).Tooltip(tip).OnClick(func() {
+			m.OpenContactHistory(rawName, raw)
+		}).Children(func() {
+			myui.Text(func() string {
+				name, _ := m.ResolveContactDisplay(rawName, raw)
+				return name
+			}).Style(s.FontSize(12.5), s.TextColor(colTextPrimary))
+		})
+	}
+
+	myui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(12)).Children(func() {
+		myui.Text(label).Style(
+			s.Width(44),
+			s.NoShrink(true),
+			s.Padding(4, 0, 0, 0),
+			s.FontSize(12),
+			s.TextColor(colTextMuted),
+		)
+		myui.Row().Style(s.Grow(1), s.MinWidth(0), s.Wrap(true), s.Gap(6), s.Align(s.Center)).Children(func() {
+			firstCount := len(valid)
+			if needCollapse {
+				firstCount = maxVisibleMetaContacts
+			}
+			for _, raw := range valid[:firstCount] {
+				renderChip(raw)
+			}
+			if needCollapse {
+				rest := valid[firstCount:]
+				myui.Show(expanded, func() {
+					for _, raw := range rest {
+						renderChip(raw)
+					}
+				})
+				moreCount := len(rest)
 				myui.Row().Style(
 					s.Padding(2, 8),
 					s.Radius(6),
 					s.Cursor(s.CursorPointer),
-					s.Background(colCardBg),
+					s.Background(colSubtleBg),
 					s.BorderWidth(1),
-					s.BorderColor(colBorderSubtle),
-					s.Hover(s.Background(colAccentSoft), s.BorderColor(colSelBorder)),
+					s.BorderColor(colBorder),
+					s.Hover(s.Background(colNavHover), s.BorderColor(colBorderStrong)),
 					s.Pressed(s.Scale(0.97)),
 					myui.Animate(trTactile),
-				).Tooltip("点击查看往来邮件").OnClick(func() {
-					m.OpenContactHistory("", raw)
+				).OnClick(func() {
+					expanded.Set(!expanded.Peek())
 				}).Children(func() {
-					myui.Text(raw).Style(s.FontSize(12.5), s.TextColor(colTextPrimary))
+					myui.Text(func() string {
+						if expanded.Get() {
+							return "收起"
+						}
+						return "查看更多 (+" + strconv.Itoa(moreCount) + ")"
+					}).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
 				})
 			}
 		})

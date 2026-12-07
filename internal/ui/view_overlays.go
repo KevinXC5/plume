@@ -926,7 +926,7 @@ func renderEditAccountPane(m *MailModel) {
 
 		// 基本信息
 		myui.Row().Style(s.Width(s.Fill), s.Gap(14)).Children(func() {
-			renderLabeledInput("发件人名称", "例如：Kevin", m.imapDisplayName, false)
+			renderLabeledInput("发件人名称", "例如：Alex", m.imapDisplayName, false)
 			renderLabeledInput("侧栏标签", "例如：Gmail / 工作", m.imapLabel, false)
 		})
 
@@ -1152,7 +1152,7 @@ func renderAddProviderForm(m *MailModel, preset mail.ProviderPreset) {
 
 		myui.Row().Style(s.Width(s.Fill), s.Gap(14)).Children(func() {
 			renderLabeledInput("邮箱地址", emailPlaceholder, m.imapEmail, false)
-			renderLabeledInput("发件人名称", "例如：Kevin", m.imapDisplayName, false)
+			renderLabeledInput("发件人名称", "例如：Alex", m.imapDisplayName, false)
 		})
 
 		renderLabeledInput(passLabel, passPlaceholder, m.imapPassword, true)
@@ -1609,7 +1609,7 @@ func renderSettingsComposeTab(m *MailModel) {
 			myui.Column().Style(s.Width(s.Fill), s.Padding(12, 0, 14, 0), s.Gap(10)).Children(func() {
 				myui.Text("签名内容").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
 				myui.TextAreaBase(m.signatureText).
-					Placeholder("例如：Kevin\nProduct Engineering").
+					Placeholder("例如：Alex\nProduct Engineering").
 					Style(
 						s.Width(s.Fill),
 						s.Height(104),
