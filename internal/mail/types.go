@@ -115,9 +115,11 @@ type Message struct {
 	Cc          []string     `json:"cc,omitempty"`
 	Subject     string       `json:"subject"`
 	Snippet     string       `json:"snippet"`
-	BodyText    string       `json:"bodyText"`
-	BodyHTML    string       `json:"bodyHtml,omitempty"`
-	Date        time.Time    `json:"date"`
+	BodyText      string       `json:"bodyText"`
+	BodyHTML      string       `json:"bodyHtml,omitempty"`
+	BodyHTMLRef   string       `json:"bodyHtmlRef,omitempty"`   // 大于 24KB 的 HTML 外置缓存相对路径，阅读时按需懒加载
+	BodyHTMLBytes int          `json:"bodyHtmlBytes,omitempty"` // 外置 HTML 的原始字节数，供存储统计精确估算
+	Date          time.Time    `json:"date"`
 	Unread      bool         `json:"unread"`
 	Starred     bool         `json:"starred"`
 	Archived    bool         `json:"archived"`
@@ -133,6 +135,11 @@ type Message struct {
 	Hero            *HeroCard `json:"hero,omitempty"`
 	AISummaryPoints []string  `json:"aiSummaryPoints,omitempty"`
 	QuickReplies    []string  `json:"quickReplies,omitempty"`
+}
+
+// HasHTML 返回该邮件是否包含可渲染的 HTML 正文（含内联或外置按需加载正文）。
+func (m Message) HasHTML() bool {
+	return m.BodyHTML != "" || m.BodyHTMLRef != ""
 }
 
 // SyncOptions 控制同步范围与分页。

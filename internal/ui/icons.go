@@ -21,8 +21,10 @@ var (
 	imgLogoGmail  myui.ImageSource
 	imgLogoQQ     myui.ImageSource
 	imgLogo163    myui.ImageSource
-	imgLogoICloud myui.ImageSource
-	imgLogoCustom myui.ImageSource
+	imgLogoICloud   myui.ImageSource
+	imgLogoCustom   myui.ImageSource
+	imgAppIconLight myui.ImageSource
+	imgAppIconDark  myui.ImageSource
 )
 
 func init() {
@@ -42,6 +44,39 @@ func init() {
 	imgLogo163 = decode("assets/providers/163.png")
 	imgLogoICloud = decode("assets/providers/icloud.png")
 	imgLogoCustom = decode("assets/providers/custom.png")
+	if len(embeddedIconLight) > 0 {
+		imgAppIconLight, _ = myui.DecodeImage(embeddedIconLight)
+	}
+	if len(embeddedIconDark) > 0 {
+		imgAppIconDark, _ = myui.DecodeImage(embeddedIconDark)
+	}
+}
+
+// renderPlumeAppLogo 渲染 Plume 真实官方应用图标（随深/浅色主题实时切换，与 macOS Dock 图标 100% 一致）。
+func renderPlumeAppLogo(darkMode *myui.Signal[bool], size float32) {
+	if imgAppIconLight != nil || imgAppIconDark != nil {
+		myui.Image(func() myui.ImageSource {
+			if darkMode != nil && darkMode.Get() && imgAppIconDark != nil {
+				return imgAppIconDark
+			}
+			if imgAppIconLight != nil {
+				return imgAppIconLight
+			}
+			return imgAppIconDark
+		}).Style(
+			s.Width(size),
+			s.Height(size),
+			s.Radius(size*0.24),
+			s.NoShrink(true),
+		)
+		return
+	}
+	myui.Row().Style(
+		s.Width(size), s.Height(size), s.Radius(size*0.24), centerBoth, s.NoShrink(true),
+		s.Background(colArcPrimaryBg),
+	).Children(func() {
+		myui.Icon(icoFeather).Style(s.Width(size*0.48), s.Height(size*0.48), s.TextColor(colArcPrimaryFg))
+	})
 }
 
 // renderProviderBadge 渲染官方高清邮箱品牌 Logo（Gmail / QQ / 163 / iCloud）或同体量立体自定义邮局图标。
@@ -122,6 +157,12 @@ var (
 	icoCode        = lucideSVG(`<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>`)
 	icoShield      = lucideSVG(`<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>`)
 	icoServer      = lucideSVG(`<rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/>`)
-	icoCloud       = lucideSVG(`<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>`)
-	icoFeather     = lucideSVG(`<path d="M12.67 19a2 2 0 0 0 1.416-.588l6.154-6.172a6 6 0 0 0-8.49-8.49L5.586 9.914A2 2 0 0 0 5 11.328V18a1 1 0 0 0 1 1z"/><path d="M16 8 2 22"/><path d="M17.5 15H9"/>`)
+	icoCloud        = lucideSVG(`<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>`)
+	icoFeather      = lucideSVG(`<path d="M12.67 19a2 2 0 0 0 1.416-.588l6.154-6.172a6 6 0 0 0-8.49-8.49L5.586 9.914A2 2 0 0 0 5 11.328V18a1 1 0 0 0 1 1z"/><path d="M16 8 2 22"/><path d="M17.5 15H9"/>`)
+	icoInfo         = lucideSVG(`<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>`)
+	icoExternalLink = lucideSVG(`<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>`)
+	icoCopy         = lucideSVG(`<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>`)
+	icoTag          = lucideSVG(`<path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".5" fill="currentColor"/>`)
+	icoBug          = lucideSVG(`<path d="m8 2 1.88 1.88"/><path d="M14.12 3.88 16 2"/><path d="M9 7.13v-1a3.003 3.003 0 1 1 6 0v1"/><path d="M12 20c-3.3 0-6-2.7-6-6v-3a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v3c0 3.3-2.7 6-6 6"/><path d="M12 20v-9"/><path d="M6.53 9C4.6 8.8 3 7.1 3 5"/><path d="M6 13H2"/><path d="M3 21c0-2.1 1.7-3.9 3.8-4"/><path d="M20.97 5c0 2.1-1.6 3.8-3.5 4"/><path d="M22 13h-4"/><path d="M17.2 17c2.1.1 3.8 1.9 3.8 4"/>`)
+	icoFolderOpen   = lucideSVG(`<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>`)
 )

@@ -5,6 +5,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -53,6 +54,7 @@ type Prefs struct {
 	WindowY             int             `json:"windowY,omitempty"`
 	WindowHasPos        bool            `json:"windowHasPos,omitempty"`
 	WindowMaximized     bool            `json:"windowMaximized,omitempty"`
+	UpdatePolicy        string          `json:"updatePolicy,omitempty"` // "auto_download" | "check_only" | "manual"
 }
 
 // OAuthClientFile 兼容 Plume 扁平格式与 Google Cloud Console 导出的 installed JSON。
@@ -125,6 +127,53 @@ func (s *Store) SaveJSON(relPath string, src any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.saveJSONLocked(relPath, src)
+}
+
+// SaveJSONCompact 以紧凑 JSON（无缩进换行）落盘，用于大体积邮件缓存以降低序列化内存峰值与磁盘占用。
+func (s *Store) SaveJSONCompact(relPath string, src any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	data, err := json.Marshal(src)
+	if err != nil {
+		return err
+	}
+	return s.writeFileAtomicLocked(relPath, data)
+}
+
+// SaveBodyHTML 将大体积邮件 HTML 正文落盘至 cache/bodies/<hash>.html，避免常驻内存列表与主缓存 JSON 膨胀。
+func (s *Store) SaveBodyHTML(msgID, html string) (string, error) {
+	sum := sha256.Sum256([]byte(msgID))
+	rel := filepath.Join("cache", "bodies", hex.EncodeToString(sum[:12])+".html")
+	full := filepath.Join(s.rootDir, rel)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if fi, err := os.Stat(full); err == nil && fi.Size() == int64(len(html)) {
+		return rel, nil
+	}
+	if err := s.writeFileAtomicLocked(rel, []byte(html)); err != nil {
+		return "", err
+	}
+	return rel, nil
+}
+
+// LoadBodyHTML 按需从本地外置正文缓存读取大体积 HTML。
+func (s *Store) LoadBodyHTML(relRef string) (string, error) {
+	clean := filepath.Clean(strings.TrimSpace(relRef))
+	if clean == "" || strings.HasPrefix(clean, "..") || filepath.IsAbs(clean) {
+		return "", os.ErrNotExist
+	}
+	data, err := os.ReadFile(filepath.Join(s.rootDir, clean))
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+// ClearBodiesDir 删除全部外置大邮件 HTML 正文缓存。
+func (s *Store) ClearBodiesDir() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return os.RemoveAll(filepath.Join(s.rootDir, "cache", "bodies"))
 }
 
 func (s *Store) saveJSONLocked(relPath string, src any) error {

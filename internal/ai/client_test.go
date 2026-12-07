@@ -462,7 +462,7 @@ func TestSummarizeEmailLanguageStyleCustomPrompt(t *testing.T) {
 				"详细解读",
 				"重点提取截止日期、金额和需要我回复的事项",
 			},
-			wantMaxTokens:  768,
+			wantMaxTokens:  3072,
 			responsePoints: []string{"Point 1", "Point 2", "Point 3", "Point 4", "Point 5"},
 			wantPointCount: 5,
 		},
@@ -475,7 +475,7 @@ func TestSummarizeEmailLanguageStyleCustomPrompt(t *testing.T) {
 				"跟随邮件正文",
 				"行动待办",
 			},
-			wantMaxTokens:  640,
+			wantMaxTokens:  2560,
 			responsePoints: []string{"确认合同条款", "周五前签署回传", "同步财务付款", "安排启动会"},
 			wantPointCount: 4,
 		},
@@ -488,7 +488,7 @@ func TestSummarizeEmailLanguageStyleCustomPrompt(t *testing.T) {
 				"简体中文",
 				"精炼要点",
 			},
-			wantMaxTokens:  512,
+			wantMaxTokens:  2048,
 			responsePoints: []string{"要点1", "要点2", "要点3", "要点4"},
 			wantPointCount: 3,
 		},
@@ -600,5 +600,94 @@ func TestSummarizeEmailFallbackPlainLines(t *testing.T) {
 	}
 	if len(res.Replies) != 0 {
 		t.Fatalf("降级路径下 replies 应为空，实际: %+v", res.Replies)
+	}
+}
+
+func TestSummarizeEmailReasoningRetryAndArrayContent(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var req chatCompletionRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if calls == 1 {
+			// 模拟推理模型第一次思考链用完 max_tokens，content 为空且 finish_reason=length
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model": "deepseek-flash",
+				"choices": []map[string]any{
+					{
+						"finish_reason": "length",
+						"message": map[string]any{
+							"role":              "assistant",
+							"content":           "",
+							"reasoning_content": "先分析周报市场指标与科创指标...",
+						},
+					},
+				},
+			})
+			return
+		}
+		if req.MaxTokens != 4096 {
+			t.Errorf("重试时应放宽 max_tokens 至 4096，实际=%d", req.MaxTokens)
+		}
+		// 第二次模拟数组分段 content 返回
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "deepseek-flash",
+			"choices": []map[string]any{
+				{
+					"finish_reason": "stop",
+					"message": map[string]any{
+						"role": "assistant",
+						"content": []map[string]string{
+							{"type": "text", "text": `{"points":["市场收入完成 1059 万","科创专利累计提交 12 篇"],"replies":["周报已阅，辛苦团队！"]}`},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	res, err := SummarizeEmail(
+		context.Background(),
+		Config{Provider: "deepseek", BaseURL: srv.URL + "/v1", Model: "deepseek-flash"},
+		"sk-test",
+		"有线产品团队周报",
+		"team@example.com",
+		"一、市场指标：合计 1059 万；二、科创指标：专利 12 篇。",
+	)
+	if err != nil {
+		t.Fatalf("推理模型截断重试应成功，实际报错: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("预期触发 2 次请求（首次截断 + 自动放宽重试），实际=%d", calls)
+	}
+	if len(res.Points) != 2 || res.Points[0] != "市场收入完成 1059 万" {
+		t.Fatalf("摘要解析异常: %+v", res)
+	}
+}
+
+func TestParseSummaryMarkdownDelimiterAndBrokenJSON(t *testing.T) {
+	// 1. 新协议：纯 Markdown 自然段落 + ---REPLIES---
+	mdResp := "本周核心数据已计收收入 **1059.37 万元**，整体完成率偏低，Q4 冲收压力较大。\n\n重点推进中，\"目标系统协同机会分析\" Skill 已迁入主工程。\n\n---REPLIES---\n收到周报，数据与进展已了解，辛苦团队！"
+	r1 := parseSummaryContentWithLimit(mdResp, 3)
+	if !strings.Contains(r1.Summary, `"目标系统协同机会分析"`) || strings.Contains(r1.Summary, "---REPLIES---") {
+		t.Fatalf("Markdown 分隔协议解析异常: %+v", r1)
+	}
+	if len(r1.Replies) != 1 || r1.Replies[0] != "收到周报，数据与进展已了解，辛苦团队！" {
+		t.Fatalf("回复解析异常: %+v", r1.Replies)
+	}
+
+	// 2. 容错：模型返回含未转义英文双引号的损坏 JSON，绝不能把 {"summary":...} 原样吐给用户
+	broken := `{"summary":"第一段总结。\n\n团队建设中，"目标系统协同机会分析" Skill 已迁入主工程。","replies":["收到周报，辛苦了。"]}`
+	r2 := parseSummaryContentWithLimit(broken, 3)
+	if strings.Contains(r2.Summary, `{"summary"`) || !strings.Contains(r2.Summary, `"目标系统协同机会分析"`) {
+		t.Fatalf("损坏 JSON 容错提取失败: %+v", r2)
+	}
+	if !strings.Contains(r2.Summary, "\n\n") {
+		t.Fatalf("转义换行符未还原: %q", r2.Summary)
+	}
+	if len(r2.Replies) != 1 || r2.Replies[0] != "收到周报，辛苦了。" {
+		t.Fatalf("损坏 JSON 的 replies 提取失败: %+v", r2.Replies)
 	}
 }

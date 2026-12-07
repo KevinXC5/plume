@@ -4,8 +4,10 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/markdown"
 
 	"github.com/KevinXC5/plume/internal/mail"
 )
@@ -36,61 +38,25 @@ func renderReaderPane(m *MailModel) {
 					myui.Show(hasNoAccts, func() {
 						// 全新安装无账号时的 Arc UI 干净欢迎页（零虚假示例数据）
 						myui.Column().Style(s.Width(s.Fill), s.Padding(120, 32), centerBoth, s.Gap(16)).Children(func() {
-							myui.Row().Style(
-								s.Width(54), s.Height(54), s.Radius(15), centerBoth,
-								myui.GradientFill(myui.LinearGradient{
-									Angle: 132,
-									Oklab: true,
-									Stops: []myui.GradientStop{
-										{Color: colComposeBgStart, At: 0},
-										{Color: colComposeBgEnd, At: 1},
-									},
-								}),
-								s.Shadow(
-									s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: colComposeInnerHi, Inset: true},
-									s.BoxShadow{X: 0, Y: 8, Blur: 22, Color: colComposeShadow},
-								),
-							).Children(func() {
-								myui.Icon(icoFeather).Style(s.Width(26), s.Height(26), s.TextColor(s.Hex("#FFFFFF")))
-							})
+							renderPlumeAppLogo(m.darkMode, 58)
 							myui.Column().Style(centerBoth, s.Gap(6)).Children(func() {
 								myui.Text("欢迎使用 Plume").Style(s.FontSize(20), s.FontWeight(s.Bold), s.TextColor(colTextPrimary))
 								myui.Text("轻盈如羽，信达瞬息 · 添加你的邮箱账号立即开始收发邮件").Style(s.FontSize(13), s.TextColor(colTextMuted))
 							})
 							myui.Row().Style(
-								s.Height(36), s.Padding(0, 20), s.Radius(9), centerBoth, s.Gap(7),
+								s.Height(36), s.Padding(0, 20), s.Radius(999), centerBoth, s.Gap(7),
 								s.Cursor(s.CursorPointer),
-								s.BorderWidth(1), s.BorderColor(colComposeBorder),
-								myui.GradientFill(myui.LinearGradient{
-									Angle: 132,
-									Oklab: true,
-									Stops: []myui.GradientStop{
-										{Color: colComposeBgStart, At: 0},
-										{Color: colComposeBgEnd, At: 1},
-									},
-								}),
-								s.Shadow(
-									s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: colComposeInnerHi, Inset: true},
-									s.BoxShadow{X: 0, Y: 2, Blur: 8, Color: colComposeShadow},
-								),
-								s.Hover(
-									s.BorderColor(colComposeBorderHover),
-									myui.GradientFill(myui.LinearGradient{
-										Angle: 132,
-										Oklab: true,
-										Stops: []myui.GradientStop{
-											{Color: colComposeHoverStart, At: 0},
-											{Color: colComposeHoverEnd, At: 1},
-										},
-									}),
-								),
+								s.Background(colArcPrimaryBg),
+								s.BorderWidth(1), s.BorderColor(colArcPrimaryBorder),
+								s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 8, Color: colSecBtnShadow}),
+								s.Hover(s.Background(colArcPrimaryHover)),
 								s.Pressed(s.Scale(0.97)),
 								myui.Animate(trTactile),
 							).OnClick(func() {
 								m.OpenManageAccounts()
 							}).Children(func() {
-								myui.Icon(icoPlus).Style(s.Width(14), s.Height(14), s.TextColor(colComposeFg))
-								myui.Text("添加第一个邮箱").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(colComposeFg))
+								myui.Icon(icoPlus).Style(s.Width(14), s.Height(14), s.TextColor(colArcPrimaryFg))
+								myui.Text("添加第一个邮箱").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colArcPrimaryFg))
 							})
 						})
 					}, func() {
@@ -117,56 +83,95 @@ func renderReaderToolbar(m *MailModel) {
 		s.Align(s.Center),
 		s.Justify(s.SpaceBetween),
 	).DragWindow().Children(func() {
-		myui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
-			renderToolbarIcon(icoReply, "回复", colTextSecondary, func() {
-				m.OpenReplyCompose("回复", "")
-			})
-			renderToolbarIcon(icoReplyAll, "回复全部", colTextSecondary, func() {
-				m.OpenReplyCompose("回复全部", "")
-			})
-			renderToolbarIcon(icoForward, "转发", colTextSecondary, func() {
-				m.OpenReplyCompose("转发", "")
-			})
-
-			myui.Box().Style(s.Width(1), s.Height(16), s.Margin(0, 6), s.Background(colBorder))
-
-			renderToolbarIcon(icoArchive, "归档", colTextSecondary, func() {
-				if cur := m.selectedMessage.Peek(); cur != nil {
-					m.ArchiveMessage(cur.ID)
-				}
-			})
-			renderToolbarIcon(icoTrash, "移至已删除", colTextSecondary, func() {
-				if cur := m.selectedMessage.Peek(); cur != nil {
-					m.DeleteMessage(cur.ID)
-				}
-			})
-
-			myui.Row().Style(styleToolbarIconBtn).Tooltip("标星 / 红旗").OnClick(func() {
-				if cur := m.selectedMessage.Peek(); cur != nil {
-					m.ToggleStar(cur.ID)
-				}
-			}).Children(func() {
-				myui.Icon(func() *myui.SVG {
-					if cur := m.selectedMessage.Get(); cur != nil && cur.Starred {
-						return icoStarFilled
-					}
-					return icoStar
-				}).Style(
-					s.Width(15.5),
-					s.Height(15.5),
-					s.TextColor(func() s.Color {
+		myui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+			var snoozeBtn myui.Element
+			// Arc UI Expanding Button Group：悬停按当前字数精确展宽并顺滑推动右侧图标，支持原地绿色确认反馈
+			renderArcExpandingButtonGroup(m.toolbarHoveredID, m.toolbarConfirmID, []ArcExpandingAction{
+				{
+					ID:    "reply",
+					Icon:  icoReply,
+					Label: "回复",
+					OnClick: func() {
+						m.OpenReplyCompose("回复", "")
+					},
+				},
+				{
+					ID:    "reply-all",
+					Icon:  icoReplyAll,
+					Label: "回复全部",
+					OnClick: func() {
+						m.OpenReplyCompose("回复全部", "")
+					},
+				},
+				{
+					ID:    "forward",
+					Icon:  icoForward,
+					Label: "转发",
+					OnClick: func() {
+						m.OpenReplyCompose("转发", "")
+					},
+				},
+				{
+					ID:           "archive",
+					Icon:         icoArchive,
+					Label:        "归档",
+					ConfirmLabel: "已归档",
+					OnClick: func() {
+						if cur := m.selectedMessage.Peek(); cur != nil {
+							m.ArchiveMessage(cur.ID)
+							m.flashToolbarConfirm("archive")
+						}
+					},
+				},
+				{
+					ID: "star",
+					IconFn: func() *myui.SVG {
+						if cur := m.selectedMessage.Get(); cur != nil && cur.Starred {
+							return icoStarFilled
+						}
+						return icoStar
+					},
+					IconColorFn: func() s.Color {
 						if cur := m.selectedMessage.Get(); cur != nil && cur.Starred {
 							return colAccentAmber
 						}
 						return colTextSecondary
-					}),
-				)
-			})
-
-			snoozeBtn := myui.Row().Style(styleToolbarIconBtn).Tooltip("稍后提醒").OnClick(func() {
-				m.snoozeMenuOpen.Set(!m.snoozeMenuOpen.Peek())
-			}).Children(func() {
-				myui.Icon(icoClock).Style(s.Width(15.5), s.Height(15.5), s.TextColor(colTextSecondary))
+					},
+					Label: "标星",
+					LabelFn: func() string {
+						if cur := m.selectedMessage.Get(); cur != nil && cur.Starred {
+							return "取消红旗"
+						}
+						return "标星"
+					},
+					OnClick: func() {
+						if cur := m.selectedMessage.Peek(); cur != nil {
+							m.ToggleStar(cur.ID)
+						}
+					},
+				},
+				{
+					ID:        "snooze",
+					Icon:      icoClock,
+					Label:     "稍后",
+					AnchorRef: &snoozeBtn,
+					OnClick: func() {
+						m.snoozeMenuOpen.Set(!m.snoozeMenuOpen.Peek())
+					},
+				},
+				{
+					ID:           "delete",
+					Icon:         icoTrash,
+					Label:        "删除",
+					ConfirmLabel: "已删除",
+					Danger:       true,
+					OnClick: func() {
+						if cur := m.selectedMessage.Peek(); cur != nil {
+							m.DeleteMessage(cur.ID)
+							m.flashToolbarConfirm("delete")
+						}
+					},
+				},
 			})
 			myui.Popover(snoozeBtn, m.snoozeMenuOpen, func(panel myui.Element) {
 				styleArcPopover(panel, 184)
@@ -298,7 +303,7 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 				return m.aiKeyConfigured.Get() && !m.aiSummaryLoading.Get()
 			})
 			cardMode := myui.NewMemo(func() string {
-				_, _, hasReal := m.AISummaryFor(emailID)
+				_, _, hasReal := m.AISummaryTextFor(emailID)
 				if !m.aiKeyConfigured.Get() && !hasReal {
 					return "unconfigured"
 				}
@@ -310,16 +315,12 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 				}
 				return "content"
 			})
-			aiPoints := myui.NewMemoFunc(func() []indexedText {
-				pts, _, _ := m.AISummaryFor(emailID)
-				out := make([]indexedText, len(pts))
-				for i, pt := range pts {
-					out[i] = indexedText{idx: i, text: pt}
-				}
-				return out
-			}, nil)
+			aiSummaryText := func() string {
+				txt, _, _ := m.AISummaryTextFor(emailID)
+				return txt
+			}
 			aiReplies := myui.NewMemoFunc(func() []indexedText {
-				_, reps, _ := m.AISummaryFor(emailID)
+				_, reps, _ := m.AISummaryTextFor(emailID)
 				out := make([]indexedText, len(reps))
 				for i, qr := range reps {
 					out[i] = indexedText{idx: i, text: qr}
@@ -344,8 +345,8 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 			).Children(func() {
 				myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 					myui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-						myui.Icon(icoSparkles).Style(s.Width(14), s.Height(14), s.TextColor(colAccentIndigo))
-						myui.Text("AI 智能摘要").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colAccentIndigo))
+						myui.Icon(icoSparkles).Style(s.Width(14), s.Height(14), s.TextColor(colTextPrimary))
+						myui.Text("AI 智能摘要").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
 					})
 					myui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
 						myui.Show(canRegenerate, func() {
@@ -388,21 +389,15 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 								s.LineHeight(1.55),
 								s.TextColor(colTextSecondary),
 							)
-							myui.Row().Style(
-								s.Height(28),
-								s.Padding(0, 12),
-								s.Radius(7),
-								s.NoShrink(true),
-								centerBoth,
-								s.Cursor(s.CursorPointer),
-								s.Background(colPrimaryBtnBg),
-								s.Hover(s.Background(colPrimaryBtnHover)),
-								s.Pressed(s.Scale(0.96)),
-								myui.Animate(trTactile),
-							).OnClick(func() {
-								m.OpenAISettings()
-							}).Children(func() {
-								myui.Text("前往配置 AI").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colPrimaryBtnFg))
+							renderArcActionButton(ArcActionButtonSpec{
+								Variant:   ArcBtnPrimary,
+								Height:    29,
+								PaddingX:  13,
+								FontSize:  12,
+								IdleLabel: "前往配置 AI",
+								OnClick: func() {
+									m.OpenAISettings()
+								},
 							})
 						})
 
@@ -441,38 +436,33 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 						})
 
 					default:
-						myui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-							myui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-								myui.For(aiPoints, func(it indexedText) string {
-									return strconv.Itoa(it.idx) + ":" + it.text
-								}, func(it indexedText) {
-									myui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(8)).Children(func() {
-										myui.Box().Style(
-											s.Width(5), s.Height(5), s.Radius(3),
-											s.Margin(7, 0, 0, 0), s.NoShrink(true),
-											s.Background(colAccentIndigo),
-										)
-										myui.Text(it.text).Style(s.Grow(1), s.FontSize(13), s.LineHeight(1.6), s.TextColor(colTextPrimary))
-									})
-								})
-							})
+						m.aiMarkdownOpts.WrapCode = true
+						if m.aiMarkdownOpts.OnLink == nil {
+							m.aiMarkdownOpts.OnLink = func(dest string) {
+								if myui.SafeToOpen(dest) {
+									go func(u string) { _ = mygo.Shell.OpenExternal(u) }(dest)
+								}
+							}
+						}
+						myui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+							markdown.View(aiSummaryText, &m.aiMarkdownOpts)
 
 							myui.Show(hasReplies, func() {
-								myui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Wrap(true), s.Padding(4, 0, 0, 0)).Children(func() {
+								myui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Wrap(true), s.Padding(2, 0, 0, 0)).Children(func() {
 									myui.For(aiReplies, func(it indexedText) string {
 										return strconv.Itoa(it.idx) + ":" + it.text
 									}, func(it indexedText) {
 										qr := it.text
 										myui.Row().Style(
 											styleSecondaryBtn,
-											s.Padding(5, 10),
+											s.Padding(5, 11),
 											s.Radius(999),
 											s.Gap(5),
 											s.Align(s.Center),
 										).OnClick(func() {
 											m.OpenReplyCompose("回复", qr)
 										}).Children(func() {
-											myui.Icon(icoReply).Style(s.Width(11.5), s.Height(11.5), s.TextColor(colAccentIndigo))
+											myui.Icon(icoReply).Style(s.Width(11.5), s.Height(11.5), s.TextColor(colTextSecondary))
 											myui.Text(qr).Style(s.FontSize(12), s.TextColor(colTextPrimary))
 										})
 									})
@@ -587,7 +577,7 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 
 		// 7. 邮件正文：真实 HTML 邮件优先在单例原生 WKWebView 中安全渲染，可随时切纯净纯文本
 		useHTML := myui.NewMemo(func() bool {
-			return email.BodyHTML != "" && m.htmlView != nil && !m.preferPlainText.Get()
+			return email.HasHTML() && m.htmlView != nil && !m.preferPlainText.Get()
 		})
 		myui.Show(useHTML, func() {
 			myui.Box().Style(

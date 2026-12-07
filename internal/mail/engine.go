@@ -8,6 +8,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strings"
@@ -43,6 +45,9 @@ const (
 	defaultSyncLimitValue = 50
 	minSyncLimitValue     = 10
 	maxSyncLimitValue     = 500
+	// 超过 24KB 的大体积 HTML 正文（常见含 base64 内嵌图片）自动外置到独立文件按需读取，
+	// 避免常驻在内存列表与主缓存 JSON 中导致内存暴涨。
+	inlineHTMLMaxBytes = 24 * 1024
 )
 
 // FolderPageState 记录单个账号某文件夹的远端邮件总数与历史分页游标状态。
@@ -184,6 +189,7 @@ func (e *Engine) loadCaches() {
 	accounts := append([]AccountConfig(nil), e.accounts...)
 	e.mu.Unlock()
 
+	migratedAny := false
 	for _, acct := range accounts {
 		var cached cachedAccountData
 		if err := e.store.LoadJSON(cachePath(acct.ID), &cached); err == nil {
@@ -195,12 +201,60 @@ func (e *Engine) loadCaches() {
 					cached.Messages[i].AccountColorHex = acct.ColorHex
 				}
 			}
+			// 自动将旧版大体积内联 HTML 拆存至 cache/bodies/ 并重写瘦身紧凑缓存
+			if e.externalizeMessages(cached.Messages) {
+				migratedAny = true
+				_ = e.store.SaveJSONCompact(cachePath(acct.ID), cached)
+			}
 			e.mu.Lock()
 			e.folders[acct.ID] = cached.Folders
 			e.messages[acct.ID] = cached.Messages
 			e.mu.Unlock()
 		}
 	}
+	if migratedAny {
+		runtime.GC()
+		debug.FreeOSMemory()
+	}
+}
+
+// externalizeMessages 将超过 24KB 的大体积 BodyHTML 拆存到独立正文缓存文件并清空内存字段，
+// 返回是否发生了外置变更。
+func (e *Engine) externalizeMessages(msgs []Message) bool {
+	if e.store == nil || len(msgs) == 0 {
+		return false
+	}
+	changed := false
+	for i := range msgs {
+		if len(msgs[i].BodyHTML) <= inlineHTMLMaxBytes {
+			continue
+		}
+		ref, err := e.store.SaveBodyHTML(msgs[i].ID, msgs[i].BodyHTML)
+		if err != nil {
+			continue
+		}
+		msgs[i].BodyHTMLBytes = len(msgs[i].BodyHTML)
+		msgs[i].BodyHTMLRef = ref
+		msgs[i].BodyHTML = ""
+		changed = true
+	}
+	return changed
+}
+
+// LoadMessageHTML 返回单封邮件用于渲染的完整 HTML（大正文零常驻缓存，毫秒级按需从本地磁盘读取，
+// 切到下一封邮件后旧正文立即无引用可被 GC 回收）。
+func (e *Engine) LoadMessageHTML(msg Message) string {
+	if msg.BodyHTML != "" {
+		return msg.BodyHTML
+	}
+	if msg.BodyHTMLRef == "" || e.store == nil {
+		return ""
+	}
+	raw, err := e.store.LoadBodyHTML(msg.BodyHTMLRef)
+	if err != nil {
+		return ""
+	}
+	return raw
 }
 
 func cachePath(accountID string) string {
@@ -308,6 +362,34 @@ func (e *Engine) AddIMAPAccount(ctx context.Context, cfg AccountConfig, password
 	return cfg, nil
 }
 
+// ReorderAccounts 将 fromID 账号拖动移动到 toID 账号所在位置，并持久化保存最新顺序。
+func (e *Engine) ReorderAccounts(fromID, toID string) error {
+	if fromID == "" || toID == "" || fromID == toID {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	fromIdx, toIdx := -1, -1
+	for i, a := range e.accounts {
+		if a.ID == fromID {
+			fromIdx = i
+		}
+		if a.ID == toID {
+			toIdx = i
+		}
+	}
+	if fromIdx < 0 || toIdx < 0 || fromIdx == toIdx {
+		return nil
+	}
+	moved := e.accounts[fromIdx]
+	e.accounts = append(e.accounts[:fromIdx], e.accounts[fromIdx+1:]...)
+	if toIdx > len(e.accounts) {
+		toIdx = len(e.accounts)
+	}
+	e.accounts = append(e.accounts[:toIdx], append([]AccountConfig{moved}, e.accounts[toIdx:]...)...)
+	return e.saveAccountsLocked()
+}
+
 // UpdateAccount 更新已有邮箱账号的配置（显示名、标签、标识颜色、默认发件、服务器参数及可选新授权码）。
 // 当 newPassword 为空时自动沿用系统钥匙串中已保存的原授权码；修改服务器参数或新授权码时会先验证连通性。
 func (e *Engine) UpdateAccount(ctx context.Context, cfg AccountConfig, newPassword string) (AccountConfig, error) {
@@ -412,6 +494,7 @@ func (e *Engine) UpdateAccount(ctx context.Context, cfg AccountConfig, newPasswo
 		}
 	}
 	var oldProv Provider
+	var cfgUpdProv interface{ UpdateAccountConfig(AccountConfig) }
 	if newProv != nil {
 		if old, ok := e.providers[cfg.ID]; ok {
 			oldProv = old
@@ -419,12 +502,15 @@ func (e *Engine) UpdateAccount(ctx context.Context, cfg AccountConfig, newPasswo
 		e.providers[cfg.ID] = newProv
 	} else if curProv, ok := e.providers[cfg.ID]; ok {
 		if upd, ok := curProv.(interface{ UpdateAccountConfig(AccountConfig) }); ok {
-			upd.UpdateAccountConfig(cfg)
+			cfgUpdProv = upd
 		}
 	}
 	e.mu.Unlock()
+	if cfgUpdProv != nil {
+		cfgUpdProv.UpdateAccountConfig(cfg)
+	}
 	if updatedCache != nil {
-		_ = e.store.SaveJSON(cachePath(cfg.ID), updatedCache)
+		_ = e.store.SaveJSONCompact(cachePath(cfg.ID), updatedCache)
 	}
 
 	if oldProv != nil {
@@ -614,6 +700,7 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 	if syncOpts.Query == "" {
 		syncOpts.OnBatch = func(batch []Message) {
 			if len(batch) > 0 {
+				e.externalizeMessages(batch)
 				e.mu.Lock()
 				e.messages[accountID] = mergeFolderMessages(e.messages[accountID], batch)
 				e.mu.Unlock()
@@ -631,6 +718,9 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 		log.Printf("[mail] 同步账号 %s (%s) 失败: %v", acct.Email, targetBox, err)
 		e.recordAccountError(accountID, err.Error())
 		return nil, err
+	}
+	if syncOpts.Query == "" && len(res.Messages) > 0 {
+		e.externalizeMessages(res.Messages)
 	}
 
 	e.mu.Lock()
@@ -685,7 +775,7 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 	e.mu.Unlock()
 
 	if syncOpts.Query == "" {
-		_ = e.store.SaveJSON(cachePath(accountID), cached)
+		_ = e.store.SaveJSONCompact(cachePath(accountID), cached)
 	}
 	log.Printf("[mail] 同步账号 %s (%s) 完成: %d 封邮件, %d 个文件夹, total=%d oldest=%d hasMore=%v",
 		acct.Email, targetBox, len(res.Messages), len(res.Folders), res.TotalMessages, res.OldestSeq, res.HasMore)
@@ -750,20 +840,14 @@ func (e *Engine) PresyncCommonFolders(ctx context.Context, accountID string, onF
 		return
 	}
 
-	// 按优先级选出要预热的常用目录（跳过 INBOX，INBOX 已优先拉取完；跳过垃圾邮件节省流量）
+	// 仅在后台轻度预热核心目录（已发送、草稿箱、红旗），自定义子文件夹在用户点击时按需即时流式拉取，
+	// 避免冷启动一口气拉取十几个历史文件夹造成高内存与高 CPU 占用。
 	var targets []Folder
-	customAdded := 0
 	for _, f := range folders {
-		if f.Role == RoleInbox || f.Role == RoleSpam {
-			continue
+		switch f.Role {
+		case RoleSent, RoleDrafts, RoleStarred:
+			targets = append(targets, f)
 		}
-		if f.Role == RoleCustom {
-			if customAdded >= 4 {
-				continue
-			}
-			customAdded++
-		}
-		targets = append(targets, f)
 	}
 
 	for _, f := range targets {
@@ -1063,7 +1147,7 @@ func (e *Engine) updateCachedMessage(accountID, remoteID string, mutate func(*Me
 	}
 	e.mu.Unlock()
 
-	_ = e.store.SaveJSON(cachePath(accountID), cached)
+	_ = e.store.SaveJSONCompact(cachePath(accountID), cached)
 }
 
 // SetOnNewMail 注册新邮件实时到达回调，由 IMAP IDLE 推送触发后在后台 goroutine 中调用。
@@ -1343,7 +1427,7 @@ func (e *Engine) PermanentDeleteMessage(ctx context.Context, msg Message) error 
 		SyncedAt: time.Now(),
 	}
 	e.mu.Unlock()
-	_ = e.store.SaveJSON(cachePath(msg.AccountID), cached)
+	_ = e.store.SaveJSONCompact(cachePath(msg.AccountID), cached)
 	return nil
 }
 
@@ -1360,4 +1444,7 @@ func (e *Engine) ClearLocalCache() {
 	for _, a := range accounts {
 		_ = e.store.DeleteFile(cachePath(a.ID))
 	}
+	_ = e.store.ClearBodiesDir()
+	runtime.GC()
+	debug.FreeOSMemory()
 }

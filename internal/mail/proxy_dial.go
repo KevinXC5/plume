@@ -280,6 +280,9 @@ func dialTLSWithProxy(ctx context.Context, host string, port int, tlsCfg *tls.Co
 			errs = append(errs, fmt.Sprintf("%s: %v", r.via, r.err))
 		}
 	}
+	if port == 993 || port == 465 || port == 587 {
+		return nil, fmt.Errorf("无法连接 %s：直连与当前代理均超时或被断开（部分代理节点会限制 %d 邮件端口，建议切换允许邮件端口的节点或检查网络后重试）", addr, port)
+	}
 	return nil, fmt.Errorf("直连与代理均无法完成 TLS 握手 (%s): %s", addr, strings.Join(errs, "; "))
 }
 

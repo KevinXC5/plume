@@ -270,50 +270,33 @@ func renderNewMailBannerCard(
 			}
 
 			myui.Row().Style(s.Align(s.Center), s.Gap(7), s.NoShrink(true)).Children(func() {
-				// 「标为已读」次按钮
-				myui.Row().Style(
-					styleSecondaryBtn,
-					s.Height(26),
-					s.Padding(0, 10),
-					s.Radius(7),
-					s.Gap(4),
-					centerBoth,
-					s.Cursor(s.CursorPointer),
-				).OnClick(func() {
-					if onMarkRead != nil {
-						onMarkRead(msg)
-					}
-				}).Children(func() {
-					myui.Icon(icoCheck).Style(s.Width(12), s.Height(12), s.TextColor(colTextSecondary))
-					myui.Text("标为已读").Style(
-						s.FontSize(11.5),
-						s.FontWeight(s.Medium),
-						s.TextColor(colTextPrimary),
-					)
+				// 「标为已读」与「查看」统一 Arc 单色圆角胶囊按钮
+				renderArcActionButton(ArcActionButtonSpec{
+					Variant:   ArcBtnSecondary,
+					Height:    27,
+					PaddingX:  11,
+					FontSize:  11.5,
+					IconSize:  12,
+					IdleIcon:  icoCheck,
+					IdleLabel: "标为已读",
+					OnClick: func() {
+						if onMarkRead != nil {
+							onMarkRead(msg)
+						}
+					},
 				})
 
-				// 「查看」品牌蓝主按钮
-				myui.Row().Style(
-					s.Height(26),
-					s.Padding(0, 12),
-					s.Radius(7),
-					centerBoth,
-					s.Cursor(s.CursorPointer),
-					s.Background(colPrimaryBtnBg),
-					s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colPrimaryBtnShadow}),
-					s.Hover(s.Background(colPrimaryBtnHover)),
-					s.Pressed(s.Scale(0.96)),
-					myui.Animate(trTactile),
-				).OnClick(func() {
-					if onOpen != nil {
-						onOpen(msg)
-					}
-				}).Children(func() {
-					myui.Text("查看").Style(
-						s.FontSize(11.5),
-						s.FontWeight(s.Semibold),
-						s.TextColor(colPrimaryBtnFg),
-					)
+				renderArcActionButton(ArcActionButtonSpec{
+					Variant:   ArcBtnPrimary,
+					Height:    27,
+					PaddingX:  13,
+					FontSize:  11.5,
+					IdleLabel: "查看",
+					OnClick: func() {
+						if onOpen != nil {
+							onOpen(msg)
+						}
+					},
 				})
 			})
 		})

@@ -5,91 +5,93 @@
 </p>
 
 <p align="center">
-  <strong>轻盈如羽，信达瞬息</strong><br/>
-  基于 <a href="https://github.com/egoist/mygo">MyGo</a> 纯 Go 零 CGO（<code>CGO_ENABLED=0</code>）打造的现代原生桌面邮件客户端
+  <strong>轻盈如羽，信达瞬息</strong>
 </p>
 
----
-
-## 核心特性
-
-- **极致轻量与零高负载**：纯 Go 原生 GPU 渲染（macOS Metal / Windows Direct3D 11），无 Electron 与 Node.js 运行时，macOS 安装包仅约 **16.5 MB**，静置 CPU 占用稳定 **`0.0%`**。
-- **Arc UI 美学与低开销微动效**：
-  - 全部采用有界阻尼弹簧与 GPU 合成层动画（Magic Move 分段滑块与侧栏浮卡、按钮微缩放回弹、抽屉平滑展开、刷新图标有界 360° 旋转、未读蓝点轻柔消隐），杜绝无限空转动画；
-  - 浅色 / 深色零视图树重建毫秒级切换（`⌘⇧D`），并实时联动 macOS 深浅双形态应用图标。
-- **全主流邮箱开箱即用**：
-  - **Gmail**：16 位应用专用密码零门槛永久接入（`imap.gmail.com:993` / `smtp.gmail.com:465`），免开发者审核与 7 天令牌过期；
-  - **QQ 邮箱**：预设 `imap.qq.com:993` / `smtp.qq.com:465`，16 位授权码即连；
-  - **网易 163 邮箱**：预设 `imap.163.com:993` / `smtp.163.com:465`，内置 **RFC 2971 `IMAP ID`** 握手彻底绕过 Unsafe Login；
-  - **iCloud 邮箱**：预设 `imap.mail.me.com:993` / `smtp.mail.me.com:587`（STARTTLS），App 专用密码即连；
-  - **自定义 IMAP / SMTP**：支持任意企业邮箱或自建标准邮局。
-- **TLS 握手层 Happy Eyeballs 智能代理竞速**：国内邮局优先直连；海外邮局同时竞速直连与 HTTP CONNECT / SOCKS5 系统代理，直至完整 TLS 握手成功，彻底规避代理节点封锁 993/465 邮件端口导致的 EOF 或超时。
-- **现代邮件处理体验**：
-  - 统一收件箱、分账号分段视图、原生文件夹与自定义彩色标签树；
-  - 单例嵌入式原生安全 HTML 阅读器（禁用脚本防 XSS、外链交由默认浏览器打开、支持一键切换纯文本净读）；
-  - 完整中文字符集（UTF-8 / GBK / GB18030 / Big5 / JIS）防乱码解码、附件一键下载保存、发信/回复/回复全部/转发/存草稿、归档与回收站可撤销 Toast、本地秒开缓存、`⌘K` 命令面板与 AI 要点摘要/快捷回复抽屉。
-- **系统钥匙串加密与在线签名增量更新**：
-  - 授权码与凭据安全存入 macOS Keychain / Windows Credential Manager；
-  - 内置 MyGo **Ed25519 签名 + bsdiff 二进制增量更新**，后台自动巡检并静默下载增量补丁，一键重启平滑升级。
+Plume 是一款基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建的原生桌面邮件客户端，支持 macOS 与 Windows。它不依赖 Electron 与 Chromium，在保持极低内存与静置零 CPU 占用的同时，提供清晰克制的读写体验、多邮箱统一管理、空间清理与内置 AI 摘要。
 
 ---
 
 ## 界面预览
 
-### 浅色主界面（Arc UI 三栏布局）
+### 浅色主界面
 
 ![Plume 浅色主界面](docs/screenshots/plume-light-home.png)
 
-### 深色外观与 AI 智能摘要
+### 深色外观
 
 ![Plume 深色主界面](docs/screenshots/plume-dark-home.png)
 
-### AI 摘要要点与快捷回复建议
+### AI 摘要与快捷回复
 
 ![Plume AI 摘要](docs/screenshots/plume-light-ai-reply.png)
 
-### 五合一邮箱接入向导（Gmail / QQ / 163 / iCloud / 自定义 IMAP）
+### 多邮箱管理
 
 ![Plume 邮箱账号管理](docs/screenshots/plume-accounts-dialog.png)
 
 ---
 
-## 快捷键一览
+## 核心特性
+
+- **原生轻量**：纯 Go 原生渲染，macOS 安装包仅 `5.8 MB`，多账号静置 CPU 占用 `0.0%`，长时间浏览图文邮件内存保持平稳。
+- **多邮箱统一收发**：支持 Gmail、QQ、163、iCloud 及任意自定义 IMAP/SMTP 邮箱；提供统一收件箱、分账号筛选、自定义文件夹同步与未读角标、侧栏邮箱拖动排序。
+- **专注的阅读与撰写**：支持安全 HTML 邮件阅读、宽表格横向滚动、纯文本切换、中文多编码兼容、本地附件收发与一键下载、往来联系人记录查看、右键菜单及全局命令面板（`⌘K`）。
+- **AI 助手**：支持 DeepSeek、OpenAI、通义千问、智谱 GLM、OpenRouter、Ollama 本地模型及自定义 OpenAI 兼容接口；支持拉取远端模型列表与延迟测速，可按语言与风格生成自然段落摘要与回复建议。
+- **邮箱空间清理**：支持按大文件、含附件、全部邮件、废纸篓与时间范围筛选清理远端邮件，内置红旗邮件保护及本地缓存、日志清理。
+- **隐私安全与在线更新**：邮箱授权码与 API Key 存入系统钥匙串（macOS Keychain / Windows Credential Manager）；支持后台定时检查与 Ed25519 签名增量更新，可自由选择自动下载或仅检测提醒。
+
+---
+
+## 性能实测
+
+以下数据采样自 Apple Silicon Mac（2560 Retina 窗口），同时接入 4 个真实 IMAP 邮箱（350+ 封邮件，含 112 封带内嵌图片的大体积 HTML 邮件）并保持实时推送连接，使用系统原生 `vmmap` 与 `ps` 测得：
+
+| 指标 | 实测数据 | 说明 |
+| --- | --- | --- |
+| **安装包体积** | **`5.8 MB`** | macOS DMG 体积（解压后 `.app` 约 `18.1 MB`） |
+| **静置 CPU 占用** | **`0.0%`** | 无后台高频轮询与常驻循环动画，静置时自动休眠 |
+| **物理内存占用** | **`169 MB`** | 包含 Retina 窗口显存表面与原生 HTML 视图 |
+| **正文内存管理** | **按需加载** | 超过 `24 KB` 的 HTML 正文独立缓存，切换邮件后即时释放内存 |
+
+---
+
+## 快捷键
 
 | 快捷键 | 功能 |
 | --- | --- |
-| `⌘ K` | 打开全局命令面板（搜索邮件与快捷动作） |
+| `⌘ K` | 打开命令面板 |
 | `⌘ N` | 撰写新邮件 |
-| `⌘ R` | 立即同步所有已连接邮箱 |
-| `⌘ ⇧ D` | 切换浅色 / 深色外观（联动 macOS 双形态图标） |
-| `⌘ ,` | 打开设置与在线增量更新面板 |
-| `⌘ Enter` | 在写信弹窗或快捷回复抽屉中直接发送 |
+| `⌘ R` | 同步所有邮箱 |
+| `⌘ ⇧ D` | 切换浅色 / 深色外观 |
+| `⌘ ,` | 打开设置 |
+| `⌘ Enter` | 发送邮件 |
 
 ---
 
 ## 本地开发与构建
 
-环境要求：Go 1.27+（全程零 CGO，无需安装 C 编译器）。
+环境要求：Go 1.27+（全程 `CGO_ENABLED=0`，无需 C 编译器）。
 
 ```bash
-# 运行全部单元测试（含零信号违规校验）
+# 运行全部单元测试
 make test
 
-# 运行三平台静态检查与 MyGo 规则检查
+# 运行三平台静态检查与 MyGo 检查
 make vet
 
 # 本地源码运行
 make run
 
-# 以脱敏演示模式运行
+# 以演示模式运行
 CGO_ENABLED=0 go run ./cmd/plume --demo
 
 # 构建本机 macOS .app（输出至 dist/darwin-arm64/Plume.app）
 make build-local
 
-# 构建 macOS 双架构（Apple Silicon + Intel）DMG 与签名增量更新产物
+# 构建 macOS 双架构 DMG 与签名更新包
 make build-macos
 
-# 零 CGO 交叉编译 Windows amd64 安装包与更新产物
+# 交叉编译 Windows amd64 安装包与更新包
 make build-win
 ```

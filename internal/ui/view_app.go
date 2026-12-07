@@ -26,12 +26,21 @@ func BuildAppView(m *MailModel) func() {
 			m.onThemeChange(dark)
 		})
 
+		// 无论点击关闭按钮、遮罩或按 Esc 关闭邮箱管理弹窗，均立刻取消在途连接并复位表单状态
+		myui.Watch(m.manageAccountsOpen.Get, func(open, prev bool) {
+			if prev && !open {
+				m.cancelPendingIMAPOp()
+			}
+		})
+
 		// HTML 邮件内容按需刷新至单例原生 WebView（仅在选中邮件、外观、远程图片策略或纯文本偏好变化时触发一次）
 		type htmlRenderKey struct {
 			id       string
 			dark     bool
 			plain    bool
 			blockImg bool
+			hasHTML  bool
+			ref      string
 			len      int
 		}
 		myui.Watch(func() htmlRenderKey {
@@ -48,17 +57,21 @@ func BuildAppView(m *MailModel) func() {
 				dark:     m.darkMode.Get(),
 				plain:    m.preferPlainText.Get(),
 				blockImg: m.blockRemoteImages.Get(),
+				hasHTML:  cur.HasHTML(),
+				ref:      cur.BodyHTMLRef,
 				len:      len(cur.BodyHTML),
 			}
 		}, func(next, prev htmlRenderKey) {
 			if next == prev || m.onLoadHTML == nil {
 				return
 			}
-			if next.plain || next.len == 0 {
+			if next.plain || !next.hasHTML {
 				return
 			}
-			if cur := m.selectedMessage.Peek(); cur != nil && cur.BodyHTML != "" {
-				m.onLoadHTML(cur.BodyHTML, next.dark)
+			if cur := m.selectedMessage.Peek(); cur != nil && cur.HasHTML() {
+				if rawHTML := m.ResolveMessageHTML(*cur); rawHTML != "" {
+					m.onLoadHTML(rawHTML, next.dark)
+				}
 			}
 		})
 

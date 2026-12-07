@@ -28,10 +28,28 @@ import (
 const (
 	updateProgressThrottle = 50 * time.Millisecond
 	updateIdleTimeout      = time.Minute
-	updateInitialDelay     = 6 * time.Second
+	updateInitialDelay     = 1500 * time.Millisecond
 	updateRetryDelay       = 30 * time.Second
 	updateCheckInterval    = 30 * time.Minute
+
+	// UpdatePolicyAutoDownload 启动与每 30 分钟自动检测并静默下载更新（默认）。
+	UpdatePolicyAutoDownload = "auto_download"
+	// UpdatePolicyCheckOnly 启动与每 30 分钟仅自动检测更新，不自动下载。
+	UpdatePolicyCheckOnly = "check_only"
+	// UpdatePolicyManual 关闭后台自动检测，仅手动触发。
+	UpdatePolicyManual = "manual"
 )
+
+func normalizeUpdatePolicy(raw string) string {
+	switch strings.TrimSpace(raw) {
+	case UpdatePolicyCheckOnly:
+		return UpdatePolicyCheckOnly
+	case UpdatePolicyManual:
+		return UpdatePolicyManual
+	default:
+		return UpdatePolicyAutoDownload
+	}
+}
 
 var updaterEnabledProbe = func() bool { return mygo.Updater.Enabled() }
 
@@ -69,6 +87,8 @@ type UpdateManager struct {
 	enabledCached bool
 
 	restartFn     func()
+	policyFn      func() string
+	foundFn       func(UpdateStatus)
 	availableFn   func(UpdateStatus)
 	readyFn       func(UpdateStatus)
 	installFailFn func()
@@ -414,7 +434,8 @@ func (u *UpdateManager) Restart() error {
 	return nil
 }
 
-// StartBackground 启动 6 秒后首次检查，之后每 30 分钟巡检一次并静默下载增量补丁。
+// StartBackground 软件启动时自动检查一次更新，之后每隔 30 分钟自动检查一次；
+// 根据用户更新策略决定静默自动下载、仅提示不下载或跳过检查。
 func (u *UpdateManager) StartBackground(stopCh <-chan struct{}) {
 	if !u.enabled() {
 		return
@@ -428,7 +449,7 @@ func (u *UpdateManager) StartBackground(stopCh <-chan struct{}) {
 			case <-stopCh:
 				return
 			case <-timer.C:
-				failed := u.checkAndAutoInstall(stopCh)
+				failed := u.runAutoCheckCycle(stopCh)
 				if failed && !retriedEarly {
 					retriedEarly = true
 					timer.Reset(updateRetryDelay)
@@ -441,7 +462,19 @@ func (u *UpdateManager) StartBackground(stopCh <-chan struct{}) {
 	}()
 }
 
-func (u *UpdateManager) checkAndAutoInstall(stopCh <-chan struct{}) bool {
+func (u *UpdateManager) currentPolicy() string {
+	if u.policyFn == nil {
+		return UpdatePolicyAutoDownload
+	}
+	return normalizeUpdatePolicy(u.policyFn())
+}
+
+func (u *UpdateManager) runAutoCheckCycle(stopCh <-chan struct{}) bool {
+	policy := u.currentPolicy()
+	if policy == UpdatePolicyManual {
+		return false
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
@@ -459,6 +492,16 @@ func (u *UpdateManager) checkAndAutoInstall(stopCh <-chan struct{}) bool {
 	if status.Available == "" || (status.Installed && !status.HasSupersedingUpdate()) {
 		return false
 	}
+
+	// 仅检测不下载模式：更新界面状态与红点提示，等待用户手动点击下载。
+	if policy == UpdatePolicyCheckOnly {
+		if u.foundFn != nil {
+			u.foundFn(status)
+		}
+		return false
+	}
+
+	// 自动下载模式（默认）：发现新版本后自动静默下载并在完成后提示重启。
 	if u.availableFn != nil {
 		u.availableFn(status)
 	}

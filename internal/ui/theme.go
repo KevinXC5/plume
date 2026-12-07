@@ -23,11 +23,22 @@ var (
 	colSegTrack     = s.LightDark(s.Hex("#F1F2F4"), s.Hex("#23252A"))
 	colSegThumb     = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#32353D"))
 	colBannerBg     = s.LightDark(s.Hex("#F8F9FB"), s.Hex("#212329"))
-	colAIBannerBg   = s.LightDark(s.Hex("#F6F7FF"), s.Hex("#1E2030"))
-	colAIBannerEdge = s.LightDark(s.Hex("#E0E4FF"), s.Hex("#32385C"))
+	colAIBannerBg   = s.LightDark(s.Hex("#F9F9FB"), s.Hex("#1E2025"))
+	colAIBannerEdge = s.LightDark(s.Hex("#E7E8EC"), s.Hex("#2E313A"))
 	colSuccessSoft  = s.LightDark(s.Hex("#ECFDF5"), s.Hex("#132A1F"))
 	colDangerSoft   = s.LightDark(s.Hex("#FEF2F2"), s.Hex("#2E171A"))
-	colAccentSoft   = s.LightDark(s.Hex("#EFF6FF"), s.Hex("#1B2438"))
+	// Arc UI 单色主调选中微透底色（告别蓝色选中底色，严格对齐 uiarc.dev foundation --accent-subtle）
+	colAccentSoft   = s.LightDark(s.RGBA(23, 23, 23, 0.07), s.RGBA(255, 255, 255, 0.10))
+	colArcSelBorder = s.LightDark(s.Hex("#262626"), s.Hex("#D4D6DC"))
+	colArcSelFg     = s.LightDark(s.Hex("#171717"), s.Hex("#F5F6F8"))
+
+	// Arc UI Switch / Checkbox / Radio 单色控件令牌（严格对齐 uiarc.dev/r/switch.json）
+	colArcControlOn       = s.LightDark(s.Hex("#1F1F1F"), s.Hex("#F2F2F4"))
+	colArcControlGlyph    = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#141517"))
+	colArcSwitchTrackOff  = s.LightDark(s.Hex("#DCDDE2"), s.Hex("#32353D"))
+	colArcSwitchTrackHov  = s.LightDark(s.Hex("#CECFD6"), s.Hex("#3D404A"))
+	colArcSwitchThumbOff  = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#F2F2F4"))
+	colArcSwitchThumbOn   = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#141517"))
 
 	colBorder       = s.LightDark(s.Hex("#EAEAEA"), s.Hex("#2A2C32"))
 	colBorderSubtle = s.LightDark(s.Hex("#F0F0F2"), s.Hex("#24262B"))
@@ -46,7 +57,31 @@ var (
 	colPrimaryBtnInner  = s.LightDark(s.RGBA(255, 255, 255, 0.20), s.RGBA(255, 255, 255, 0.14))
 	colPrimaryBtnShadow = s.LightDark(s.RGBA(79, 70, 229, 0.18), s.RGBA(0, 0, 0, 0.34))
 
-	// Plume 图标羽毛同源配色（Arc UI 极光羽色「写邮件」主按钮：薰衣草紫 → 清透冰蓝，无霓虹光晕）
+	// Arc UI 单色高对比胶囊按钮与多状态过渡调色板（Idle / Pending / Success / Error）
+	colArcPrimaryBg      = s.LightDark(s.Hex("#171717"), s.Hex("#F4F4F6"))
+	colArcPrimaryHover   = s.LightDark(s.Hex("#27272A"), s.Hex("#FFFFFF"))
+	colArcPrimaryFg      = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#141517"))
+	colArcPrimaryBorder  = s.LightDark(s.RGBA(0, 0, 0, 0.14), s.RGBA(255, 255, 255, 0.20))
+	colArcSecondaryBg    = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#1E2025"))
+	colArcSecondaryHover = s.LightDark(s.Hex("#F4F4F6"), s.Hex("#282B32"))
+	colArcSecondaryFg    = s.LightDark(s.Hex("#171717"), s.Hex("#F3F4F6"))
+	colArcPendingBg      = s.LightDark(s.Hex("#52525B"), s.Hex("#C5C7CE"))
+	colArcPendingFg      = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#16171A"))
+	colArcSuccessBg      = s.LightDark(s.Hex("#ECFDF3"), s.Hex("#162820"))
+	colArcSuccessBorder  = s.LightDark(s.Hex("#A7F3D0"), s.Hex("#2A5741"))
+	colArcSuccessFg      = s.LightDark(s.Hex("#065F46"), s.Hex("#ECFDF5"))
+	colArcSuccessIcon    = s.LightDark(s.Hex("#059669"), s.Hex("#34D399"))
+	colArcErrorBg        = s.LightDark(s.Hex("#FEF2F2"), s.Hex("#2C171B"))
+	colArcErrorBorder    = s.LightDark(s.Hex("#FECACA"), s.Hex("#642A32"))
+	colArcErrorFg        = s.LightDark(s.Hex("#991B1B"), s.Hex("#FEF2F2"))
+	colArcErrorIcon      = s.LightDark(s.Hex("#DC2626"), s.Hex("#F87171"))
+
+	// Arc Expanding Button Group 胶囊轨道与展开高亮色
+	colExpandTrackBg    = s.LightDark(s.Hex("#F3F4F6"), s.Hex("#1A1C20"))
+	colExpandPillBg     = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#282B33"))
+	colExpandPillBorder = s.LightDark(s.Hex("#E4E6EC"), s.Hex("#353944"))
+
+	// Plume 品牌徽标与进度条羽色渐变
 	colComposeBgStart     = s.LightDark(s.Hex("#6062EC"), s.Hex("#6871EA"))
 	colComposeBgEnd       = s.LightDark(s.Hex("#3E9DF5"), s.Hex("#459CEB"))
 	colComposeHoverStart  = s.LightDark(s.Hex("#5456E3"), s.Hex("#747DF0"))
@@ -61,8 +96,8 @@ var (
 	colSecBtnHover  = s.LightDark(s.Hex("#F7F7F8"), s.Hex("#2B2E36"))
 	colSecBtnShadow = s.LightDark(s.RGBA(15, 23, 42, 0.05), s.RGBA(0, 0, 0, 0.30))
 
-	colBadgeDarkBg  = s.LightDark(s.Hex("#ECEEFF"), s.Hex("#262B45"))
-	colBadgeDarkFg  = s.LightDark(s.Hex("#4F56E5"), s.Hex("#A5B4FC"))
+	colBadgeDarkBg  = s.LightDark(s.Hex("#ECEEF2"), s.Hex("#2C2F37"))
+	colBadgeDarkFg  = s.LightDark(s.Hex("#171717"), s.Hex("#F3F4F6"))
 	colBadgeLightBg = s.LightDark(s.Hex("#EAECEF"), s.Hex("#2B2E36"))
 	colBadgeLightFg = s.LightDark(s.Hex("#595959"), s.Hex("#A1A6B3"))
 
@@ -83,6 +118,7 @@ var (
 type segThumbMatchKey struct{}
 type navPillMatchKey struct{}
 type addTabMatchKey struct{}
+type listHoverMatchKey struct{}
 
 // 全部动效均采用有限时长或自动收敛的阻尼弹簧，严禁任何无限循环动画以保证静置零 CPU 占用。
 var (
@@ -146,6 +182,44 @@ var (
 		Flip:         true,
 		ExitDuration: 110 * time.Millisecond,
 		ExitEase:     myui.EaseIn,
+	}
+
+	// 邮件列表悬停滑动高亮块：Magic Move 物理弹簧跟随鼠标丝滑上下移动，离开后柔和淡出（静置 0% CPU）
+	trListHover = &myui.Transition{
+		Animation:    myui.Snappy,
+		Match:        listHoverMatchKey{},
+		Colors:       true,
+		Radius:       true,
+		Opacity:      true,
+		ExitDuration: 110 * time.Millisecond,
+		ExitEase:     myui.EaseOut,
+	}
+
+	// Arc Switch 临界阻尼平滑滑移与按压微拉伸过渡（静置 0% CPU）
+	trSwitch = &myui.Transition{
+		Animation: myui.Smooth,
+		Width:     true,
+		Colors:    true,
+		Pose:      true,
+	}
+
+	// Expanding Button Group 展宽与相邻图标右移过渡（干脆的 185ms 缓出，避免阻尼弹簧尾段 1px 拖尾截断最后一个字）
+	trExpandBtn = &myui.Transition{
+		Animation: myui.Animation{Duration: 185 * time.Millisecond, Ease: myui.EaseOut},
+		Width:     true,
+		Colors:    true,
+		Shadow:    true,
+		Opacity:   true,
+		Pose:      true,
+	}
+
+	// 动态状态胶囊按钮（Idle -> Pending -> Success / Error）色彩、阴影与图标平滑过渡（不裁切文本宽度，切换瞬间全字完整显示）
+	trMorphBtn = &myui.Transition{
+		Animation: myui.Animation{Duration: 170 * time.Millisecond, Ease: myui.EaseOut},
+		Colors:    true,
+		Shadow:    true,
+		Opacity:   true,
+		Pose:      true,
 	}
 
 	trDialog = &myui.Transition{

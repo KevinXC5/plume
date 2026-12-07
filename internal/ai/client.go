@@ -199,9 +199,10 @@ type Config struct {
 	CustomPrompt string // 用户自定义补充指令
 }
 
-// SummaryResult 保存邮件摘要要点与建议回复。
+// SummaryResult 保存邮件自然语言 Markdown 摘要（兼容要点数组）与建议回复。
 type SummaryResult struct {
-	Points  []string `json:"points"`
+	Summary string   `json:"summary,omitempty"`
+	Points  []string `json:"points,omitempty"`
 	Replies []string `json:"replies"`
 	Model   string   `json:"model,omitempty"`
 }
@@ -221,11 +222,48 @@ type chatCompletionRequest struct {
 type chatCompletionResponse struct {
 	Model   string `json:"model"`
 	Choices []struct {
-		Message struct {
-			Content string `json:"content"`
+		FinishReason string `json:"finish_reason"`
+		Message      struct {
+			Content          json.RawMessage `json:"content"`
+			ReasoningContent string          `json:"reasoning_content"`
+			Reasoning        string          `json:"reasoning"`
 		} `json:"message"`
 	} `json:"choices"`
 	Error *apiErrorBody `json:"error,omitempty"`
+}
+
+// extractChoiceText 从兼容 OpenAI 的 choice.message 中提取纯文本内容，
+// 同时兼容字符串 content、多段数组 content，并返回可选思考链字段供截断兜底判断。
+func extractChoiceText(rawContent json.RawMessage, reasoningContent, reasoning string) (content string, thought string) {
+	thought = strings.TrimSpace(reasoningContent)
+	if thought == "" {
+		thought = strings.TrimSpace(reasoning)
+	}
+	trimmed := bytes.TrimSpace(rawContent)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", thought
+	}
+	var str string
+	if err := json.Unmarshal(trimmed, &str); err == nil {
+		return strings.TrimSpace(str), thought
+	}
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(trimmed, &parts); err == nil && len(parts) > 0 {
+		var b strings.Builder
+		for _, p := range parts {
+			if t := strings.TrimSpace(p.Text); t != "" {
+				if b.Len() > 0 {
+					b.WriteByte('\n')
+				}
+				b.WriteString(t)
+			}
+		}
+		return strings.TrimSpace(b.String()), thought
+	}
+	return "", thought
 }
 
 type modelsListResponse struct {
@@ -379,14 +417,16 @@ func SummarizeEmail(ctx context.Context, cfg Config, apiKey, subject, from, body
 	userBuilder.WriteString("正文：\n")
 	userBuilder.WriteString(cleanBody)
 
-	maxTokens := 512
+	// 为带内部思考链的推理模型（如 DeepSeek V4/Flash/Reasoner、o3/o4、QwQ 等）预留充足 max_tokens，
+	// 非思考模型输出完 JSON 会自动 stop，不会额外消耗 token。
+	maxTokens := 2048
 	maxPoints := maxSummaryPoints
 	switch style {
 	case "detailed":
-		maxTokens = 768
+		maxTokens = 3072
 		maxPoints = maxSummaryPointsDetailed
 	case "action":
-		maxTokens = 640
+		maxTokens = 2560
 		maxPoints = maxSummaryPointsAction
 	}
 
@@ -401,14 +441,28 @@ func SummarizeEmail(ctx context.Context, cfg Config, apiKey, subject, from, body
 		Temperature: &temp,
 	}
 
-	resp, err := doChatCompletion(ctx, endpoint, key, reqPayload, 60*time.Second)
+	resp, err := doChatCompletion(ctx, endpoint, key, reqPayload, 75*time.Second)
 	if err != nil {
 		return nil, err
 	}
 	if len(resp.Choices) == 0 {
 		return nil, errors.New("模型未返回有效内容")
 	}
-	content := strings.TrimSpace(resp.Choices[0].Message.Content)
+	ch := resp.Choices[0]
+	content, thought := extractChoiceText(ch.Message.Content, ch.Message.ReasoningContent, ch.Message.Reasoning)
+
+	// 若推理模型思考链较长导致被 length 截断且 content 为空，自动放宽至 4096 token 重试一次
+	if content == "" && ch.FinishReason == "length" && maxTokens < 4096 {
+		reqPayload.MaxTokens = 4096
+		if retryResp, retryErr := doChatCompletion(ctx, endpoint, key, reqPayload, 75*time.Second); retryErr == nil && len(retryResp.Choices) > 0 {
+			resp = retryResp
+			ch = retryResp.Choices[0]
+			content, thought = extractChoiceText(ch.Message.Content, ch.Message.ReasoningContent, ch.Message.Reasoning)
+		}
+	}
+	if content == "" && thought != "" {
+		content = thought
+	}
 	if content == "" {
 		return nil, errors.New("模型返回内容为空")
 	}
@@ -454,7 +508,7 @@ func buildSummarySystemPrompt(language, style, customPrompt string) string {
 	case "auto":
 		langRule = "输出语言自动跟随邮件正文的主体语言（例如中文邮件用简体中文，英文邮件用 English）。"
 	case "en":
-		langRule = "All points and replies MUST be written in natural, concise English."
+		langRule = "The summary and replies MUST be written in natural, concise English."
 	default:
 		langRule = "全部使用简体中文输出。"
 	}
@@ -463,32 +517,31 @@ func buildSummarySystemPrompt(language, style, customPrompt string) string {
 	var replyRule string
 	switch st {
 	case "detailed":
-		styleRule = "摘要风格为「详细解读」：points 输出 3 到 5 条结构化要点，完整覆盖邮件背景、核心结论、关键时间/金额/数据细节及潜在影响。"
+		styleRule = "摘要风格为「详细解读」：完整梳理邮件背景、核心结论、关键时间/金额/数据细节及潜在影响；以自然流畅的段落为主，仅在确有多个并列维度或分项数据时按需使用简明列表或加粗，不要机械地强行全部写成无序列表。"
 		replyRule = "replies 为 0 到 2 条可直接发送的礼貌回复草稿，针对邮件关键问题给出清晰回应。"
 	case "action":
-		styleRule = "摘要风格为「行动待办」：points 输出 1 到 4 条面向执行的待办要点，优先提取需要收件人处理的任务、截止日期、负责人、审批或确认事项；若邮件仅作知会无待办，则简明说明无需行动的原因。"
+		styleRule = "摘要风格为「行动待办」：优先提炼需要收件人处理的任务、截止日期、负责人、审批或确认事项；若仅1件事用自然段落说清，多项待办时再自然使用有序列表；若邮件仅作知会无待办，用一句话自然说明即可。"
 		replyRule = "replies 为 0 到 2 条可直接发送的行动导向回复草稿（例如确认接手、同步进度、协调截止时间或请求补充信息）。"
 	default:
-		styleRule = "摘要风格为「精炼要点」：points 为 1 到 3 条简明扼要的核心要点，不超过 3 条，每条直击重点。"
+		styleRule = "摘要风格为「精炼要点」：用 1 到 2 段自然、克制、直击重点的文字总结核心信息；不要为了凑格式强行使用无序列表，仅在确实有必要列举并列事项时再自然使用列表。"
 		replyRule = "replies 为 0 到 2 条可直接发送的礼貌、简短回复草稿。"
 	}
 
 	var b strings.Builder
-	b.WriteString("你是专业高效的邮件助手。请阅读用户提供的邮件，提炼核心信息并给出可选的回复建议。\n")
-	b.WriteString("你必须严格输出一个合法 JSON 对象，格式如下：\n")
-	b.WriteString(`{"points":["要点1","要点2"],"replies":["简短回复1","简短回复2"]}`)
-	b.WriteString("\n\n要求：\n")
+	b.WriteString("你是专业高效的邮件助手。请阅读用户提供的邮件，提炼核心信息并给出可选的回复建议。\n\n")
+	b.WriteString("输出格式（直接输出纯 Markdown 正文，不要使用 JSON，不要用代码块包裹整体输出）：\n")
+	b.WriteString("直接写出自然流畅的摘要内容；如果该邮件需要人工回复，请在摘要末尾空一行，单独写一行 `---REPLIES---`，随后每行写 1 条简短回复草稿（不要加引号或序号）。如果无需回复，则不要输出 `---REPLIES---`。\n\n")
+	b.WriteString("要求：\n")
 	b.WriteString("1. ")
 	b.WriteString(langRule)
 	b.WriteString("\n2. ")
 	b.WriteString(styleRule)
 	b.WriteString("\n3. ")
 	b.WriteString(replyRule)
-	b.WriteString("\n4. 如果邮件属于系统通知、验证码、账单、物流提醒、订阅推送或营销推广等无需人工回复的邮件，replies 必须返回空数组 []。\n")
-	b.WriteString("5. 只输出纯 JSON 对象本身，不要包含 Markdown 代码块或任何额外解释文字。")
+	b.WriteString("\n4. 如果邮件属于系统通知、验证码、账单、物流提醒、订阅推送或营销推广等无需人工回复的邮件，不要输出回复建议。")
 
 	if extra := truncateRunes(strings.TrimSpace(customPrompt), maxCustomPromptRunes); extra != "" {
-		b.WriteString("\n\n用户额外补充指令（请在严格保持上述 JSON 输出格式的前提下重点落实）：\n")
+		b.WriteString("\n\n用户额外补充指令（请在保持上述简洁格式的前提下重点落实）：\n")
 		b.WriteString(extra)
 	}
 	return b.String()
@@ -854,24 +907,64 @@ func parseSummaryContentWithLimit(raw string, maxPoints int) *SummaryResult {
 		maxPoints = maxSummaryPoints
 	}
 	cleaned := stripMarkdownCodeFence(raw)
+
+	// 1. 优先解析抗引号的纯 Markdown + ---REPLIES--- 分隔协议
+	if idx := strings.Index(cleaned, "---REPLIES---"); idx >= 0 {
+		summary := strings.TrimSpace(cleaned[:idx])
+		repliesRaw := strings.TrimSpace(cleaned[idx+len("---REPLIES---"):])
+		var replies []string
+		for _, line := range strings.Split(repliesRaw, "\n") {
+			item := cleanListPrefix(line)
+			item = strings.Trim(item, `"'“”`)
+			item = strings.TrimSpace(item)
+			if item == "" {
+				continue
+			}
+			replies = append(replies, item)
+			if len(replies) >= maxSummaryReplies {
+				break
+			}
+		}
+		if summary != "" || len(replies) > 0 {
+			return &SummaryResult{
+				Summary: summary,
+				Replies: replies,
+			}
+		}
+	}
+
+	// 2. 兼容标准 JSON 返回（summary / points / replies）
 	if obj := extractJSONObject(cleaned); obj != "" {
 		var parsed struct {
+			Summary string   `json:"summary"`
 			Points  []string `json:"points"`
 			Replies []string `json:"replies"`
 		}
 		if err := json.Unmarshal([]byte(obj), &parsed); err == nil {
+			summary := strings.TrimSpace(parsed.Summary)
 			points := normalizeLines(parsed.Points, maxPoints)
 			replies := normalizeLines(parsed.Replies, maxSummaryReplies)
-			if len(points) > 0 {
+			if summary != "" || len(points) > 0 {
+				if summary == "" && len(points) > 0 {
+					summary = strings.Join(points, "\n\n")
+				}
 				return &SummaryResult{
+					Summary: summary,
 					Points:  points,
 					Replies: replies,
 				}
 			}
 		}
+		// 3. 容错兜底：若模型输出了 JSON 但正文内包含未转义英文双引号导致 Unmarshal 失败，安全剥离外壳还原自然文本
+		if sum, reps, ok := salvageBrokenSummaryJSON(obj); ok {
+			return &SummaryResult{
+				Summary: sum,
+				Replies: reps,
+			}
+		}
 	}
 
-	// 降级路径：JSON 解析失败时按行切分，保障摘要功能稳定可用
+	// 4. 最终降级路径：直接保留自然 Markdown 文本作为摘要，同时提取要点兼容旧调用方
 	lines := strings.Split(cleaned, "\n")
 	var fallbackPoints []string
 	for _, line := range lines {
@@ -885,9 +978,63 @@ func parseSummaryContentWithLimit(raw string, maxPoints int) *SummaryResult {
 		}
 	}
 	return &SummaryResult{
+		Summary: strings.TrimSpace(cleaned),
 		Points:  fallbackPoints,
 		Replies: []string{},
 	}
+}
+
+// salvageBrokenSummaryJSON 从含未转义双引号的损坏 {"summary":"...","replies":[...]} 中提取可读正文与回复，
+// 彻底杜绝原始 JSON 外壳直接暴露在界面上。
+func salvageBrokenSummaryJSON(obj string) (summary string, replies []string, ok bool) {
+	sumKeyIdx := strings.Index(obj, `"summary"`)
+	if sumKeyIdx < 0 {
+		return "", nil, false
+	}
+	rest := obj[sumKeyIdx+len(`"summary"`):]
+	colonIdx := strings.IndexByte(rest, ':')
+	if colonIdx < 0 {
+		return "", nil, false
+	}
+	rest = strings.TrimSpace(rest[colonIdx+1:])
+	if !strings.HasPrefix(rest, `"`) {
+		return "", nil, false
+	}
+	rest = rest[1:]
+
+	repKeyIdx := strings.LastIndex(rest, `"replies"`)
+	var rawSum string
+	if repKeyIdx >= 0 {
+		// 截断到 ,"replies" 之前的闭合引号
+		beforeRep := strings.TrimRight(rest[:repKeyIdx], " \t\r\n,")
+		rawSum = strings.TrimSuffix(beforeRep, `"`)
+
+		repTail := rest[repKeyIdx+len(`"replies"`):]
+		if lbr := strings.IndexByte(repTail, '['); lbr >= 0 {
+			if rbr := strings.LastIndexByte(repTail, ']'); rbr > lbr {
+				var parsedReplies []string
+				if err := json.Unmarshal([]byte(repTail[lbr:rbr+1]), &parsedReplies); err == nil {
+					replies = normalizeLines(parsedReplies, maxSummaryReplies)
+				}
+			}
+		}
+	} else {
+		beforeEnd := strings.TrimRight(rest, " \t\r\n}")
+		rawSum = strings.TrimSuffix(beforeEnd, `"`)
+	}
+
+	rawSum = strings.NewReplacer(
+		`\r\n`, "\n",
+		`\n`, "\n",
+		`\t`, "\t",
+		`\"`, `"`,
+		`\\`, `\`,
+	).Replace(rawSum)
+	summary = strings.TrimSpace(rawSum)
+	if summary == "" {
+		return "", nil, false
+	}
+	return summary, replies, true
 }
 
 func stripMarkdownCodeFence(s string) string {

@@ -3,6 +3,7 @@ package ui
 import (
 	"slices"
 	"strconv"
+	"strings"
 
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
@@ -100,27 +101,38 @@ func renderSidebar(m *MailModel) {
 				renderSidebarQuickItem(m, ViewArchive, "归档", icoArchive, colTextSecondary, nil, false)
 				renderSidebarQuickItem(m, ViewTrash, "已删除", icoTrash, colTextSecondary, nil, false)
 
-				// 邮箱分组标题 + 管理
+				// 邮箱分组标题 + 极简纯图标操作（+ 添加邮箱 / 滑块 管理账号）
 				myui.Row().Style(
 					s.Width(s.Fill),
-					s.Padding(14, 8, 6, 8),
+					s.Padding(14, 6, 6, 8),
 					s.Align(s.Center),
 					s.Justify(s.SpaceBetween),
 				).Children(func() {
 					myui.Text("邮箱").Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(colTextMuted))
-					myui.Row().Style(
-						s.Padding(2, 6),
-						s.Radius(6),
-						s.Align(s.Center),
-						s.Gap(3),
-						s.Cursor(s.CursorPointer),
-						s.Hover(s.Background(colNavHover)),
-						myui.Animate(trTactile),
-					).OnClick(func() {
-						m.OpenManageAccounts()
-					}).Children(func() {
-						myui.Icon(icoPlus).Style(s.Width(11), s.Height(11), s.TextColor(colTextSecondary))
-						myui.Text("管理").Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
+					myui.Row().Style(s.Align(s.Center), s.Gap(2)).Children(func() {
+						myui.Row().Style(
+							s.Width(22), s.Height(22), s.Radius(6), centerBoth,
+							s.Cursor(s.CursorPointer),
+							s.Hover(s.Background(colNavHover)),
+							s.Pressed(s.Scale(0.92)),
+							myui.Animate(trTactile),
+						).Tooltip("添加邮箱账号").OnClick(func() {
+							m.StartAddAccount(mail.ProviderGmail)
+							m.manageAccountsOpen.Set(true)
+						}).Children(func() {
+							myui.Icon(icoPlus).Style(s.Width(12.5), s.Height(12.5), s.TextColor(colTextSecondary))
+						})
+						myui.Row().Style(
+							s.Width(22), s.Height(22), s.Radius(6), centerBoth,
+							s.Cursor(s.CursorPointer),
+							s.Hover(s.Background(colNavHover)),
+							s.Pressed(s.Scale(0.92)),
+							myui.Animate(trTactile),
+						).Tooltip("管理邮箱账号").OnClick(func() {
+							m.OpenManageAccounts()
+						}).Children(func() {
+							myui.Icon(icoSliders).Style(s.Width(12), s.Height(12), s.TextColor(colTextSecondary))
+						})
 					})
 				})
 
@@ -162,7 +174,7 @@ func renderSidebar(m *MailModel) {
 					).OnClick(func() {
 						m.OpenManageAccounts()
 					}).Children(func() {
-						myui.Icon(icoPlus).Style(s.Width(13), s.Height(13), s.TextColor(colAccentIndigo))
+						myui.Icon(icoPlus).Style(s.Width(13), s.Height(13), s.TextColor(colTextPrimary))
 						myui.Text("添加第一个邮箱").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
 					})
 				})
@@ -193,7 +205,7 @@ func renderSidebar(m *MailModel) {
 				myui.Animate(trTactile),
 			).OnClick(func() {
 				if hasUpdateBadge.Peek() {
-					m.settingsTab.Set("updates")
+					m.settingsTab.Set("about")
 				}
 				m.settingsOpen.Set(true)
 			}).Children(func() {
@@ -206,7 +218,7 @@ func renderSidebar(m *MailModel) {
 							if m.updateInstalledSig.Get() {
 								return colAccentGreen
 							}
-							return colAccentIndigo
+							return colArcControlOn
 						}),
 					)
 				})
@@ -317,6 +329,11 @@ func renderSidebarQuickItem(
 	})
 }
 
+// sidebarAccountDrag 表示侧栏邮箱拖动排序的拖拽载荷。
+type sidebarAccountDrag struct {
+	id string
+}
+
 func renderSidebarAccountTree(m *MailModel, acct sidebarAccountItem) {
 	acctID := acct.id
 	provider := acct.provider
@@ -325,32 +342,95 @@ func renderSidebarAccountTree(m *MailModel, acct sidebarAccountItem) {
 	isExpanded := myui.NewMemo(func() bool {
 		return m.expandedAcct.Get()[acctID]
 	})
+	isDragging := myui.NewSignal(false)
+	isDragOver := myui.NewSignal(false)
 	acctUnread := myui.NewMemo(func() int {
-		n := 0
-		for _, msg := range m.messages.Get() {
-			if msg.AccountID == acctID && msg.Unread && !msg.Deleted && !msg.Archived {
-				n++
+		msgs := m.messages.Get()
+		folders := m.foldersByAcct.Get()[acctID]
+		// 1. 统计本地已同步且未删除/未归档的未读邮件（按消息去重）
+		localUnread := 0
+		syncedFolder := map[string]bool{}
+		for _, msg := range msgs {
+			if msg.AccountID != acctID {
+				continue
+			}
+			for _, fid := range msg.FolderIDs {
+				syncedFolder[strings.ToLower(strings.TrimSpace(fid))] = true
+			}
+			if msg.FolderRole == mail.RoleInbox {
+				syncedFolder["inbox"] = true
+			}
+			if msg.Unread && !msg.Deleted && !msg.Archived {
+				localUnread++
 			}
 		}
-		return n
+		// 2. 累加尚未点开同步但远端报告有未读的收件箱/自定义分类文件夹未读数
+		extraRemote := 0
+		for _, f := range folders {
+			if f.Unread <= 0 {
+				continue
+			}
+			if f.Role != mail.RoleInbox && f.Role != mail.RoleCustom {
+				continue
+			}
+			if !syncedFolder[strings.ToLower(strings.TrimSpace(f.ID))] {
+				extraRemote += f.Unread
+			}
+		}
+		return localUnread + extraRemote
 	})
 
-	// 账号分组头（只折叠/展开该邮箱文件夹树，不篡改上方快捷视图）
-	// 像素对齐：左内边距 8 + 12px 箭头 + 6px 间距 = 26px（Logo 左缘），16px Logo + 8px 间距 = 50px（标题左缘）
-	myui.Row().Style(
+	myui.Column().Style(
 		s.Width(s.Fill),
-		s.Height(30),
-		s.Padding(0, 8),
-		s.Radius(7),
-		s.Align(s.Center),
-		s.Justify(s.SpaceBetween),
-		s.Cursor(s.CursorPointer),
-		s.Hover(s.Background(colNavHover)),
-		s.Pressed(s.Scale(0.985)),
+		s.Opacity(func() float32 {
+			if isDragging.Get() {
+				return 0.42
+			}
+			return 1
+		}),
 		myui.Animate(trTactile),
-	).OnClick(func() {
-		m.ToggleAccountExpanded(acctID)
+	).OnDragOver(func(v sidebarAccountDrag, over bool) {
+		if v.id == acctID {
+			isDragOver.Set(false)
+			return
+		}
+		isDragOver.Set(over)
+	}).OnDrop(func(v sidebarAccountDrag, _ myui.Point) {
+		isDragOver.Set(false)
+		if v.id != "" && v.id != acctID {
+			m.ReorderAccount(v.id, acctID)
+		}
 	}).Children(func() {
+		// 拖动悬停至该邮箱上方时，浮现精致的 2px Arc 单色插入指示线
+		myui.Show(isDragOver, func() {
+			myui.Box().Style(
+				s.Width(s.Fill),
+				s.Height(2),
+				s.Margin(0, 8, 2, 8),
+				s.Radius(99),
+				s.Background(colArcControlOn),
+			)
+		})
+
+		// 账号分组头（支持按住垂直拖动排序，点击折叠/展开该邮箱文件夹树）
+		// 像素对齐：左内边距 8 + 12px 箭头 + 6px 间距 = 26px（Logo 左缘），16px Logo + 8px 间距 = 50px（标题左缘）
+		myui.Row().Style(
+			s.Width(s.Fill),
+			s.Height(30),
+			s.Padding(0, 8),
+			s.Radius(7),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.Cursor(s.CursorPointer),
+			s.Hover(s.Background(colNavHover)),
+			s.Pressed(s.Scale(0.985)),
+			myui.Animate(trTactile),
+		).Drag(sidebarAccountDrag{id: acctID}).
+			DragAxis(s.Vertical).
+			OnDragging(func(d bool) { isDragging.Set(d) }).
+			OnClick(func() {
+				m.ToggleAccountExpanded(acctID)
+			}).Children(func() {
 		myui.Row().Style(s.Align(s.Center), s.Gap(8), s.MinWidth(0), s.Grow(1)).Children(func() {
 			myui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
 				myui.Icon(icoChevronRt).Style(
@@ -432,6 +512,36 @@ func renderSidebarAccountTree(m *MailModel, acct sidebarAccountItem) {
 						m.activeAccountID.Get() == acctID &&
 						m.activeFolderID.Get() == folderID
 				})
+				// 实时计算收件箱与各分类文件夹未读数（已同步目录 0ms 响应已读/未读/删除操作；未同步分类目录直接展示远端 UNSEEN）
+				folderUnread := myui.NewMemo(func() int {
+					if folderRole == mail.RoleSent || folderRole == mail.RoleDrafts || folderRole == mail.RoleTrash || folderRole == mail.RoleSpam {
+						return 0
+					}
+					localCount := 0
+					hasLocal := false
+					for _, msg := range m.messages.Get() {
+						if msg.AccountID != acctID {
+							continue
+						}
+						if !matchAccountFolder(msg, folderID) {
+							continue
+						}
+						hasLocal = true
+						if msg.Unread && !msg.Deleted {
+							localCount++
+						}
+					}
+					if hasLocal {
+						return localCount
+					}
+					for _, rf := range m.foldersByAcct.Get()[acctID] {
+						if rf.ID == folderID && rf.Unread > 0 {
+							return rf.Unread
+						}
+					}
+					return 0
+				})
+				hasFolderUnread := myui.NewMemo(func() bool { return folderUnread.Get() > 0 })
 
 				myui.Box().Style(
 					s.Width(s.Fill),
@@ -462,40 +572,62 @@ func renderSidebarAccountTree(m *MailModel, acct sidebarAccountItem) {
 						s.Height(s.Fill),
 						s.Padding(0, 8),
 						s.Align(s.Center),
-						s.Gap(8),
+						s.Justify(s.SpaceBetween),
+						s.Gap(6),
 					).Children(func() {
-						myui.Row().Style(s.Width(16), s.Height(16), s.NoShrink(true), centerBoth).Children(func() {
-							myui.Icon(ico).Style(
-								s.Width(14),
-								s.Height(14),
+						myui.Row().Style(s.Align(s.Center), s.Gap(8), s.Grow(1), s.MinWidth(0)).Children(func() {
+							myui.Row().Style(s.Width(16), s.Height(16), s.NoShrink(true), centerBoth).Children(func() {
+								myui.Icon(ico).Style(
+									s.Width(14),
+									s.Height(14),
+									s.TextColor(func() s.Color {
+										if isFolderActive.Get() {
+											return colTextPrimary
+										}
+										return colTextMuted
+									}),
+								)
+							})
+							myui.Text(folderName).Style(
+								s.FontSize(12.5),
+								s.FontWeight(func() s.Weight {
+									if isFolderActive.Get() || hasFolderUnread.Get() {
+										return s.Medium
+									}
+									return s.Regular
+								}),
 								s.TextColor(func() s.Color {
-									if isFolderActive.Get() {
+									if isFolderActive.Get() || hasFolderUnread.Get() {
 										return colTextPrimary
 									}
-									return colTextMuted
+									return colTextSecondary
 								}),
+								s.SingleLine(true),
 							)
 						})
-						myui.Text(folderName).Style(
-							s.FontSize(12.5),
-							s.FontWeight(func() s.Weight {
-								if isFolderActive.Get() {
-									return s.Medium
-								}
-								return s.Regular
-							}),
-							s.TextColor(func() s.Color {
-								if isFolderActive.Get() {
-									return colTextPrimary
-								}
-								return colTextSecondary
-							}),
-							s.SingleLine(true),
-						)
+
+						myui.Show(hasFolderUnread, func() {
+							myui.Row().Style(
+								s.MinWidth(18),
+								s.Height(17),
+								s.Padding(0, 5),
+								s.Radius(9),
+								s.NoShrink(true),
+								centerBoth,
+								s.Background(colBadgeLightBg),
+							).Children(func() {
+								myui.Text(func() string { return strconv.Itoa(folderUnread.Get()) }).Style(
+									s.FontSize(10.5),
+									s.FontWeight(s.Medium),
+									s.TextColor(colBadgeLightFg),
+								)
+							})
+						})
 					})
 				})
 			})
 		})
+	})
 	})
 }
 
@@ -518,10 +650,10 @@ func folderIcon(role mail.FolderRole) *myui.SVG {
 	}
 }
 
-// renderComposeButton 渲染全应用统一风格的「写邮件」主按钮：
-// 取自 Plume 图标羽毛的薰衣草紫 → 冰川蓝 Oklab 清透渐变，直接呈现纯白羽笔图标与文字，无内嵌方框与霓虹光晕。
+// renderComposeButton 渲染全应用统一风格的 Arc 单色高对比圆角胶囊「写邮件」主按钮：
+// 深色模式下为纯净高亮白底深炭黑字，浅色模式下为深炭黑底纯白字，轻盈高级且无蓝紫渐变噪音。
 func renderComposeButton(fullWidth bool, onClick func()) {
-	sizeAttrs := s.Of(s.Height(32), s.Padding(0, 14))
+	sizeAttrs := s.Of(s.Height(32), s.Padding(0, 15))
 	fontSize := float32(12.5)
 	iconSize := float32(13.5)
 	if fullWidth {
@@ -531,39 +663,19 @@ func renderComposeButton(fullWidth bool, onClick func()) {
 	}
 	myui.Row().Style(
 		sizeAttrs,
-		s.Radius(8),
+		s.Radius(999),
 		centerBoth,
 		s.Gap(7),
 		s.Cursor(s.CursorPointer),
+		s.Background(colArcPrimaryBg),
 		s.BorderWidth(1),
-		s.BorderColor(colComposeBorder),
-		myui.GradientFill(myui.LinearGradient{
-			Angle: 132,
-			Oklab: true,
-			Stops: []myui.GradientStop{
-				{Color: colComposeBgStart, At: 0},
-				{Color: colComposeBgEnd, At: 1},
-			},
-		}),
-		s.Shadow(
-			s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: colComposeInnerHi, Inset: true},
-			s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colComposeShadow},
-		),
-		s.Hover(
-			s.BorderColor(colComposeBorderHover),
-			myui.GradientFill(myui.LinearGradient{
-				Angle: 132,
-				Oklab: true,
-				Stops: []myui.GradientStop{
-					{Color: colComposeHoverStart, At: 0},
-					{Color: colComposeHoverEnd, At: 1},
-				},
-			}),
-		),
+		s.BorderColor(colArcPrimaryBorder),
+		s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}),
+		s.Hover(s.Background(colArcPrimaryHover)),
 		s.Pressed(s.Scale(0.97)),
 		myui.Animate(trTactile),
 	).OnClick(onClick).Children(func() {
-		myui.Icon(icoFeather).Style(s.Width(iconSize), s.Height(iconSize), s.TextColor(colComposeFg))
-		myui.Text("写邮件").Style(s.FontSize(fontSize), s.FontWeight(s.Medium), s.TextColor(colComposeFg))
+		myui.Icon(icoCompose).Style(s.Width(iconSize), s.Height(iconSize), s.TextColor(colArcPrimaryFg))
+		myui.Text("写邮件").Style(s.FontSize(fontSize), s.FontWeight(s.Semibold), s.TextColor(colArcPrimaryFg))
 	})
 }

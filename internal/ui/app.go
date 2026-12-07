@@ -235,9 +235,11 @@ func Run(opts RunOptions) error {
 				wrapped := mail.WrapEmailHTMLWithOptions(rawHTML, dark, seq, model.blockRemoteImages.Peek())
 				pg.LoadHTML(wrapped, "https://plume.local/")
 			}
-			// 若首封默认选中邮件即含 HTML，立即渲染一次
-			if cur := model.selectedMessage.Peek(); cur != nil && cur.BodyHTML != "" && !model.preferPlainText.Peek() {
-				model.onLoadHTML(cur.BodyHTML, model.darkMode.Peek())
+			// 若首封默认选中邮件即含 HTML（内联或外置按需加载），立即渲染一次
+			if cur := model.selectedMessage.Peek(); cur != nil && cur.HasHTML() && !model.preferPlainText.Peek() {
+				if rawHTML := model.ResolveMessageHTML(*cur); rawHTML != "" {
+					model.onLoadHTML(rawHTML, model.darkMode.Peek())
+				}
 			}
 		} else {
 			log.Printf("[ui] 创建原生 HTML 阅读视图失败，将回退纯文本渲染: %v", werr)

@@ -6,6 +6,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -135,8 +137,31 @@ type MailModel struct {
 	aiSummaryLoading  *myui.Signal[bool]
 	aiSummaryErr      *myui.Signal[string]
 
-	// Arc UI 邮件列表右键菜单
-	contextMenu *myui.Signal[MailContextMenuState]
+	// Arc UI 邮件列表右键菜单与丝滑交互动效状态
+	contextMenu      *myui.Signal[MailContextMenuState]
+	hoveredMessageID *myui.Signal[string]
+	toolbarHoveredID *myui.Signal[string]
+	toolbarConfirmID *myui.Signal[string]
+
+	// Arc UI 动态过程胶囊按钮状态机（Idle / Pending / Success / Error）
+	composeSendState  *myui.Signal[ActionBtnState]
+	aiModelsState     *myui.Signal[ActionBtnState]
+	aiTestState       *myui.Signal[ActionBtnState]
+	aiSaveState       *myui.Signal[ActionBtnState]
+	imapTestState     *myui.Signal[ActionBtnState]
+	imapSaveState     *myui.Signal[ActionBtnState]
+	imapAddState      *myui.Signal[ActionBtnState]
+	updateCheckState  *myui.Signal[ActionBtnState]
+	cleanupTrashState *myui.Signal[ActionBtnState]
+	cleanupPermState  *myui.Signal[ActionBtnState]
+	sigSaveState      *myui.Signal[ActionBtnState]
+	cacheClearState   *myui.Signal[ActionBtnState]
+	logClearState     *myui.Signal[ActionBtnState]
+
+	// 邮箱管理表单在途异步操作控制（切换标签 / 切换账号 / 关闭弹窗时立即取消旧请求并重置按钮态）
+	imapOpMu     sync.Mutex
+	imapOpSeq    uint64
+	imapOpCancel context.CancelFunc
 
 	// 存储空间清理中心
 	storageStats        *myui.Signal[mail.LocalStorageStats]
@@ -195,9 +220,10 @@ type MailModel struct {
 	imapError          *myui.Signal[string]
 	imapSuccess        *myui.Signal[string]
 
-	// 设置与在线增量更新弹窗（左右分栏）
+	// 设置与关于/在线更新弹窗（左右分栏）
 	settingsOpen           *myui.Signal[bool]
-	settingsTab            *myui.Signal[string] // "general" | "reading" | "compose" | "ai" | "accounts" | "updates"
+	settingsTab            *myui.Signal[string] // "general" | "reading" | "compose" | "ai" | "accounts" | "storage" | "about"
+	updatePolicy           *myui.Signal[string] // "auto_download" | "check_only" | "manual"
 	checkingUpdateSig      *myui.Signal[bool]
 	updateNativeEnabledSig *myui.Signal[bool]
 	updateAvailableSig     *myui.Signal[string]
@@ -207,10 +233,13 @@ type MailModel struct {
 	updateDownloadingSig   *myui.Signal[bool]
 	updateDownloadedSig    *myui.Signal[int64]
 	updateTotalSig         *myui.Signal[int64]
+	updateMaxRatioSig      *myui.Signal[float64]
 	updateNotesSig         *myui.Signal[string]
+	updateExpandedVers     *myui.Signal[map[string]bool]
 	updateErrSig           *myui.Signal[string]
 	updateResultSig        *myui.Signal[*updater.CheckResult]
 	updateMarkdownOpts     markdown.Options
+	aiMarkdownOpts         markdown.Options
 
 	// ⌘K 命令面板、Toast 与右上角实时新邮件通知卡片
 	palette      *command.State
@@ -453,6 +482,22 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		aiSummaryLoading:       myui.NewSignal(false),
 		aiSummaryErr:           myui.NewSignal(""),
 		contextMenu:            newMailContextMenuState(),
+		hoveredMessageID:       myui.NewSignal(""),
+		toolbarHoveredID:       myui.NewSignal(""),
+		toolbarConfirmID:       myui.NewSignal(""),
+		composeSendState:       myui.NewSignal(ActionIdle),
+		aiModelsState:          myui.NewSignal(ActionIdle),
+		aiTestState:            myui.NewSignal(ActionIdle),
+		aiSaveState:            myui.NewSignal(ActionIdle),
+		imapTestState:          myui.NewSignal(ActionIdle),
+		imapSaveState:          myui.NewSignal(ActionIdle),
+		imapAddState:           myui.NewSignal(ActionIdle),
+		updateCheckState:       myui.NewSignal(ActionIdle),
+		cleanupTrashState:      myui.NewSignal(ActionIdle),
+		cleanupPermState:       myui.NewSignal(ActionIdle),
+		sigSaveState:           myui.NewSignal(ActionIdle),
+		cacheClearState:        myui.NewSignal(ActionIdle),
+		logClearState:          myui.NewSignal(ActionIdle),
 		storageStats:           myui.NewSignal(initStorage),
 		cleanupAccountID:       myui.NewSignal(""),
 		cleanupMode:            myui.NewSignal(mail.CleanupModeLarge),
@@ -504,6 +549,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		imapSuccess:            myui.NewSignal(""),
 		settingsOpen:           myui.NewSignal(false),
 		settingsTab:            myui.NewSignal("general"),
+		updatePolicy:           myui.NewSignal(normalizeUpdatePolicy(prefs.UpdatePolicy)),
 		checkingUpdateSig:      myui.NewSignal(false),
 		updateNativeEnabledSig: myui.NewSignal(false),
 		updateAvailableSig:     myui.NewSignal(""),
@@ -513,7 +559,9 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		updateDownloadingSig:   myui.NewSignal(false),
 		updateDownloadedSig:    myui.NewSignal[int64](0),
 		updateTotalSig:         myui.NewSignal[int64](0),
+		updateMaxRatioSig:      myui.NewSignal[float64](0),
 		updateNotesSig:         myui.NewSignal(""),
+		updateExpandedVers:     myui.NewSignalFunc(map[string]bool{}, nil),
 		updateErrSig:           myui.NewSignal(""),
 		updateResultSig:        myui.NewSignal[*updater.CheckResult](nil),
 		palette:                command.NewState(),
@@ -967,6 +1015,7 @@ func (m *MailModel) SavePrefs() {
 		WindowY:             wy,
 		WindowHasPos:        wHasPos,
 		WindowMaximized:     wMaxed,
+		UpdatePolicy:        normalizeUpdatePolicy(m.updatePolicy.Peek()),
 	})
 }
 
@@ -1051,6 +1100,7 @@ func (m *MailModel) SetSignatureEnabled(enabled bool) {
 // SaveSignature 持久化当前编辑的邮件签名。
 func (m *MailModel) SaveSignature() {
 	m.SavePrefs()
+	m.flashActionState(m.sigSaveState, ActionSuccess, 1600*time.Millisecond)
 	m.Notify("已保存邮件签名")
 }
 
@@ -1082,12 +1132,28 @@ func (m *MailModel) ToggleDarkMode() {
 }
 
 // AISummaryFor 查询指定邮件的真实 AI 摘要缓存（响应式追踪 aiSummaries 信号）。
+// AISummaryFor 返回指定邮件的真实 AI 摘要缓存（兼容自然 Markdown 正文与旧版要点数组）。
 func (m *MailModel) AISummaryFor(emailID string) (points []string, replies []string, hasReal bool) {
 	summaries := m.aiSummaries.Get()
-	if res, ok := summaries[emailID]; ok && (len(res.Points) > 0 || len(res.Replies) > 0) {
+	if res, ok := summaries[emailID]; ok && (strings.TrimSpace(res.Summary) != "" || len(res.Points) > 0 || len(res.Replies) > 0) {
 		return res.Points, res.Replies, true
 	}
 	return nil, nil, false
+}
+
+// AISummaryTextFor 返回用于原生 Markdown 渲染的自然摘要正文与建议回复。
+func (m *MailModel) AISummaryTextFor(emailID string) (summary string, replies []string, hasReal bool) {
+	summaries := m.aiSummaries.Get()
+	if res, ok := summaries[emailID]; ok {
+		txt := strings.TrimSpace(res.Summary)
+		if txt == "" && len(res.Points) > 0 {
+			txt = strings.Join(res.Points, "\n\n")
+		}
+		if txt != "" || len(res.Replies) > 0 {
+			return txt, res.Replies, true
+		}
+	}
+	return "", nil, false
 }
 
 // ToggleAISummary 切换 AI 摘要卡片；展开时自动回顶，已配置 AI 且未缓存时自动请求真实 LLM。
@@ -1162,6 +1228,7 @@ func (m *MailModel) FetchAIModels() {
 		return
 	}
 	m.aiModelsLoading.Set(true)
+	m.aiModelsState.Set(ActionPending)
 	m.aiModelsErr.Set("")
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -1171,14 +1238,17 @@ func (m *MailModel) FetchAIModels() {
 			m.aiModelsLoading.Set(false)
 			if err != nil {
 				m.aiModelsErr.Set(err.Error())
+				m.flashActionState(m.aiModelsState, ActionError, 2200*time.Millisecond)
 				return
 			}
 			m.aiAvailableModels.Set(models)
 			if len(models) == 0 {
 				m.aiModelsErr.Set("接口未返回可用模型，请手动填写模型名称")
+				m.flashActionState(m.aiModelsState, ActionError, 2200*time.Millisecond)
 				return
 			}
-			m.aiTestMsg.Set(fmt.Sprintf("已获取 %d 个可用模型", len(models)))
+			m.flashTransientMessage(m.aiTestMsg, fmt.Sprintf("已获取 %d 个可用模型", len(models)), 3500*time.Millisecond)
+			m.flashActionState(m.aiModelsState, ActionSuccess, 1800*time.Millisecond)
 		})
 	}()
 }
@@ -1235,7 +1305,8 @@ func (m *MailModel) SaveAIConfig() {
 	}
 
 	m.SavePrefs()
-	m.aiTestMsg.Set("已保存 AI 配置")
+	m.flashTransientMessage(m.aiTestMsg, "已保存 AI 配置", 3000*time.Millisecond)
+	m.flashActionState(m.aiSaveState, ActionSuccess, 1800*time.Millisecond)
 	m.Notify("已保存 AI 配置")
 }
 
@@ -1266,6 +1337,7 @@ func (m *MailModel) TestAIConnection() {
 	}
 
 	m.aiTesting.Set(true)
+	m.aiTestState.Set(ActionPending)
 	m.aiTestMsg.Set("")
 	m.aiTestErr.Set("")
 
@@ -1277,9 +1349,11 @@ func (m *MailModel) TestAIConnection() {
 			m.aiTesting.Set(false)
 			if err != nil {
 				m.aiTestErr.Set(err.Error())
+				m.flashActionState(m.aiTestState, ActionError, 2400*time.Millisecond)
 				return
 			}
-			m.aiTestMsg.Set(fmt.Sprintf("连接成功 · %d ms · %s", latency.Milliseconds(), cfg.Model))
+			m.flashTransientMessage(m.aiTestMsg, fmt.Sprintf("连接成功 · %d ms · %s", latency.Milliseconds(), cfg.Model), 4000*time.Millisecond)
+			m.flashActionState(m.aiTestState, ActionSuccess, 2000*time.Millisecond)
 		})
 	}()
 }
@@ -1312,8 +1386,10 @@ func (m *MailModel) fetchAISummaryForSelected(force bool) {
 	}
 
 	body := strings.TrimSpace(cur.BodyText)
-	if body == "" && cur.BodyHTML != "" {
-		body = mail.HTMLToPlainText(cur.BodyHTML)
+	if body == "" && cur.HasHTML() {
+		if rawHTML := m.ResolveMessageHTML(*cur); rawHTML != "" {
+			body = mail.HTMLToPlainText(rawHTML)
+		}
 	}
 	if body == "" {
 		body = cur.Snippet
@@ -1333,7 +1409,7 @@ func (m *MailModel) fetchAISummaryForSelected(force bool) {
 	m.aiSummaryErr.Set("")
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Second)
 		defer cancel()
 		res, err := ai.SummarizeEmail(ctx, cfg, apiKey, subject, from, body)
 		m.dispatch(func() {
@@ -1829,6 +1905,17 @@ func (m *MailModel) RefreshInbox() {
 	}()
 }
 
+// ResolveMessageHTML 按需获取当前阅读邮件的完整 HTML（大体积正文零常驻内存，毫秒级按需读取）。
+func (m *MailModel) ResolveMessageHTML(msg mail.Message) string {
+	if msg.BodyHTML != "" {
+		return msg.BodyHTML
+	}
+	if m.engine != nil && msg.BodyHTMLRef != "" {
+		return m.engine.LoadMessageHTML(msg)
+	}
+	return ""
+}
+
 func (m *MailModel) presyncAllAccounts() {
 	if m.engine == nil {
 		return
@@ -1850,6 +1937,9 @@ func (m *MailModel) presyncAllAccounts() {
 			m.reloadFromEngine()
 		})
 	}
+	// 后台预同步结束后立即触发一次 GC 并归还空闲物理页给操作系统，保持轻量化常驻水位
+	runtime.GC()
+	debug.FreeOSMemory()
 }
 
 // SearchRemote 在按回车时向远端 Gmail 执行全文检索并合并结果。
@@ -1941,10 +2031,55 @@ func (m *MailModel) reloadFromEngine() {
 	})
 }
 
-// OpenManageAccounts 打开双栏邮箱账号管理大弹窗：已有账号默认选中第一个进入编辑态，无账号时直接进入新建态。
-func (m *MailModel) OpenManageAccounts() {
+// beginIMAPOp 取消旧的在途邮箱验证/保存操作，分配新的操作代数与可取消上下文。
+func (m *MailModel) beginIMAPOp(timeout time.Duration) (uint64, context.Context, context.CancelFunc) {
+	m.imapOpMu.Lock()
+	if m.imapOpCancel != nil {
+		m.imapOpCancel()
+		m.imapOpCancel = nil
+	}
+	m.imapOpSeq++
+	seq := m.imapOpSeq
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	m.imapOpCancel = cancel
+	m.imapOpMu.Unlock()
+	return seq, ctx, cancel
+}
+
+func (m *MailModel) isCurrentIMAPOp(seq uint64) bool {
+	m.imapOpMu.Lock()
+	ok := m.imapOpSeq == seq
+	m.imapOpMu.Unlock()
+	return ok
+}
+
+// cancelPendingIMAPOp 立即取消在途的邮箱验证/保存请求，并重置所有繁忙态与按钮状态机。
+func (m *MailModel) cancelPendingIMAPOp() {
+	m.imapOpMu.Lock()
+	if m.imapOpCancel != nil {
+		m.imapOpCancel()
+		m.imapOpCancel = nil
+	}
+	m.imapOpSeq++
+	m.imapOpMu.Unlock()
+	m.imapBusy.Set(false)
+	m.imapTesting.Set(false)
+	m.imapTestState.Set(ActionIdle)
+	m.imapSaveState.Set(ActionIdle)
+	m.imapAddState.Set(ActionIdle)
 	m.imapError.Set("")
 	m.imapSuccess.Set("")
+}
+
+// CloseManageAccounts 关闭邮箱管理弹窗并取消任何未完成的验证或保存请求。
+func (m *MailModel) CloseManageAccounts() {
+	m.cancelPendingIMAPOp()
+	m.manageAccountsOpen.Set(false)
+}
+
+// OpenManageAccounts 打开双栏邮箱账号管理大弹窗：已有账号默认选中第一个进入编辑态，无账号时直接进入新建态。
+func (m *MailModel) OpenManageAccounts() {
+	m.cancelPendingIMAPOp()
 	if !m.isDemoMode.Peek() {
 		if accts := m.accounts.Peek(); len(accts) > 0 {
 			m.SelectManageAccount(accts[0].ID)
@@ -1958,8 +2093,7 @@ func (m *MailModel) OpenManageAccounts() {
 
 // SelectManageAccount 在账号管理左侧列表中选中已有账号，右侧立即填充其完整配置供编辑。
 func (m *MailModel) SelectManageAccount(acctID string) {
-	m.imapError.Set("")
-	m.imapSuccess.Set("")
+	m.cancelPendingIMAPOp()
 	for _, a := range m.accounts.Peek() {
 		if a.ID == acctID {
 			m.manageSelectedID.Set(a.ID)
@@ -1980,33 +2114,42 @@ func (m *MailModel) SelectManageAccount(acctID string) {
 	}
 }
 
-// StartAddAccount 点击左侧「+」按钮：切换右侧为添加新邮箱账号配置表单。
+// StartAddAccount 点击左侧「+」按钮：切换右侧为添加新邮箱账号配置表单并彻底重置状态。
 func (m *MailModel) StartAddAccount(pt mail.ProviderType) {
+	m.cancelPendingIMAPOp()
 	m.manageSelectedID.Set("")
 	m.imapEmail.Set("")
 	m.imapPassword.Set("")
 	m.imapDisplayName.Set("")
 	m.imapIsDefault.Set(false)
-	m.imapError.Set("")
-	m.imapSuccess.Set("")
 	m.SelectAddProvider(pt)
 }
 
-// SelectAddProvider 切换添加邮箱向导的服务商标签，并自动填入该服务商标准服务器参数。
+// SelectAddProvider 切换添加邮箱向导的服务商标签，取消旧请求、重置表单输入与按钮状态，并填入标准服务器参数。
 func (m *MailModel) SelectAddProvider(pt mail.ProviderType) {
+	m.cancelPendingIMAPOp()
 	m.addProviderType.Set(pt)
-	m.imapError.Set("")
-	m.imapSuccess.Set("")
+	m.imapEmail.Set("")
+	m.imapPassword.Set("")
+	m.imapDisplayName.Set("")
 	preset := mail.PresetByType(pt)
-	m.imapLabel.Set(preset.ShortLabel)
+	if pt == mail.ProviderIMAP {
+		m.imapLabel.Set("")
+	} else {
+		m.imapLabel.Set(preset.ShortLabel)
+	}
 	m.imapColorHex.Set(preset.ColorHex)
 	m.imapHost.Set(preset.IMAPHost)
 	if preset.IMAPPort > 0 {
 		m.imapPort.Set(strconv.Itoa(preset.IMAPPort))
+	} else {
+		m.imapPort.Set("993")
 	}
 	m.smtpHost.Set(preset.SMTPHost)
 	if preset.SMTPPort > 0 {
 		m.smtpPort.Set(strconv.Itoa(preset.SMTPPort))
+	} else {
+		m.smtpPort.Set("465")
 	}
 	m.imapAdvancedOpen.Set(true)
 }
@@ -2029,10 +2172,14 @@ func (m *MailModel) SubmitIMAPAccount() {
 
 	if email == "" || pass == "" {
 		m.imapError.Set("请填写完整的邮箱地址和授权码 / 密码")
+		m.flashActionState(m.imapAddState, ActionError, 1800*time.Millisecond)
 		return
 	}
 
 	preset := mail.PresetByType(pt)
+	if label == "" {
+		label = preset.ShortLabel
+	}
 	cfg := mail.AccountConfig{
 		Provider:      pt,
 		Email:         email,
@@ -2048,24 +2195,35 @@ func (m *MailModel) SubmitIMAPAccount() {
 		RequireIMAPID: preset.RequireIMAPID,
 	}
 
+	seq, ctx, cancel := m.beginIMAPOp(22 * time.Second)
 	m.imapBusy.Set(true)
+	m.imapAddState.Set(ActionPending)
 	m.imapError.Set("")
 	m.imapSuccess.Set("")
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 		acct, err := m.engine.AddIMAPAccount(ctx, cfg, pass)
+		if !m.isCurrentIMAPOp(seq) {
+			return
+		}
 		if err != nil {
 			m.dispatch(func() {
+				if !m.isCurrentIMAPOp(seq) {
+					return
+				}
 				m.imapBusy.Set(false)
 				m.imapError.Set(err.Error())
+				m.flashActionState(m.imapAddState, ActionError, 2400*time.Millisecond)
 			})
 			return
 		}
 		// 验证通过后立刻刷新左侧账号列表并关闭弹窗，避免大收件箱首次同步阻塞用户界面
 		m.reloadFromEngine()
 		m.dispatch(func() {
+			if !m.isCurrentIMAPOp(seq) {
+				return
+			}
 			prevExp := m.expandedAcct.Peek()
 			exp := make(map[string]bool, len(prevExp)+1)
 			for k, v := range prevExp {
@@ -2075,11 +2233,19 @@ func (m *MailModel) SubmitIMAPAccount() {
 			m.expandedAcct.Set(exp)
 			m.imapPassword.Set("")
 			m.imapBusy.Set(false)
-			m.SelectManageAccount(acct.ID)
-			m.manageAccountsOpen.Set(false)
+			m.imapAddState.Set(ActionSuccess)
 			m.syncing.Set(true)
 			m.syncStatus.Set("同步中…")
 			m.Notify("已添加邮箱 " + acct.Email + "，正在后台同步")
+			time.AfterFunc(550*time.Millisecond, func() {
+				m.dispatch(func() {
+					if !m.isCurrentIMAPOp(seq) {
+						return
+					}
+					m.SelectManageAccount(acct.ID)
+					m.manageAccountsOpen.Set(false)
+				})
+			})
 		})
 		syncCtx, syncCancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer syncCancel()
@@ -2195,29 +2361,41 @@ func (m *MailModel) SaveManagedAccount() {
 		RequireIMAPID: preset.RequireIMAPID,
 	}
 
+	seq, ctx, cancel := m.beginIMAPOp(22 * time.Second)
 	m.imapBusy.Set(true)
+	m.imapSaveState.Set(ActionPending)
 	m.imapError.Set("")
 	m.imapSuccess.Set("")
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 		updated, err := m.engine.UpdateAccount(ctx, cfg, newPass)
+		if !m.isCurrentIMAPOp(seq) {
+			return
+		}
 		if err != nil {
 			m.dispatch(func() {
+				if !m.isCurrentIMAPOp(seq) {
+					return
+				}
 				m.imapBusy.Set(false)
 				m.imapError.Set(err.Error())
+				m.flashActionState(m.imapSaveState, ActionError, 2200*time.Millisecond)
 			})
 			return
 		}
 		m.reloadFromEngine()
 		m.dispatch(func() {
+			if !m.isCurrentIMAPOp(seq) {
+				return
+			}
 			m.imapBusy.Set(false)
 			m.imapPassword.Set("")
 			if updated.IsDefault {
 				m.composeFromID.Set(updated.ID)
 			}
-			m.imapSuccess.Set("已保存账号配置")
+			m.flashTransientMessage(m.imapSuccess, "已保存账号配置", 3200*time.Millisecond)
+			m.flashActionState(m.imapSaveState, ActionSuccess, 1800*time.Millisecond)
 			m.Notify("已更新邮箱配置：" + updated.Email)
 		})
 	}()
@@ -2247,23 +2425,70 @@ func (m *MailModel) TestManagedAccount() {
 	}
 	newPass := strings.TrimSpace(m.imapPassword.Peek())
 
+	seq, ctx, cancel := m.beginIMAPOp(20 * time.Second)
 	m.imapTesting.Set(true)
+	m.imapTestState.Set(ActionPending)
 	m.imapError.Set("")
 	m.imapSuccess.Set("")
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		err := m.engine.TestAccountConnection(ctx, cfg, newPass)
+		if !m.isCurrentIMAPOp(seq) {
+			return
+		}
 		m.dispatch(func() {
+			if !m.isCurrentIMAPOp(seq) {
+				return
+			}
 			m.imapTesting.Set(false)
 			if err != nil {
 				m.imapError.Set(err.Error())
+				m.flashActionState(m.imapTestState, ActionError, 2400*time.Millisecond)
 				return
 			}
-			m.imapSuccess.Set("连接测试成功")
+			m.flashTransientMessage(m.imapSuccess, "连接测试成功", 3500*time.Millisecond)
+			m.flashActionState(m.imapTestState, ActionSuccess, 2000*time.Millisecond)
 		})
 	}()
+}
+
+// ReorderAccount 拖动重排侧边栏邮箱顺序，并持久化保存至 accounts.json（同时同步顶部账号分段顺序）。
+func (m *MailModel) ReorderAccount(fromID, toID string) {
+	if fromID == "" || toID == "" || fromID == toID {
+		return
+	}
+	cur := m.accounts.Peek()
+	fromIdx, toIdx := -1, -1
+	for i, a := range cur {
+		if a.ID == fromID {
+			fromIdx = i
+		}
+		if a.ID == toID {
+			toIdx = i
+		}
+	}
+	if fromIdx < 0 || toIdx < 0 || fromIdx == toIdx {
+		return
+	}
+	next := make([]mail.AccountConfig, 0, len(cur))
+	for i, a := range cur {
+		if i != fromIdx {
+			next = append(next, a)
+		}
+	}
+	if toIdx > len(next) {
+		toIdx = len(next)
+	}
+	reordered := make([]mail.AccountConfig, 0, len(cur))
+	reordered = append(reordered, next[:toIdx]...)
+	reordered = append(reordered, cur[fromIdx])
+	reordered = append(reordered, next[toIdx:]...)
+	m.accounts.Set(reordered)
+
+	if m.engine != nil && !m.isDemoMode.Peek() {
+		_ = m.engine.ReorderAccounts(fromID, toID)
+	}
 }
 
 func (m *MailModel) RemoveAccount(acctID string) {
@@ -2987,6 +3212,9 @@ func (m *MailModel) SendComposedEmail(asDraft bool) {
 	attachments := append([]mail.OutgoingAttachment(nil), m.composeAttachments.Peek()...)
 
 	m.composeSending.Set(true)
+	if !asDraft {
+		m.composeSendState.Set(ActionPending)
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -3010,6 +3238,9 @@ func (m *MailModel) SendComposedEmail(asDraft bool) {
 		if err != nil {
 			m.dispatch(func() {
 				m.composeSending.Set(false)
+				if !asDraft {
+					m.flashActionState(m.composeSendState, ActionError, 2200*time.Millisecond)
+				}
 				m.Notify("操作失败：" + err.Error())
 			})
 			return
@@ -3017,19 +3248,22 @@ func (m *MailModel) SendComposedEmail(asDraft bool) {
 		m.reloadFromEngine()
 		m.dispatch(func() {
 			m.composeSending.Set(false)
-			m.composeOpen.Set(false)
-			m.composeTo.Set("")
-			m.composeCc.Set("")
-			m.composeSubject.Set("")
-			m.composeBody.Set("")
-			m.composeQuotedHeader.Set("")
-			m.composeQuotedBody.Set("")
-			m.composeAttachments.Set(nil)
 			if asDraft {
+				m.composeOpen.Set(false)
+				m.resetComposeFields()
 				m.Notify("草稿已保存")
-			} else {
-				m.Notify("邮件已发送至 " + strings.Join(toList, ", "))
+				return
 			}
+			// 先将发送胶囊丝滑切换为翠绿「已发送」态停留 650ms，再柔和关闭撰写窗口
+			m.composeSendState.Set(ActionSuccess)
+			m.Notify("邮件已发送至 " + strings.Join(toList, ", "))
+			time.AfterFunc(650*time.Millisecond, func() {
+				m.dispatch(func() {
+					m.composeSendState.Set(ActionIdle)
+					m.composeOpen.Set(false)
+					m.resetComposeFields()
+				})
+			})
 		})
 	}()
 }
@@ -3117,32 +3351,91 @@ func (m *MailModel) ResetFilters() {
 	m.ensureSelectionVisible()
 }
 
-// --- 在线增量更新状态与控制（严格对标 flyshadow-bar） ---
+// --- 在线更新状态与策略控制 ---
+
+func (m *MailModel) SetUpdatePolicy(policy string) {
+	norm := normalizeUpdatePolicy(policy)
+	if m.updatePolicy.Peek() == norm {
+		return
+	}
+	m.updatePolicy.Set(norm)
+	m.SavePrefs()
+}
+
+func (m *MailModel) ToggleUpdateNoteVersion(ver string) {
+	cur := m.updateExpandedVers.Peek()
+	next := make(map[string]bool, len(cur)+1)
+	for k, v := range cur {
+		next[k] = v
+	}
+	next[ver] = !next[ver]
+	m.updateExpandedVers.Set(next)
+}
+
+func (m *MailModel) OpenLogDir() {
+	if m.engine == nil || m.engine.Store() == nil {
+		return
+	}
+	dir := filepath.Dir(m.engine.Store().LogPath())
+	go func() {
+		if err := mygo.Shell.OpenPath(dir); err != nil {
+			m.dispatch(func() { m.Notify("无法打开日志目录：" + err.Error()) })
+		}
+	}()
+}
+
+func (m *MailModel) CopyDiagnosticsInfo() {
+	curVer := strings.TrimPrefix(strings.TrimSpace(mygo.App.Version()), "v")
+	if curVer == "" || curVer == "0.0.0" {
+		curVer = strings.TrimPrefix(strings.TrimSpace(version.Version), "v")
+	}
+	info := fmt.Sprintf(
+		"Plume v%s\nCommit: %s\nBuildDate: %s\nPlatform: %s/%s\nGo: %s",
+		curVer, version.Commit, version.BuildDate, runtime.GOOS, runtime.GOARCH, runtime.Version(),
+	)
+	mygo.Clipboard.WriteText(info)
+	m.Notify("已复制版本与环境信息")
+}
 
 func (m *MailModel) bindUpdater(u *UpdateManager) {
 	m.updater = u
 	st := u.Status()
 	m.applyUpdateStatus(st)
 
+	u.policyFn = func() string {
+		return m.updatePolicy.Peek()
+	}
+	u.foundFn = func(s UpdateStatus) {
+		m.dispatch(func() {
+			m.applyUpdateStatus(s)
+		})
+	}
 	u.availableFn = func(s UpdateStatus) {
 		m.dispatch(func() {
 			m.applyUpdateStatus(s)
 			m.updateDownloadingSig.Set(true)
 			m.updateDownloadedSig.Set(0)
 			m.updateTotalSig.Set(0)
+			m.updateMaxRatioSig.Set(0)
 		})
 	}
 	u.progressFn = func(downloaded, total int64) {
 		m.dispatch(func() {
 			m.updateDownloadedSig.Set(downloaded)
 			m.updateTotalSig.Set(total)
+			if total > 0 {
+				r := min(1.0, max(0.0, float64(downloaded)/float64(total)))
+				if r > m.updateMaxRatioSig.Peek() {
+					m.updateMaxRatioSig.Set(r)
+				}
+			}
 		})
 	}
 	u.readyFn = func(s UpdateStatus) {
 		m.dispatch(func() {
 			m.updateDownloadingSig.Set(false)
+			m.updateMaxRatioSig.Set(1.0)
 			m.applyUpdateStatus(s)
-			m.Notify("Plume " + s.InstalledVersion + " 增量更新已就绪，重启后生效")
 		})
 	}
 	u.installFailFn = func() {
@@ -3175,11 +3468,64 @@ func (m *MailModel) hasSupersedingUpdate() bool {
 	return avail != "" && ready != "" && updater.CompareVersions(avail, ready) > 0
 }
 
+func (m *MailModel) resetComposeFields() {
+	m.composeTo.Set("")
+	m.composeCc.Set("")
+	m.composeSubject.Set("")
+	m.composeBody.Set("")
+	m.composeQuotedHeader.Set("")
+	m.composeQuotedBody.Set("")
+	m.composeAttachments.Set(nil)
+}
+
+// flashTransientMessage 展示成功提示横条并在指定时长后自动柔和清空，避免成功条永久常驻占位。
+func (m *MailModel) flashTransientMessage(sig *myui.Signal[string], msg string, hold time.Duration) {
+	if sig == nil {
+		return
+	}
+	sig.Set(msg)
+	time.AfterFunc(hold, func() {
+		m.dispatch(func() {
+			if sig.Peek() == msg {
+				sig.Set("")
+			}
+		})
+	})
+}
+
+// flashActionState 将动态过程胶囊短暂切换为成功/失败态，随后自动恢复至空闲态（一次性定时器，零轮询）。
+func (m *MailModel) flashActionState(sig *myui.Signal[ActionBtnState], state ActionBtnState, hold time.Duration) {
+	if sig == nil {
+		return
+	}
+	sig.Set(state)
+	time.AfterFunc(hold, func() {
+		m.dispatch(func() {
+			if sig.Peek() == state {
+				sig.Set(ActionIdle)
+			}
+		})
+	})
+}
+
+// flashToolbarConfirm 为阅读栏 Expanding Button Group 提供点击后的原地确认反馈（1.1s 自动收回）。
+func (m *MailModel) flashToolbarConfirm(id string) {
+	m.toolbarConfirmID.Set(id)
+	time.AfterFunc(1100*time.Millisecond, func() {
+		m.dispatch(func() {
+			if m.toolbarConfirmID.Peek() == id {
+				m.toolbarConfirmID.Set("")
+			}
+		})
+	})
+}
+
 func (m *MailModel) checkUpdate() {
 	if m.checkingUpdateSig.Peek() {
 		return
 	}
 	m.checkingUpdateSig.Set(true)
+	m.updateCheckState.Set(ActionPending)
 	m.updateErrSig.Set("")
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -3190,12 +3536,11 @@ func (m *MailModel) checkUpdate() {
 				m.checkingUpdateSig.Set(false)
 				if err != nil {
 					m.updateErrSig.Set(err.Error())
+					m.flashActionState(m.updateCheckState, ActionError, 2200*time.Millisecond)
 					return
 				}
 				m.applyUpdateStatus(st)
-				if st.Available == "" {
-					m.Notify("当前已是最新版本 " + st.Version)
-				}
+				m.flashActionState(m.updateCheckState, ActionSuccess, 1800*time.Millisecond)
 			})
 			return
 		}
@@ -3204,12 +3549,11 @@ func (m *MailModel) checkUpdate() {
 			m.checkingUpdateSig.Set(false)
 			if err != nil {
 				m.updateErrSig.Set(err.Error())
+				m.flashActionState(m.updateCheckState, ActionError, 2200*time.Millisecond)
 				return
 			}
 			m.updateResultSig.Set(res)
-			if !res.HasUpdate {
-				m.Notify("当前已是最新版本 " + version.Version)
-			}
+			m.flashActionState(m.updateCheckState, ActionSuccess, 1800*time.Millisecond)
 		})
 	}()
 }
@@ -3221,6 +3565,7 @@ func (m *MailModel) installNativeUpdate() {
 	m.updateDownloadingSig.Set(true)
 	m.updateDownloadedSig.Set(0)
 	m.updateTotalSig.Set(0)
+	m.updateMaxRatioSig.Set(0)
 	m.updateErrSig.Set("")
 	go func() {
 		st, err := m.updater.Install(context.Background())
@@ -3230,8 +3575,8 @@ func (m *MailModel) installNativeUpdate() {
 				m.updateErrSig.Set(err.Error())
 				return
 			}
+			m.updateMaxRatioSig.Set(1.0)
 			m.applyUpdateStatus(st)
-			m.Notify("新版本已就绪，点击「立即重启」即可生效")
 		})
 	}()
 }
@@ -3366,6 +3711,7 @@ func (m *MailModel) ClearLocalCacheNow() {
 	m.engine.ClearLocalCache()
 	m.reloadFromEngine()
 	m.RefreshLocalStorageStats()
+	m.flashActionState(m.cacheClearState, ActionSuccess, 1800*time.Millisecond)
 	m.Notify("已清空本地邮件缓存，点击刷新可随时重新同步")
 }
 
@@ -3377,9 +3723,11 @@ func (m *MailModel) ClearLocalLogsNow() {
 	freed, err := mail.ClearLocalLogs(m.engine.Store().RootDir())
 	m.RefreshLocalStorageStats()
 	if err != nil {
+		m.flashActionState(m.logClearState, ActionError, 2000*time.Millisecond)
 		m.Notify("清理日志失败：" + err.Error())
 		return
 	}
+	m.flashActionState(m.logClearState, ActionSuccess, 1800*time.Millisecond)
 	m.Notify("已清理本地日志，释放 " + mail.FormatByteSize(freed))
 }
 
@@ -3491,6 +3839,11 @@ func (m *MailModel) ExecuteCleanup(permanent bool) {
 	}
 
 	m.cleanupRunning.Set(true)
+	targetStateSig := m.cleanupTrashState
+	if permanent {
+		targetStateSig = m.cleanupPermState
+	}
+	targetStateSig.Set(ActionPending)
 	m.cleanupProgressText.Set(fmt.Sprintf("正在清理 0 / %d…", len(targets)))
 	go func() {
 		done := 0
@@ -3520,6 +3873,11 @@ func (m *MailModel) ExecuteCleanup(permanent bool) {
 			m.cleanupProgressText.Set("")
 			m.cleanupSelectedIDs.Set(map[string]bool{})
 			m.RefreshLocalStorageStats()
+			if failed > 0 && done == 0 {
+				m.flashActionState(targetStateSig, ActionError, 2200*time.Millisecond)
+			} else {
+				m.flashActionState(targetStateSig, ActionSuccess, 1800*time.Millisecond)
+			}
 			if failed > 0 {
 				m.Notify(fmt.Sprintf("已清理 %d 封（%d 封失败），约释放 %s", done, failed, mail.FormatByteSize(totalBytes)))
 			} else if permanent {

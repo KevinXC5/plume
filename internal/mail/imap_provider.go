@@ -30,6 +30,7 @@ const (
 // IMAPProvider 实现纯 Go 零 CGO 的通用 IMAP4 + SMTP 邮箱接入（带多 IP Happy Eyeballs 代理拨号
 // 与账号级 IMAP 长连接复用池，切文件夹与操作邮件毫秒级响应且绝不并发轰炸服务器）。
 type IMAPProvider struct {
+	cfgMu   sync.RWMutex
 	account AccountConfig
 	secrets AccountSecrets
 
@@ -50,12 +51,20 @@ func NewIMAPProvider(account AccountConfig, secrets AccountSecrets) *IMAPProvide
 	}
 }
 
-// UpdateAccountConfig 在账号展示名、侧栏标签或标识色修改后同步刷新 Provider 内持有的配置，避免后续同步写回旧标签。
+func (p *IMAPProvider) accountConfig() AccountConfig {
+	p.cfgMu.RLock()
+	cfg := p.account
+	p.cfgMu.RUnlock()
+	return cfg
+}
+
+// UpdateAccountConfig 在邮箱名称、发件人名称或标识色修改后同步刷新 Provider 内持有的配置，
+// 使用独立轻量锁 cfgMu，绝不与正在进行网络同步的 poolMu 互斥或形成死锁。
 func (p *IMAPProvider) UpdateAccountConfig(cfg AccountConfig) {
 	ApplyPreset(&cfg)
-	p.poolMu.Lock()
+	p.cfgMu.Lock()
 	p.account = cfg
-	p.poolMu.Unlock()
+	p.cfgMu.Unlock()
 }
 
 // Close 主动关闭并释放长连接（移除账号或退出应用时调用）。
@@ -265,21 +274,37 @@ func (p *IMAPProvider) listFoldersLocked(c *imapclient.Client, forceRefresh bool
 		copy(out, p.cachedFolders)
 		return out, nil
 	}
-	mailboxes, err := c.List("", "*", nil).Collect()
+	var listOpts *imap.ListOptions
+	if caps := c.Caps(); caps.Has(imap.CapListStatus) || caps.Has(imap.CapIMAP4rev2) {
+		listOpts = &imap.ListOptions{
+			ReturnStatus: &imap.StatusOptions{NumUnseen: true},
+		}
+	}
+	mailboxes, err := c.List("", "*", listOpts).Collect()
+	if err != nil && listOpts != nil {
+		// 部分邮件服务器对 LIST-STATUS 兼容不佳时，优雅回退标准 LIST
+		mailboxes, err = c.List("", "*", nil).Collect()
+	}
 	if err != nil {
 		return nil, fmt.Errorf("拉取邮箱文件夹失败: %w", err)
 	}
+	acct := p.accountConfig()
 	folders := make([]Folder, 0, len(mailboxes))
 	for _, mb := range mailboxes {
 		if slices.Contains(mb.Attrs, imap.MailboxAttrNoSelect) {
 			continue
 		}
 		role, displayName := classifyIMAPMailbox(mb)
+		unread := 0
+		if mb.Status != nil && mb.Status.NumUnseen != nil {
+			unread = int(*mb.Status.NumUnseen)
+		}
 		folders = append(folders, Folder{
 			ID:        mb.Mailbox,
-			AccountID: p.account.ID,
+			AccountID: acct.ID,
 			Name:      displayName,
 			Role:      role,
+			Unread:    unread,
 			ColorHex:  AvatarColorFor(displayName),
 		})
 	}
@@ -554,15 +579,16 @@ func (p *IMAPProvider) convertIMAPMessage(buf *imapclient.FetchMessageBuffer, se
 	unread := !slices.Contains(buf.Flags, imap.FlagSeen)
 	starred := slices.Contains(buf.Flags, imap.FlagFlagged) || role == RoleStarred
 
+	acct := p.accountConfig()
 	msg := Message{
-		ID:              p.account.ID + ":" + box + ":" + uidStr,
+		ID:              acct.ID + ":" + box + ":" + uidStr,
 		RemoteID:        box + "\x00" + uidStr,
 		ThreadID:        msgID,
 		MessageID:       msgID,
-		AccountID:       p.account.ID,
-		AccountLabel:    p.account.Label,
-		AccountColorHex: p.account.ColorHex,
-		Provider:        p.account.Provider,
+		AccountID:       acct.ID,
+		AccountLabel:    acct.Label,
+		AccountColorHex: acct.ColorHex,
+		Provider:        acct.Provider,
 		FromName:        fromName,
 		FromEmail:       fromEmail,
 		To:              toList,
@@ -931,7 +957,8 @@ func (p *IMAPProvider) Untrash(ctx context.Context, remoteID string) error {
 }
 
 func (p *IMAPProvider) Send(ctx context.Context, req SendRequest) (*Message, error) {
-	rawMsg := BuildRFC2822Message(p.account.DisplayName, p.account.Email, req)
+	acct := p.accountConfig()
+	rawMsg := BuildRFC2822Message(acct.DisplayName, acct.Email, req)
 
 	recipients := make([]string, 0, len(req.To)+len(req.Cc))
 	for _, r := range append(append([]string{}, req.To...), req.Cc...) {
@@ -944,21 +971,21 @@ func (p *IMAPProvider) Send(ctx context.Context, req SendRequest) (*Message, err
 		return nil, errors.New("收件人邮箱不能为空")
 	}
 
-	user := strings.TrimSpace(p.account.Username)
+	user := strings.TrimSpace(acct.Username)
 	if user == "" {
-		user = p.account.Email
+		user = acct.Email
 	}
-	auth := smtp.PlainAuth("", user, p.cleanPassword(), p.account.SMTPHost)
-	tlsCfg := &tls.Config{ServerName: p.account.SMTPHost, MinVersion: tls.VersionTLS12}
+	auth := smtp.PlainAuth("", user, p.cleanPassword(), acct.SMTPHost)
+	tlsCfg := &tls.Config{ServerName: acct.SMTPHost, MinVersion: tls.VersionTLS12}
 
 	var client *smtp.Client
 	var err error
-	if strings.EqualFold(p.account.SMTPTLS, "starttls") || p.account.SMTPPort == 587 {
-		conn, derr := dialTCPWithProxy(ctx, p.account.SMTPHost, p.account.SMTPPort)
+	if strings.EqualFold(acct.SMTPTLS, "starttls") || acct.SMTPPort == 587 {
+		conn, derr := dialTCPWithProxy(ctx, acct.SMTPHost, acct.SMTPPort)
 		if derr != nil {
-			return nil, fmt.Errorf("连接 SMTP %s:%d 失败: %w", p.account.SMTPHost, p.account.SMTPPort, derr)
+			return nil, fmt.Errorf("连接 SMTP %s:%d 失败: %w", acct.SMTPHost, acct.SMTPPort, derr)
 		}
-		client, err = smtp.NewClient(conn, p.account.SMTPHost)
+		client, err = smtp.NewClient(conn, acct.SMTPHost)
 		if err != nil {
 			_ = conn.Close()
 			return nil, err
@@ -968,11 +995,11 @@ func (p *IMAPProvider) Send(ctx context.Context, req SendRequest) (*Message, err
 			return nil, fmt.Errorf("SMTP STARTTLS 握手失败: %w", err)
 		}
 	} else {
-		conn, derr := dialTLSWithProxy(ctx, p.account.SMTPHost, p.account.SMTPPort, tlsCfg)
+		conn, derr := dialTLSWithProxy(ctx, acct.SMTPHost, acct.SMTPPort, tlsCfg)
 		if derr != nil {
-			return nil, fmt.Errorf("连接 SMTPS %s:%d 失败: %w", p.account.SMTPHost, p.account.SMTPPort, derr)
+			return nil, fmt.Errorf("连接 SMTPS %s:%d 失败: %w", acct.SMTPHost, acct.SMTPPort, derr)
 		}
-		client, err = smtp.NewClient(conn, p.account.SMTPHost)
+		client, err = smtp.NewClient(conn, acct.SMTPHost)
 		if err != nil {
 			_ = conn.Close()
 			return nil, err
@@ -983,7 +1010,7 @@ func (p *IMAPProvider) Send(ctx context.Context, req SendRequest) (*Message, err
 	if err = client.Auth(auth); err != nil {
 		return nil, fmt.Errorf("SMTP 认证失败（请检查应用专用密码/授权码）: %w", err)
 	}
-	if err = client.Mail(p.account.Email); err != nil {
+	if err = client.Mail(acct.Email); err != nil {
 		return nil, err
 	}
 	for _, rcpt := range recipients {
@@ -1006,14 +1033,14 @@ func (p *IMAPProvider) Send(ctx context.Context, req SendRequest) (*Message, err
 
 	remoteID := fmt.Sprintf("Sent\x00smtp-%d", time.Now().UnixNano())
 	msg := &Message{
-		ID:              p.account.ID + ":" + remoteID,
+		ID:              acct.ID + ":" + remoteID,
 		RemoteID:        remoteID,
-		AccountID:       p.account.ID,
-		AccountLabel:    p.account.Label,
-		AccountColorHex: p.account.ColorHex,
-		Provider:        p.account.Provider,
+		AccountID:       acct.ID,
+		AccountLabel:    acct.Label,
+		AccountColorHex: acct.ColorHex,
+		Provider:        acct.Provider,
 		FromName:        "我 → " + strings.Join(req.To, ", "),
-		FromEmail:       p.account.Email,
+		FromEmail:       acct.Email,
 		To:              req.To,
 		Cc:              req.Cc,
 		Subject:         req.Subject,
@@ -1021,24 +1048,25 @@ func (p *IMAPProvider) Send(ctx context.Context, req SendRequest) (*Message, err
 		BodyText:        req.BodyText,
 		Date:            time.Now(),
 		FolderRole:      RoleSent,
-		AvatarText:      AvatarInitials(p.account.DisplayName, p.account.Email),
-		AvatarColorHex:  p.account.ColorHex,
+		AvatarText:      AvatarInitials(acct.DisplayName, acct.Email),
+		AvatarColorHex:  acct.ColorHex,
 	}
 	msg.AISummaryPoints, msg.QuickReplies = BuildLocalSummary(msg)
 	return msg, nil
 }
 
 func (p *IMAPProvider) SaveDraft(_ context.Context, req SendRequest) (*Message, error) {
+	acct := p.accountConfig()
 	remoteID := fmt.Sprintf("Drafts\x00draft-%d", time.Now().UnixNano())
 	msg := &Message{
-		ID:              p.account.ID + ":" + remoteID,
+		ID:              acct.ID + ":" + remoteID,
 		RemoteID:        remoteID,
-		AccountID:       p.account.ID,
-		AccountLabel:    p.account.Label,
-		AccountColorHex: p.account.ColorHex,
-		Provider:        p.account.Provider,
+		AccountID:       acct.ID,
+		AccountLabel:    acct.Label,
+		AccountColorHex: acct.ColorHex,
+		Provider:        acct.Provider,
 		FromName:        "草稿 · " + strings.Join(req.To, ", "),
-		FromEmail:       p.account.Email,
+		FromEmail:       acct.Email,
 		To:              req.To,
 		Cc:              req.Cc,
 		Subject:         "[草稿] " + req.Subject,

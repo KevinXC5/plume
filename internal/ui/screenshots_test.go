@@ -101,10 +101,7 @@ func TestGenerateDemoScreenshots(t *testing.T) {
 		m.metaExpanded.Set(true)
 		m.aiSummaries.Set(map[string]ai.SummaryResult{
 			"demo:craft": {
-				Points: []string{
-					"Craft 3.0 正式面向 macOS 与移动端推送，核心推出「合集视图」用于结构化组织文档与项目资料。",
-					"重构跨区块实时协作引擎，并新增收藏页面与一键样式主题，提升长周期知识沉淀效率。",
-				},
+				Summary: "Craft 3.0 现已面向 macOS 与移动端正式推送，核心推出 **合集视图**，可将分散的文档与项目资料自动组织为结构化表格或画廊。\n\n同时重构了跨区块实时协作引擎，并新增收藏页面与一键样式主题，提升团队日常记录与知识沉淀效率。",
 				Replies: []string{
 					"合集视图很实用，已经升级体验！",
 					"请问什么时候支持本地 Markdown 双向同步？",

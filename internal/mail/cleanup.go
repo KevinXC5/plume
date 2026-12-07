@@ -214,7 +214,11 @@ func EstimateMessageBytes(msg Message) (total int64, attachBytes int64) {
 			attachBytes += att.Size
 		}
 	}
-	bodyBytes := int64(len(msg.BodyText)) + int64(len(msg.BodyHTML))
+	htmlBytes := int64(len(msg.BodyHTML))
+	if msg.BodyHTMLBytes > len(msg.BodyHTML) {
+		htmlBytes = int64(msg.BodyHTMLBytes)
+	}
+	bodyBytes := int64(len(msg.BodyText)) + htmlBytes
 	total = defaultMessageHeaderBytes + bodyBytes + attachBytes
 	if total < defaultMessageHeaderBytes {
 		total = defaultMessageHeaderBytes

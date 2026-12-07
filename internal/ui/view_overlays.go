@@ -147,7 +147,7 @@ func renderOverlays(m *MailModel) {
 		},
 	})
 	renderUpdateFloatingCard(m)
-	renderArcToastViewport()
+	renderArcToastViewport(m)
 }
 
 // renderAdaptiveDialog 随主窗口动态缩放的大弹窗容器（四周仅保留精致边距，适配任意窗口尺寸与全屏模式）。
@@ -161,8 +161,8 @@ func renderAdaptiveDialog(open *myui.Signal[bool], padY, padX float32, fn func(p
 		panel.Style(
 			s.Width(s.Fill),
 			s.Height(s.Fill),
-			s.MaxWidth(1480),
-			s.MaxHeight(960),
+			s.MaxWidth(1860),
+			s.MaxHeight(1120),
 			s.Padding(0),
 			s.Radius(16),
 			s.Background(colCardBg),
@@ -333,55 +333,29 @@ func renderComposeDialog(m *MailModel) {
 				})
 			})
 
-			// 右：羽色渐变发送主按钮 + 关闭
+			// 右：Arc 单色高对比动态状态「发送」胶囊按钮（发送 -> 发送中 -> 已发送 / 发送失败）+ 关闭
 			myui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-				myui.Row().Style(
-					s.Height(30),
-					s.Padding(0, 14),
-					s.Radius(8),
-					s.Gap(6),
-					centerBoth,
-					s.Cursor(s.CursorPointer),
-					s.BorderWidth(1),
-					s.BorderColor(colComposeBorder),
-					myui.GradientFill(myui.LinearGradient{
-						Angle: 132,
-						Oklab: true,
-						Stops: []myui.GradientStop{
-							{Color: colComposeBgStart, At: 0},
-							{Color: colComposeBgEnd, At: 1},
-						},
-					}),
-					s.Shadow(
-						s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: colComposeInnerHi, Inset: true},
-						s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colComposeShadow},
-					),
-					s.Hover(
-						s.BorderColor(colComposeBorderHover),
-						myui.GradientFill(myui.LinearGradient{
-							Angle: 132,
-							Oklab: true,
-							Stops: []myui.GradientStop{
-								{Color: colComposeHoverStart, At: 0},
-								{Color: colComposeHoverEnd, At: 1},
-							},
-						}),
-					),
-					s.Pressed(s.Scale(0.96)),
-					myui.Animate(trTactile),
-				).Tooltip("发送邮件 (⌘Enter)").OnClick(func() {
-					m.SendComposedEmail(false)
-				}).Children(func() {
-					myui.Icon(icoSend).Style(s.Width(13), s.Height(13), s.TextColor(colComposeFg))
-					myui.Text(func() string {
-						if m.composeSending.Get() {
-							return "发送中…"
-						}
+				renderArcActionButton(ArcActionButtonSpec{
+					State:    m.composeSendState,
+					Variant:  ArcBtnPrimary,
+					Height:   31,
+					PaddingX: 15,
+					FontSize: 12.5,
+					IconSize: 13.5,
+					IdleIcon: icoSend,
+					IdleLabelFn: func() string {
 						if m.confirmSendPending.Get() {
 							return "确认发送"
 						}
 						return "发送"
-					}).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colComposeFg))
+					},
+					PendingLabel: "发送中…",
+					SuccessLabel: "已发送",
+					ErrorLabel:   "发送失败",
+					Tooltip:      "发送邮件 (⌘Enter)",
+					OnClick: func() {
+						m.SendComposedEmail(false)
+					},
 				})
 
 				myui.Row().Style(
@@ -940,12 +914,12 @@ func classifyContactHistoryRelation(item mail.Message, contactEmail string) (lab
 // renderManageAccountsDialog 随主窗口自适应的双栏主从式「邮箱账号」管理大弹窗：
 // 左栏为已添加邮箱列表 + 底部 `+` / `-` 增删栏；右栏按选中态无缝切换「编辑已有账号」或「添加新账号」。
 func renderManageAccountsDialog(m *MailModel) {
-	renderAdaptiveDialog(m.manageAccountsOpen, 64, 96, func(panel myui.Element) {
+	renderAdaptiveDialog(m.manageAccountsOpen, 36, 52, func(panel myui.Element) {
 
 		myui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 			// 左栏：已添加邮箱账号列表 + 底部 `+` / `-` 操作条
 			myui.Column().Style(
-				s.Width(252),
+				s.Width(276),
 				s.Height(s.Fill),
 				s.NoShrink(true),
 				s.Background(colSidebarBg),
@@ -1023,7 +997,7 @@ func renderManageAccountsDialog(m *MailModel) {
 												s.SingleLine(true),
 											)
 											if ac.IsDefault {
-												myui.Text("默认").Style(s.FontSize(10.5), s.TextColor(colAccentBlue), s.NoShrink(true))
+												myui.Text("默认").Style(s.FontSize(10.5), s.FontWeight(s.Medium), s.TextColor(colTextSecondary), s.NoShrink(true))
 											}
 										})
 										myui.Text(ac.Email).Style(
@@ -1056,8 +1030,8 @@ func renderManageAccountsDialog(m *MailModel) {
 								s.BorderWidth(1),
 								s.BorderColor(colSelBorder),
 							).Children(func() {
-								myui.Icon(icoPlus).Style(s.Width(13), s.Height(13), s.TextColor(colAccentBlue))
-								myui.Text("新邮箱账号").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colAccentBlue))
+								myui.Icon(icoPlus).Style(s.Width(13), s.Height(13), s.TextColor(colArcSelFg))
+								myui.Text("新邮箱账号").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colArcSelFg))
 							})
 						})
 					})
@@ -1128,7 +1102,7 @@ func renderManageAccountsDialog(m *MailModel) {
 						s.Cursor(s.CursorPointer),
 						s.Hover(s.Background(colSubtleBg)), myui.Animate(trTactile),
 					).OnClick(func() {
-						m.manageAccountsOpen.Set(false)
+						m.CloseManageAccounts()
 					}).Children(func() {
 						myui.Icon(icoClose).Style(s.Width(14), s.Height(14), s.TextColor(colTextMuted))
 					})
@@ -1192,11 +1166,17 @@ func renderEditAccountPane(m *MailModel) {
 
 			myui.Row().Style(
 				styleSecondaryBtn,
-				s.Height(28), s.Padding(0, 10), s.Radius(7), s.NoShrink(true), centerBoth, s.Gap(5),
+				s.Height(28), s.Padding(0, 11), s.Radius(999), s.NoShrink(true), centerBoth, s.Gap(5),
 				s.Cursor(s.CursorPointer),
+				s.Background(func() s.Color {
+					if m.imapIsDefault.Get() {
+						return colAccentSoft
+					}
+					return colCardBg
+				}),
 				s.BorderColor(func() s.Color {
 					if m.imapIsDefault.Get() {
-						return colAccentBlue
+						return colArcSelBorder
 					}
 					return colBorder
 				}),
@@ -1204,7 +1184,7 @@ func renderEditAccountPane(m *MailModel) {
 				m.imapIsDefault.Set(!m.imapIsDefault.Peek())
 			}).Children(func() {
 				myui.Show(m.imapIsDefault, func() {
-					myui.Icon(icoCheck).Style(s.Width(12), s.Height(12), s.TextColor(colAccentBlue))
+					myui.Icon(icoCheck).Style(s.Width(12), s.Height(12), s.TextColor(colArcSelFg))
 				})
 				myui.Text(func() string {
 					if m.imapIsDefault.Get() {
@@ -1213,7 +1193,7 @@ func renderEditAccountPane(m *MailModel) {
 					return "设为默认发件"
 				}).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(func() s.Color {
 					if m.imapIsDefault.Get() {
-						return colAccentBlue
+						return colArcSelFg
 					}
 					return colTextSecondary
 				}))
@@ -1222,8 +1202,8 @@ func renderEditAccountPane(m *MailModel) {
 
 		// 基本信息
 		myui.Row().Style(s.Width(s.Fill), s.Gap(14)).Children(func() {
+			renderLabeledInput("邮箱名称", "例如：公司邮箱 / Gmail", m.imapLabel, false)
 			renderLabeledInput("发件人名称", "例如：Alex", m.imapDisplayName, false)
-			renderLabeledInput("侧栏标签", "例如：Gmail / 工作", m.imapLabel, false)
 		})
 
 		// 标识颜色选择器
@@ -1279,39 +1259,36 @@ func renderEditAccountPane(m *MailModel) {
 
 		// 底部按钮
 		myui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(10), s.Padding(4, 0, 0, 0)).Children(func() {
-			myui.Row().Style(
-				styleSecondaryBtn, s.Height(36), s.Padding(0, 16), s.Radius(9), centerBoth, s.Cursor(s.CursorPointer),
-			).OnClick(func() {
-				m.TestManagedAccount()
-			}).Children(func() {
-				myui.Text(func() string {
-					if m.imapTesting.Get() {
-						return "测试中…"
-					}
-					return "测试连接"
-				}).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+			renderArcActionButton(ArcActionButtonSpec{
+				State:        m.imapTestState,
+				Variant:      ArcBtnSecondary,
+				Height:       35,
+				PaddingX:     16,
+				FontSize:     13,
+				IconSize:     13.5,
+				IdleLabel:    "测试连接",
+				PendingLabel: "测试中…",
+				SuccessLabel: "连接成功",
+				ErrorLabel:   "连接失败",
+				OnClick: func() {
+					m.TestManagedAccount()
+				},
 			})
 
-			myui.Row().Style(
-				s.Height(36), s.Padding(0, 20), s.Radius(9), s.Gap(6), centerBoth,
-				s.Cursor(s.CursorPointer),
-				s.Background(colPrimaryBtnBg),
-				s.Shadow(
-					s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: colPrimaryBtnInner, Inset: true},
-					s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colPrimaryBtnShadow},
-				),
-				s.Hover(s.Background(colPrimaryBtnHover)),
-				s.Pressed(s.Scale(0.96)),
-				myui.Animate(trTactile),
-			).OnClick(func() {
-				m.SaveManagedAccount()
-			}).Children(func() {
-				myui.Text(func() string {
-					if m.imapBusy.Get() {
-						return "保存中…"
-					}
-					return "保存修改"
-				}).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(colPrimaryBtnFg))
+			renderArcActionButton(ArcActionButtonSpec{
+				State:        m.imapSaveState,
+				Variant:      ArcBtnPrimary,
+				Height:       35,
+				PaddingX:     20,
+				FontSize:     13,
+				IconSize:     13.5,
+				IdleLabel:    "保存修改",
+				PendingLabel: "保存中…",
+				SuccessLabel: "已保存",
+				ErrorLabel:   "保存失败",
+				OnClick: func() {
+					m.SaveManagedAccount()
+				},
 			})
 		})
 	})
@@ -1440,14 +1417,16 @@ func renderAddProviderForm(m *MailModel, preset mail.ProviderPreset) {
 				).OnClick(func() {
 					go func() { _ = mygo.Shell.OpenExternal(helpURL) }()
 				}).Children(func() {
-					myui.Icon(icoGlobe).Style(s.Width(12), s.Height(12), s.TextColor(colAccentBlue))
-					myui.Text("获取授权码").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colAccentBlue))
+					myui.Icon(icoGlobe).Style(s.Width(12), s.Height(12), s.TextColor(colTextSecondary))
+					myui.Text("获取授权码").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
 				})
 			}
 		})
 
+		renderLabeledInput("邮箱地址", emailPlaceholder, m.imapEmail, false)
+
 		myui.Row().Style(s.Width(s.Fill), s.Gap(14)).Children(func() {
-			renderLabeledInput("邮箱地址", emailPlaceholder, m.imapEmail, false)
+			renderLabeledInput("邮箱名称", "例如：公司邮箱 / Gmail", m.imapLabel, false)
 			renderLabeledInput("发件人名称", "例如：Alex", m.imapDisplayName, false)
 		})
 
@@ -1468,27 +1447,21 @@ func renderAddProviderForm(m *MailModel, preset mail.ProviderPreset) {
 		renderAccountStatusBanner(m)
 
 		myui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Padding(4, 0, 0, 0)).Children(func() {
-			myui.Row().Style(
-				s.Height(36), s.Padding(0, 20), s.Radius(9), s.Gap(7), centerBoth,
-				s.Cursor(s.CursorPointer),
-				s.Background(colPrimaryBtnBg),
-				s.Shadow(
-					s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: colPrimaryBtnInner, Inset: true},
-					s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colPrimaryBtnShadow},
-				),
-				s.Hover(s.Background(colPrimaryBtnHover)),
-				s.Pressed(s.Scale(0.96)),
-				myui.Animate(trTactile),
-			).OnClick(func() {
-				m.SubmitIMAPAccount()
-			}).Children(func() {
-				myui.Icon(icoServer).Style(s.Width(13.5), s.Height(13.5), s.TextColor(colPrimaryBtnFg))
-				myui.Text(func() string {
-					if m.imapBusy.Get() {
-						return "正在连接并同步…"
-					}
-					return "验证并添加"
-				}).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(colPrimaryBtnFg))
+			renderArcActionButton(ArcActionButtonSpec{
+				State:        m.imapAddState,
+				Variant:      ArcBtnPrimary,
+				Height:       36,
+				PaddingX:     20,
+				FontSize:     13,
+				IconSize:     13.5,
+				IdleIcon:     icoServer,
+				IdleLabel:    "验证并添加",
+				PendingLabel: "正在验证…",
+				SuccessLabel: "添加成功",
+				ErrorLabel:   "连接失败",
+				OnClick: func() {
+					m.SubmitIMAPAccount()
+				},
 			})
 		})
 	})
@@ -1540,14 +1513,14 @@ func renderFixedWidthInput(label string, width float32, sig *myui.Signal[string]
 	})
 }
 
-// renderSettingsDialog 随主窗口自适应的左右分栏专业设置中心：左栏 6 个分类导航，右栏承载对应偏好与配置。
+// renderSettingsDialog 随主窗口自适应的左右分栏专业设置中心：宽敞大气的大屏自适应比例。
 func renderSettingsDialog(m *MailModel) {
-	renderAdaptiveDialog(m.settingsOpen, 64, 96, func(panel myui.Element) {
+	renderAdaptiveDialog(m.settingsOpen, 36, 52, func(panel myui.Element) {
 
 		myui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-			// 左栏：6 个设置分类导航
+			// 左栏：设置分类导航
 			myui.Column().Style(
-				s.Width(212),
+				s.Width(228),
 				s.Height(s.Fill),
 				s.NoShrink(true),
 				s.Background(colSidebarBg),
@@ -1572,7 +1545,7 @@ func renderSettingsDialog(m *MailModel) {
 					renderSettingsNavItem(m, "ai", "AI 助手", icoSparkles)
 					renderSettingsNavItem(m, "accounts", "邮箱账号", icoMail)
 					renderSettingsNavItem(m, "storage", "存储与清理", icoArchive)
-					renderSettingsNavItem(m, "updates", "软件更新", icoRefresh)
+					renderSettingsNavItem(m, "about", "关于", icoInfo)
 				})
 			})
 
@@ -1599,8 +1572,8 @@ func renderSettingsDialog(m *MailModel) {
 							return "邮箱账号"
 						case "storage":
 							return "存储与清理"
-						case "updates":
-							return "软件更新"
+						case "about", "updates":
+							return "关于"
 						default:
 							return "通用与外观"
 						}
@@ -1634,7 +1607,7 @@ func renderSettingsDialog(m *MailModel) {
 							renderSettingsAccountsTab(m)
 						case "storage":
 							renderSettingsStorageTab(m)
-						case "updates":
+						case "about", "updates":
 							myui.Column().Style(s.Width(s.Fill), s.Padding(22, 24), s.Gap(16)).Children(func() {
 								renderUpdateSettingsSection(m)
 							})
@@ -1650,7 +1623,18 @@ func renderSettingsDialog(m *MailModel) {
 
 func renderSettingsNavItem(m *MailModel, tabID, label string, icon *myui.SVG) {
 	isActive := myui.NewMemo(func() bool {
-		return m.settingsTab.Get() == tabID
+		cur := m.settingsTab.Get()
+		if tabID == "about" && cur == "updates" {
+			return true
+		}
+		return cur == tabID
+	})
+	showAboutDot := myui.NewMemo(func() bool {
+		if tabID != "about" {
+			return false
+		}
+		return m.updateInstalledSig.Get() || m.updateAvailableSig.Get() != "" ||
+			(m.updateResultSig.Get() != nil && m.updateResultSig.Get().HasUpdate)
 	})
 	myui.Row().Style(
 		s.Width(s.Fill),
@@ -1658,7 +1642,7 @@ func renderSettingsNavItem(m *MailModel, tabID, label string, icon *myui.SVG) {
 		s.Padding(0, 12),
 		s.Radius(9),
 		s.Align(s.Center),
-		s.Gap(9),
+		s.Justify(s.SpaceBetween),
 		s.Cursor(s.CursorPointer),
 		s.Background(func() s.Color {
 			if isActive.Get() {
@@ -1687,25 +1671,38 @@ func renderSettingsNavItem(m *MailModel, tabID, label string, icon *myui.SVG) {
 			m.RefreshLocalStorageStats()
 		}
 	}).Children(func() {
-		myui.Icon(icon).Style(
-			s.Width(14.5), s.Height(14.5),
-			s.TextColor(func() s.Color {
-				if isActive.Get() {
-					return colAccentBlue
-				}
-				return colTextSecondary
-			}),
-		)
-		myui.Text(label).Style(
-			s.FontSize(13),
-			s.FontWeight(func() s.Weight {
-				if isActive.Get() {
-					return s.Medium
-				}
-				return s.Regular
-			}),
-			s.TextColor(colTextPrimary),
-		)
+		myui.Row().Style(s.Align(s.Center), s.Gap(9)).Children(func() {
+			myui.Icon(icon).Style(
+				s.Width(14.5), s.Height(14.5),
+				s.TextColor(func() s.Color {
+					if isActive.Get() {
+						return colTextPrimary
+					}
+					return colTextSecondary
+				}),
+			)
+			myui.Text(label).Style(
+				s.FontSize(13),
+				s.FontWeight(func() s.Weight {
+					if isActive.Get() {
+						return s.Medium
+					}
+					return s.Regular
+				}),
+				s.TextColor(colTextPrimary),
+			)
+		})
+		myui.Show(showAboutDot, func() {
+			myui.Box().Style(
+				s.Width(7), s.Height(7), s.Radius(4),
+				s.Background(func() s.Color {
+					if m.updateInstalledSig.Get() {
+						return colAccentGreen
+					}
+					return colArcControlOn
+				}),
+			)
+		})
 	})
 }
 
@@ -1743,38 +1740,7 @@ func renderSettingsRow(title, desc string, control func()) {
 }
 
 func renderSettingsToggle(checked *myui.Signal[bool], onChange func(bool)) {
-	myui.Row().Style(
-		s.Width(38),
-		s.Height(22),
-		s.Padding(3),
-		s.Radius(11),
-		s.Align(s.Center),
-		s.Cursor(s.CursorPointer),
-		s.Background(func() s.Color {
-			if checked.Get() {
-				return colPrimaryBtnBg
-			}
-			return colBorderStrong
-		}),
-		myui.Animate(trTactile),
-	).OnClick(func() {
-		onChange(!checked.Peek())
-	}).Children(func() {
-		myui.Box().Style(
-			s.Width(16),
-			s.Height(16),
-			s.Radius(8),
-			s.Background(s.Hex("#FFFFFF")),
-			s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: s.RGBA(0, 0, 0, 0.18)}),
-			s.X(func() float32 {
-				if checked.Get() {
-					return 16
-				}
-				return 0
-			}),
-			myui.Animate(trTactile),
-		)
-	})
+	renderArcSwitch(checked, onChange)
 }
 
 func renderSettingsSegmentOption(label string, active func() bool, onClick func()) {
@@ -1946,13 +1912,18 @@ func renderSettingsComposeTab(m *MailModel) {
 						s.TextColor(colTextPrimary),
 					)
 				myui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
-					myui.Row().Style(
-						styleSecondaryBtn, s.Height(32), s.Padding(0, 14), s.Radius(8), centerBoth,
-						s.Cursor(s.CursorPointer),
-					).OnClick(func() {
-						m.SaveSignature()
-					}).Children(func() {
-						myui.Text("保存签名").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+					renderArcActionButton(ArcActionButtonSpec{
+						State:        m.sigSaveState,
+						Variant:      ArcBtnPrimary,
+						Height:       33,
+						PaddingX:     16,
+						FontSize:     12.5,
+						IconSize:     13,
+						IdleLabel:    "保存签名",
+						SuccessLabel: "已保存",
+						OnClick: func() {
+							m.SaveSignature()
+						},
 					})
 				})
 			})
@@ -2012,7 +1983,7 @@ func renderSettingsAITab(m *MailModel) {
 								go func() { _ = mygo.Shell.OpenExternal(u) }()
 							}
 						}).Children(func() {
-							myui.Icon(icoGlobe).Style(s.Width(11.5), s.Height(11.5), s.TextColor(colAccentIndigo))
+							myui.Icon(icoGlobe).Style(s.Width(11.5), s.Height(11.5), s.TextColor(colTextSecondary))
 							myui.Text("获取 API Key").Style(s.FontSize(11.5), s.TextColor(colTextSecondary))
 						})
 					})
@@ -2031,47 +2002,8 @@ func renderSettingsAITab(m *MailModel) {
 			myui.Row().Style(s.Width(s.Fill), s.Gap(7), s.Wrap(true)).Children(func() {
 				for _, preset := range ai.AllPresets {
 					p := preset
-					isSel := myui.NewMemo(func() bool { return m.aiProvider.Get() == p.ID })
-					myui.Row().Style(
-						s.Height(30),
-						s.Padding(0, 12),
-						s.Radius(999),
-						centerBoth,
-						s.Cursor(s.CursorPointer),
-						s.Background(func() s.Color {
-							if isSel.Get() {
-								return colAccentSoft
-							}
-							return colCardBg
-						}),
-						s.BorderWidth(1),
-						s.BorderColor(func() s.Color {
-							if isSel.Get() {
-								return colAccentIndigo
-							}
-							return colBorder
-						}),
-						s.Hover(s.Background(colSubtleBg)),
-						s.Pressed(s.Scale(0.97)),
-						myui.Animate(trTactile),
-					).OnClick(func() {
+					renderArcChip(p.Name, func() bool { return m.aiProvider.Get() == p.ID }, func() {
 						m.SelectAIProvider(p.ID)
-					}).Children(func() {
-						myui.Text(p.Name).Style(
-							s.FontSize(12.5),
-							s.FontWeight(func() s.Weight {
-								if isSel.Get() {
-									return s.Medium
-								}
-								return s.Regular
-							}),
-							s.TextColor(func() s.Color {
-								if isSel.Get() {
-									return colAccentIndigo
-								}
-								return colTextPrimary
-							}),
-						)
 					})
 				}
 			})
@@ -2155,19 +2087,21 @@ func renderSettingsAITab(m *MailModel) {
 							s.Background(colCardBg), s.BorderWidth(1), s.BorderColor(colBorder),
 							s.FontSize(13), s.TextColor(colTextPrimary),
 						)
-					myui.Row().Style(
-						styleSecondaryBtn, s.Height(35), s.Padding(0, 14), s.Radius(8), s.Gap(6), centerBoth,
-						s.NoShrink(true),
-					).OnClick(func() {
-						m.FetchAIModels()
-					}).Children(func() {
-						myui.Icon(icoRefresh).Style(s.Width(13), s.Height(13), s.TextColor(colAccentIndigo))
-						myui.Text(func() string {
-							if m.aiModelsLoading.Get() {
-								return "获取中…"
-							}
-							return "获取模型"
-						}).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+					renderArcActionButton(ArcActionButtonSpec{
+						State:        m.aiModelsState,
+						Variant:      ArcBtnSecondary,
+						Height:       35,
+						PaddingX:     15,
+						FontSize:     12.5,
+						IconSize:     13,
+						IdleIcon:     icoRefresh,
+						IdleLabel:    "获取模型",
+						PendingLabel: "获取中…",
+						SuccessLabel: "已获取",
+						ErrorLabel:   "获取失败",
+						OnClick: func() {
+							m.FetchAIModels()
+						},
 					})
 				})
 
@@ -2194,37 +2128,8 @@ func renderSettingsAITab(m *MailModel) {
 					myui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
 						myui.For(visibleModels, func(id string) string { return id }, func(modelID string) {
 							mid := modelID
-							isCur := myui.NewMemo(func() bool { return strings.TrimSpace(m.aiModel.Get()) == mid })
-							myui.Row().Style(
-								s.Height(26), s.Padding(0, 10), s.Radius(7), centerBoth,
-								s.Cursor(s.CursorPointer),
-								s.Background(func() s.Color {
-									if isCur.Get() {
-										return colAccentSoft
-									}
-									return colCardBg
-								}),
-								s.BorderWidth(1),
-								s.BorderColor(func() s.Color {
-									if isCur.Get() {
-										return colAccentIndigo
-									}
-									return colBorder
-								}),
-								s.Hover(s.Background(colNavHover)),
-								myui.Animate(trTactile),
-							).OnClick(func() {
+							renderArcChip(mid, func() bool { return strings.TrimSpace(m.aiModel.Get()) == mid }, func() {
 								m.aiModel.Set(mid)
-							}).Children(func() {
-								myui.Text(mid).Style(
-									s.FontSize(11.5),
-									s.TextColor(func() s.Color {
-										if isCur.Get() {
-											return colAccentIndigo
-										}
-										return colTextSecondary
-									}),
-								)
 							})
 						})
 					})
@@ -2298,45 +2203,49 @@ func renderSettingsAITab(m *MailModel) {
 		})
 		myui.Show(func() bool { return strings.TrimSpace(m.aiTestMsg.Get()) != "" }, func() {
 			myui.Row().Style(
-				s.Width(s.Fill), s.Padding(9, 12), s.Radius(8), s.Align(s.Center), s.Gap(6),
-				s.Background(colSuccessSoft), s.BorderWidth(1), s.BorderColor(colBorder),
+				s.Width(s.Fill), s.Padding(9, 12), s.Radius(10), s.Align(s.Center), s.Gap(6),
+				s.Background(colArcSuccessBg), s.BorderWidth(1), s.BorderColor(colArcSuccessBorder),
+				s.Enter(s.Opacity(0), s.Y(-4)),
+				s.Exit(s.Opacity(0), s.Y(-4)),
+				myui.Animate(trExpandPanel),
 			).Children(func() {
-				myui.Icon(icoCheck).Style(s.Width(13), s.Height(13), s.TextColor(colAccentGreen))
-				myui.Text(m.aiTestMsg).Style(s.FontSize(12), s.TextColor(colAccentGreen))
+				myui.Icon(icoCheck).Style(s.Width(13), s.Height(13), s.TextColor(colArcSuccessIcon))
+				myui.Text(m.aiTestMsg).Style(s.FontSize(12), s.TextColor(colArcSuccessFg))
 			})
 		})
 
-		// 5. 底部操作按钮
+		// 5. 底部操作按钮（Arc 状态过渡胶囊）
 		myui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(10)).Children(func() {
-			myui.Row().Style(
-				styleSecondaryBtn, s.Height(35), s.Padding(0, 16), s.Radius(9), centerBoth,
-				s.Cursor(s.CursorPointer),
-			).OnClick(func() {
-				m.TestAIConnection()
-			}).Children(func() {
-				myui.Text(func() string {
-					if m.aiTesting.Get() {
-						return "测试中…"
-					}
-					return "测试连接"
-				}).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+			renderArcActionButton(ArcActionButtonSpec{
+				State:        m.aiTestState,
+				Variant:      ArcBtnSecondary,
+				Height:       35,
+				PaddingX:     16,
+				FontSize:     13,
+				IconSize:     13.5,
+				IdleLabel:    "测试连接",
+				PendingLabel: "测试中…",
+				SuccessLabel: "连接成功",
+				ErrorLabel:   "连接失败",
+				OnClick: func() {
+					m.TestAIConnection()
+				},
 			})
 
-			myui.Row().Style(
-				s.Height(35), s.Padding(0, 18), s.Radius(9), centerBoth,
-				s.Cursor(s.CursorPointer),
-				s.Background(colPrimaryBtnBg),
-				s.Shadow(
-					s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: colPrimaryBtnInner, Inset: true},
-					s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colPrimaryBtnShadow},
-				),
-				s.Hover(s.Background(colPrimaryBtnHover)),
-				s.Pressed(s.Scale(0.96)),
-				myui.Animate(trTactile),
-			).OnClick(func() {
-				m.SaveAIConfig()
-			}).Children(func() {
-				myui.Text("保存配置").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(colPrimaryBtnFg))
+			renderArcActionButton(ArcActionButtonSpec{
+				State:        m.aiSaveState,
+				Variant:      ArcBtnPrimary,
+				Height:       35,
+				PaddingX:     18,
+				FontSize:     13,
+				IconSize:     13.5,
+				IdleLabel:    "保存配置",
+				PendingLabel: "保存中…",
+				SuccessLabel: "已保存",
+				ErrorLabel:   "保存失败",
+				OnClick: func() {
+					m.SaveAIConfig()
+				},
 			})
 		})
 	})
@@ -2381,10 +2290,18 @@ func renderSettingsStorageTab(m *MailModel) {
 						st := m.storageStats.Get()
 						return mail.FormatByteSize(st.CacheBytes)
 					}).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
-					myui.Row().Style(styleSecondaryBtn, s.Height(28), s.Padding(0, 12), centerBoth).OnClick(func() {
-						m.ClearLocalCacheNow()
-					}).Children(func() {
-						myui.Text("清空缓存").Style(s.FontSize(12), s.TextColor(colTextPrimary))
+					renderArcActionButton(ArcActionButtonSpec{
+						State:        m.cacheClearState,
+						Variant:      ArcBtnSecondary,
+						Height:       30,
+						PaddingX:     13,
+						FontSize:     12,
+						IconSize:     12.5,
+						IdleLabel:    "清空缓存",
+						SuccessLabel: "已清空",
+						OnClick: func() {
+							m.ClearLocalCacheNow()
+						},
 					})
 				})
 			})
@@ -2395,10 +2312,19 @@ func renderSettingsStorageTab(m *MailModel) {
 						st := m.storageStats.Get()
 						return mail.FormatByteSize(st.LogBytes)
 					}).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
-					myui.Row().Style(styleSecondaryBtn, s.Height(28), s.Padding(0, 12), centerBoth).OnClick(func() {
-						m.ClearLocalLogsNow()
-					}).Children(func() {
-						myui.Text("清理日志").Style(s.FontSize(12), s.TextColor(colTextPrimary))
+					renderArcActionButton(ArcActionButtonSpec{
+						State:        m.logClearState,
+						Variant:      ArcBtnSecondary,
+						Height:       30,
+						PaddingX:     13,
+						FontSize:     12,
+						IconSize:     12.5,
+						IdleLabel:    "清理日志",
+						SuccessLabel: "已清理",
+						ErrorLabel:   "清理失败",
+						OnClick: func() {
+							m.ClearLocalLogsNow()
+						},
 					})
 				})
 			})
@@ -2569,25 +2495,26 @@ func renderSettingsStorageTab(m *MailModel) {
 							).OnClick(func() {
 								m.ToggleCleanupSelect(msgID)
 							}).Children(func() {
-								// 勾选方框
+								// Arc 单色勾选方框（浅色炭黑底白勾 / 深色纯白底炭黑勾）
 								myui.Row().Style(
 									s.Width(16), s.Height(16), s.Radius(4), centerBoth, s.NoShrink(true),
 									s.Background(func() s.Color {
 										if isChecked.Get() {
-											return colPrimaryBtnBg
+											return colArcControlOn
 										}
 										return colMetaCardBg
 									}),
 									s.BorderWidth(1),
 									s.BorderColor(func() s.Color {
 										if isChecked.Get() {
-											return colPrimaryBtnBg
+											return colArcControlOn
 										}
 										return colBorderStrong
 									}),
+									myui.Animate(trTactile),
 								).Children(func() {
 									myui.Show(isChecked, func() {
-										myui.Icon(icoCheck).Style(s.Width(11), s.Height(11), s.TextColor(s.Hex("#FFFFFF")))
+										myui.Icon(icoCheck).Style(s.Width(11), s.Height(11), s.TextColor(colArcControlGlyph))
 									})
 								})
 
@@ -2633,25 +2560,33 @@ func renderSettingsStorageTab(m *MailModel) {
 				}).Style(s.FontSize(12), s.TextColor(colTextSecondary))
 
 				myui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-					myui.Row().Style(
-						styleSecondaryBtn, s.Height(33), s.Padding(0, 14), s.Radius(8), centerBoth,
-					).OnClick(func() {
-						m.ExecuteCleanup(false)
-					}).Children(func() {
-						myui.Text("移至废纸篓").Style(s.FontSize(12.5), s.TextColor(colTextPrimary))
+					renderArcActionButton(ArcActionButtonSpec{
+						State:        m.cleanupTrashState,
+						Variant:      ArcBtnSecondary,
+						Height:       33,
+						PaddingX:     15,
+						FontSize:     12.5,
+						IconSize:     13,
+						IdleLabel:    "移至废纸篓",
+						PendingLabel: "清理中…",
+						SuccessLabel: "已清理",
+						ErrorLabel:   "清理失败",
+						OnClick: func() {
+							m.ExecuteCleanup(false)
+						},
 					})
 
 					myui.Row().Style(
-						s.Height(33), s.Padding(0, 14), s.Radius(8), centerBoth, s.Gap(5),
+						s.Height(33), s.Padding(0, 15), s.Radius(999), centerBoth, s.Gap(5),
 						s.Cursor(s.CursorPointer),
 						s.Background(func() s.Color {
 							if m.cleanupConfirmPerm.Get() {
 								return colAccentRed
 							}
-							return colDangerSoft
+							return colArcErrorBg
 						}),
 						s.BorderWidth(1),
-						s.BorderColor(colAccentRed),
+						s.BorderColor(colArcErrorBorder),
 						s.Pressed(s.Scale(0.96)),
 						myui.Animate(trTactile),
 					).OnClick(func() {
@@ -2689,37 +2624,7 @@ func renderSettingsStorageTab(m *MailModel) {
 }
 
 func renderCleanupChip(label string, active func() bool, onClick func()) {
-	isSel := myui.NewMemo(active)
-	myui.Row().Style(
-		s.Height(28), s.Padding(0, 11), s.Radius(999), centerBoth,
-		s.Cursor(s.CursorPointer),
-		s.Background(func() s.Color {
-			if isSel.Get() {
-				return colAccentSoft
-			}
-			return colCardBg
-		}),
-		s.BorderWidth(1),
-		s.BorderColor(func() s.Color {
-			if isSel.Get() {
-				return colAccentIndigo
-			}
-			return colBorder
-		}),
-		s.Hover(s.Background(colNavHover)),
-		s.Pressed(s.Scale(0.97)),
-		myui.Animate(trTactile),
-	).OnClick(onClick).Children(func() {
-		myui.Text(label).Style(
-			s.FontSize(12),
-			s.TextColor(func() s.Color {
-				if isSel.Get() {
-					return colAccentIndigo
-				}
-				return colTextSecondary
-			}),
-		)
-	})
+	renderArcChip(label, active, onClick)
 }
 
 func renderSettingsAccountsTab(m *MailModel) {
@@ -2743,12 +2648,17 @@ func renderSettingsAccountsTab(m *MailModel) {
 								myui.Text(ac.Email).Style(s.FontSize(12), s.TextColor(colTextMuted))
 							})
 						})
-						myui.Row().Style(styleSecondaryBtn, s.Height(28), s.Padding(0, 12), centerBoth, s.Cursor(s.CursorPointer)).OnClick(func() {
-							m.settingsOpen.Set(false)
-							m.SelectManageAccount(id)
-							m.manageAccountsOpen.Set(true)
-						}).Children(func() {
-							myui.Text("编辑").Style(s.FontSize(12), s.TextColor(colTextPrimary))
+						renderArcActionButton(ArcActionButtonSpec{
+							Variant:   ArcBtnSecondary,
+							Height:    29,
+							PaddingX:  13,
+							FontSize:  12,
+							IdleLabel: "编辑",
+							OnClick: func() {
+								m.settingsOpen.Set(false)
+								m.SelectManageAccount(id)
+								m.manageAccountsOpen.Set(true)
+							},
 						})
 					})
 				})
@@ -2758,18 +2668,18 @@ func renderSettingsAccountsTab(m *MailModel) {
 		})
 
 		myui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Padding(4, 0, 0, 0)).Children(func() {
-			myui.Row().Style(
-				s.Height(34), s.Padding(0, 16), s.Radius(9), s.Gap(6), centerBoth,
-				s.Cursor(s.CursorPointer),
-				s.Background(colPrimaryBtnBg),
-				s.Hover(s.Background(colPrimaryBtnHover)),
-				myui.Animate(trTactile),
-			).OnClick(func() {
-				m.settingsOpen.Set(false)
-				m.OpenManageAccounts()
-			}).Children(func() {
-				myui.Icon(icoPlus).Style(s.Width(13), s.Height(13), s.TextColor(colPrimaryBtnFg))
-				myui.Text("管理与添加账号").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colPrimaryBtnFg))
+			renderArcActionButton(ArcActionButtonSpec{
+				Variant:   ArcBtnPrimary,
+				Height:    35,
+				PaddingX:  16,
+				FontSize:  12.5,
+				IconSize:  13.5,
+				IdleIcon:  icoPlus,
+				IdleLabel: "管理与添加账号",
+				OnClick: func() {
+					m.settingsOpen.Set(false)
+					m.OpenManageAccounts()
+				},
 			})
 		})
 	})
@@ -2848,11 +2758,16 @@ func renderCommandPalette(m *MailModel) {
 	})
 }
 
-func renderArcToastViewport() {
+func renderArcToastViewport(m *MailModel) {
 	myui.ToastViewportBase(func(v myui.Element) {
 		v.Style(
 			s.Position(s.Absolute),
-			s.Bottom(20),
+			s.Bottom(func() s.Length {
+				if m.updateFloatingCardMode() != updateBannerNone {
+					return s.Px(148)
+				}
+				return s.Px(20)
+			}),
 			s.Right(24),
 			s.Gap(8),
 			s.Align(s.End),

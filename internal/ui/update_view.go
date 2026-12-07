@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 
 	"github.com/egoist/mygo"
@@ -21,6 +22,72 @@ const (
 	updateBannerReady
 )
 
+// updateNoteSection 表示按版本号拆分后的单条更新日志卡片。
+type updateNoteSection struct {
+	Version string
+	Body    string
+}
+
+// parseUpdateNoteSections 将单版本或跨多版本的 Markdown 日志按「### x.y.z」拆分为独立版本卡片列表。
+func parseUpdateNoteSections(raw, fallbackVersion string) []updateNoteSection {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	var out []updateNoteSection
+	var curVer string
+	var curLines []string
+
+	flush := func() {
+		body := strings.TrimSpace(strings.Join(curLines, "\n"))
+		if curVer != "" && body != "" {
+			out = append(out, updateNoteSection{Version: curVer, Body: body})
+		}
+		curVer = ""
+		curLines = nil
+	}
+
+	for _, line := range strings.Split(strings.ReplaceAll(trimmed, "\r\n", "\n"), "\n") {
+		if rest, ok := strings.CutPrefix(line, "### "); ok {
+			if _, valid := parseThreePartVersion(rest); valid {
+				flush()
+				curVer = strings.TrimPrefix(strings.TrimSpace(rest), "v")
+				continue
+			}
+		}
+		if curVer == "" {
+			// 无多版本小标题，按单版本日志整体返回
+			ver := strings.TrimPrefix(strings.TrimSpace(fallbackVersion), "v")
+			return []updateNoteSection{{Version: ver, Body: trimmed}}
+		}
+		curLines = append(curLines, line)
+	}
+	flush()
+	if len(out) == 0 {
+		ver := strings.TrimPrefix(strings.TrimSpace(fallbackVersion), "v")
+		return []updateNoteSection{{Version: ver, Body: trimmed}}
+	}
+	return out
+}
+
+// updateFloatingCardMode 返回右下角悬浮更新卡片的展示模式；
+// 当用户已在「设置 → 关于」页面内查看更新时自动隐藏，避免重复显示。
+func (m *MailModel) updateFloatingCardMode() updateBannerMode {
+	if m.settingsOpen.Get() {
+		tab := m.settingsTab.Get()
+		if tab == "about" || tab == "updates" {
+			return updateBannerNone
+		}
+	}
+	if m.updateDownloadingSig.Get() && m.updateAvailableSig.Get() != "" {
+		return updateBannerDownloading
+	}
+	if m.updateInstalledSig.Get() && m.readyUpdateVersion() != "" {
+		return updateBannerReady
+	}
+	return updateBannerNone
+}
+
 // renderFeatherProgressBar 渲染带平滑阻尼宽度动画（trProgress）的 Plume 羽色极光进度条（零高负载空转动画）。
 func renderFeatherProgressBar(ratioFn func() float64, height float32) {
 	myui.Box().Style(
@@ -35,12 +102,12 @@ func renderFeatherProgressBar(ratioFn func() float64, height float32) {
 			s.Radius(99),
 			s.Width(func() s.Length {
 				r := ratioFn()
-				if r < 0 {
-					// 正在建立连接/握手阶段给出柔和起步占位，避免无限来回跑马灯消耗 CPU
-					return s.Percent(16)
+				if r <= 0 {
+					// 握手起步阶段保持极轻 3% 占位，避免真实字节到达时进度条向左回退
+					return s.Percent(3)
 				}
-				if r < 0.04 {
-					r = 0.04
+				if r < 0.03 {
+					r = 0.03
 				}
 				if r > 1 {
 					r = 1
@@ -51,8 +118,8 @@ func renderFeatherProgressBar(ratioFn func() float64, height float32) {
 				Angle: 90,
 				Oklab: true,
 				Stops: []myui.GradientStop{
-					{Color: colComposeBgStart, At: 0},
-					{Color: colComposeBgEnd, At: 1},
+					{Color: colArcControlOn, At: 0},
+					{Color: colArcControlOn, At: 1},
 				},
 			}),
 			myui.Animate(trProgress),
@@ -60,20 +127,11 @@ func renderFeatherProgressBar(ratioFn func() float64, height float32) {
 	})
 }
 
-// renderUpdateFloatingCard 在窗口右下角以 Arc UI 悬浮卡片形式展示后台签名增量更新进度或一键重启提示，
-// 彻底避免压迫左上角 macOS 红绿灯与三栏工作区布局。
+// renderUpdateFloatingCard 在窗口右下角以 Arc UI 悬浮卡片形式展示后台下载进度或简洁重启提示，
+// 避免遮挡左上角红绿灯与「关于」页面内容。
 func renderUpdateFloatingCard(m *MailModel) {
-	modeFn := func() updateBannerMode {
-		if m.updateDownloadingSig.Get() && m.updateAvailableSig.Get() != "" {
-			return updateBannerDownloading
-		}
-		if m.updateInstalledSig.Get() && m.readyUpdateVersion() != "" {
-			return updateBannerReady
-		}
-		return updateBannerNone
-	}
 	isVisible := myui.NewMemo(func() bool {
-		return modeFn() != updateBannerNone
+		return m.updateFloatingCardMode() != updateBannerNone
 	})
 
 	myui.Show(isVisible, func() {
@@ -82,9 +140,9 @@ func renderUpdateFloatingCard(m *MailModel) {
 				s.Position(s.Absolute),
 				s.Right(20),
 				s.Bottom(20),
-				s.Width(348),
+				s.Width(324),
 			).Children(func() {
-				myui.DynamicOn(modeFn, func(mode updateBannerMode) {
+				myui.DynamicOn(m.updateFloatingCardMode, func(mode updateBannerMode) {
 					switch mode {
 					case updateBannerDownloading:
 						myui.Column().Style(
@@ -109,7 +167,7 @@ func renderUpdateFloatingCard(m *MailModel) {
 										s.Width(26), s.Height(26), s.Radius(8), centerBoth, s.NoShrink(true),
 										s.Background(colAccentSoft),
 									).Children(func() {
-										myui.Icon(icoDownload).Style(s.Width(13.5), s.Height(13.5), s.TextColor(colAccentIndigo))
+										myui.Icon(icoDownload).Style(s.Width(13.5), s.Height(13.5), s.TextColor(colArcSelFg))
 									})
 									myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
 										myui.Text(func() string {
@@ -125,7 +183,7 @@ func renderUpdateFloatingCard(m *MailModel) {
 								myui.Text(func() string {
 									_, _, pct, _ := m.updateProgressState()
 									return pct
-								}).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(colAccentIndigo), s.NoShrink(true))
+								}).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary), s.NoShrink(true))
 							})
 
 							renderFeatherProgressBar(func() float64 {
@@ -138,7 +196,7 @@ func renderUpdateFloatingCard(m *MailModel) {
 									s.Padding(2, 6), s.Radius(6), s.Cursor(s.CursorPointer),
 									s.Hover(s.Background(colSubtleBg)), myui.Animate(trTactile),
 								).OnClick(func() {
-									m.settingsTab.Set("updates")
+									m.settingsTab.Set("about")
 									m.settingsOpen.Set(true)
 								}).Children(func() {
 									myui.Text("查看详情").Style(s.FontSize(11.5), s.TextColor(colTextSecondary))
@@ -159,7 +217,7 @@ func renderUpdateFloatingCard(m *MailModel) {
 							s.Width(s.Fill),
 							s.Padding(14, 16),
 							s.Radius(14),
-							s.Gap(10),
+							s.Gap(12),
 							s.Background(colCardBg),
 							s.BorderWidth(1),
 							s.BorderColor(colBorder),
@@ -173,44 +231,40 @@ func renderUpdateFloatingCard(m *MailModel) {
 						).Children(func() {
 							myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
 								myui.Row().Style(
-									s.Width(30), s.Height(30), s.Radius(9), centerBoth, s.NoShrink(true),
+									s.Width(28), s.Height(28), s.Radius(8), centerBoth, s.NoShrink(true),
 									s.Background(colSuccessSoft),
 								).Children(func() {
-									myui.Icon(icoCheck).Style(s.Width(15), s.Height(15), s.TextColor(colAccentGreen))
+									myui.Icon(icoCheck).Style(s.Width(14.5), s.Height(14.5), s.TextColor(colAccentGreen))
 								})
-								myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-									myui.Text(func() string {
-										return fmt.Sprintf("Plume %s 已准备就绪", m.readyUpdateVersion())
-									}).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
-									myui.Text("Ed25519 签名校验通过，重启后立即生效").Style(s.FontSize(11.5), s.TextColor(colTextMuted))
-								})
+								myui.Text(func() string {
+									return fmt.Sprintf("Plume %s 已就绪", m.readyUpdateVersion())
+								}).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
 							})
 
 							myui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
-								myui.Row().Style(styleSecondaryBtn, s.Height(28), s.Padding(0, 12), centerBoth).OnClick(func() {
-									m.settingsTab.Set("updates")
+								myui.Row().Style(
+									s.Height(28), s.Padding(0, 12), s.Radius(999), centerBoth,
+									s.Cursor(s.CursorPointer),
+									s.Background(colArcSecondaryBg),
+									s.BorderWidth(1), s.BorderColor(colBorderStrong),
+									s.Hover(s.Background(colArcSecondaryHover)),
+									s.Pressed(s.Scale(0.96)), myui.Animate(trTactile),
+								).OnClick(func() {
+									m.settingsTab.Set("about")
 									m.settingsOpen.Set(true)
 								}).Children(func() {
-									myui.Text("查看日志").Style(s.FontSize(12), s.TextColor(colTextSecondary))
+									myui.Text("查看日志").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colArcSecondaryFg))
 								})
-								myui.Row().Style(
-									s.Height(28), s.Padding(0, 14), s.Radius(8), centerBoth, s.Gap(5),
-									s.Cursor(s.CursorPointer),
-									s.BorderWidth(1), s.BorderColor(colComposeBorder),
-									myui.GradientFill(myui.LinearGradient{
-										Angle: 132,
-										Oklab: true,
-										Stops: []myui.GradientStop{
-											{Color: colComposeBgStart, At: 0},
-											{Color: colComposeBgEnd, At: 1},
-										},
-									}),
-									s.Pressed(s.Scale(0.96)),
-									myui.Animate(trTactile),
-								).OnClick(func() {
-									m.restartForUpdate()
-								}).Children(func() {
-									myui.Text("立即重启更新").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colComposeFg))
+								renderArcActionButton(ArcActionButtonSpec{
+									Variant:   ArcBtnPrimary,
+									Height:    28,
+									PaddingX:  14,
+									FontSize:  12,
+									IconSize:  12.5,
+									IdleLabel: "重启更新",
+									OnClick: func() {
+										m.restartForUpdate()
+									},
 								})
 							})
 						})
@@ -226,6 +280,13 @@ func renderUpdateSettingsSection(m *MailModel) {
 	if currentVer == "" || currentVer == "0.0.0" {
 		currentVer = strings.TrimPrefix(strings.TrimSpace(version.Version), "v")
 	}
+	repo := strings.Trim(strings.TrimSpace(version.GithubRepo), "/")
+	if repo == "" {
+		repo = "KevinXC5/plume"
+	}
+	repoURL := "https://github.com/" + repo
+	releasesURL := repoURL + "/releases"
+	issuesURL := repoURL + "/issues"
 
 	statusText := func() string {
 		readyVer := m.readyUpdateVersion()
@@ -234,13 +295,13 @@ func renderUpdateSettingsSection(m *MailModel) {
 			title, _, _, _ := m.updateProgressState()
 			return title
 		case m.checkingUpdateSig.Get():
-			return "正在向更新服务器检查新版本…"
+			return "正在检查更新…"
 		case m.updateErrSig.Get() != "":
 			return m.updateErrSig.Get()
 		case m.updateInstalledSig.Get():
-			return fmt.Sprintf("新版本 %s 已完成 Ed25519 签名校验，重启后立即生效", readyVer)
+			return fmt.Sprintf("新版本 %s 已就绪，重启后生效", readyVer)
 		case m.updateNativeEnabledSig.Get() && m.updateAvailableSig.Get() != "":
-			return fmt.Sprintf("发现新版本 %s，支持签名增量更新", m.updateAvailableSig.Get())
+			return fmt.Sprintf("发现新版本 %s", m.updateAvailableSig.Get())
 		case m.updateResultSig.Get() != nil:
 			res := m.updateResultSig.Get()
 			if res.HasUpdate {
@@ -248,12 +309,12 @@ func renderUpdateSettingsSection(m *MailModel) {
 			}
 			return "当前已是最新版本"
 		default:
-			return "支持后台自动检测与 Ed25519 签名增量补丁更新"
+			return "轻量、原生的桌面智能邮件客户端"
 		}
 	}
 
-	myui.Column().Style(s.Width(s.Fill), s.Gap(16)).Children(func() {
-		// 1. Plume 版本英雄卡片（羽色品牌徽标 + 版本跃迁胶囊 + 主操作按钮）
+	myui.Column().Style(s.Width(s.Fill), s.Gap(18)).Children(func() {
+		// 1. 顶部品牌英雄卡 + 软件更新主区
 		myui.Column().Style(
 			s.Width(s.Fill),
 			s.Padding(18, 20),
@@ -265,24 +326,8 @@ func renderUpdateSettingsSection(m *MailModel) {
 		).Children(func() {
 			myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(14)).Children(func() {
 				myui.Row().Style(s.Align(s.Center), s.Gap(14), s.MinWidth(0), s.Grow(1)).Children(func() {
-					// 羽色立体品牌图标
-					myui.Row().Style(
-						s.Width(46), s.Height(46), s.Radius(13), centerBoth, s.NoShrink(true),
-						myui.GradientFill(myui.LinearGradient{
-							Angle: 132,
-							Oklab: true,
-							Stops: []myui.GradientStop{
-								{Color: colComposeBgStart, At: 0},
-								{Color: colComposeBgEnd, At: 1},
-							},
-						}),
-						s.Shadow(
-							s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: colComposeInnerHi, Inset: true},
-							s.BoxShadow{X: 0, Y: 4, Blur: 12, Color: colComposeShadow},
-						),
-					).Children(func() {
-						myui.Icon(icoFeather).Style(s.Width(22), s.Height(22), s.TextColor(s.Hex("#FFFFFF")))
-					})
+					// Plume 真实官方双形态应用图标（与 macOS Dock 图标 100% 一致）
+					renderPlumeAppLogo(m.darkMode, 50)
 
 					myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(5)).Children(func() {
 						myui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
@@ -293,7 +338,7 @@ func renderUpdateSettingsSection(m *MailModel) {
 							).Children(func() {
 								myui.Text("v" + currentVer).Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
 							})
-							// 发现新版本时展示优雅的版本跃迁胶囊
+							// 发现新版本时展示单色/成功版本跃迁胶囊
 							myui.Show(func() bool { return m.updateAvailableSig.Get() != "" || m.readyUpdateVersion() != "" }, func() {
 								myui.Row().Style(
 									s.Height(20), s.Padding(0, 8), s.Radius(999), centerBoth,
@@ -317,7 +362,7 @@ func renderUpdateSettingsSection(m *MailModel) {
 											if m.updateInstalledSig.Get() {
 												return colAccentGreen
 											}
-											return colAccentIndigo
+											return colArcSelFg
 										}),
 									)
 								})
@@ -334,7 +379,7 @@ func renderUpdateSettingsSection(m *MailModel) {
 									return colAccentGreen
 								}
 								if m.updateAvailableSig.Get() != "" {
-									return colAccentIndigo
+									return colTextPrimary
 								}
 								return colTextMuted
 							}),
@@ -342,76 +387,41 @@ func renderUpdateSettingsSection(m *MailModel) {
 					})
 				})
 
-				// 右侧动作按钮组
+				// 右侧动作按钮组（统一 Arc 高对比单色胶囊 + 状态过渡动画）
 				myui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-					// 已就绪：立即重启更新
+					// 已就绪：重启更新
 					myui.Show(m.updateInstalledSig, func() {
-						myui.Row().Style(
-							s.Height(34), s.Padding(0, 16), s.Radius(8), centerBoth, s.Gap(6),
-							s.Cursor(s.CursorPointer),
-							s.BorderWidth(1), s.BorderColor(colComposeBorder),
-							myui.GradientFill(myui.LinearGradient{
-								Angle: 132,
-								Oklab: true,
-								Stops: []myui.GradientStop{
-									{Color: colComposeBgStart, At: 0},
-									{Color: colComposeBgEnd, At: 1},
-								},
-							}),
-							s.Shadow(
-								s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: colComposeInnerHi, Inset: true},
-								s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colComposeShadow},
-							),
-							s.Pressed(s.Scale(0.96)),
-							myui.Animate(trTactile),
-						).OnClick(func() {
-							m.restartForUpdate()
-						}).Children(func() {
-							myui.Icon(icoRefresh).Style(s.Width(13.5), s.Height(13.5), s.TextColor(colComposeFg))
-							myui.Text("立即重启更新").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colComposeFg))
+						renderArcActionButton(ArcActionButtonSpec{
+							Variant:   ArcBtnPrimary,
+							Height:    34,
+							PaddingX:  16,
+							FontSize:  12.5,
+							IconSize:  13.5,
+							IdleIcon:  icoRefresh,
+							IdleLabel: "重启更新",
+							OnClick: func() {
+								m.restartForUpdate()
+							},
 						})
 					})
 
-					// 有可用原生更新：立即增量更新
+					// 有可用原生更新：立即更新
 					canInstall := myui.NewMemo(func() bool {
 						return !m.updateInstalledSig.Get() && !m.updateDownloadingSig.Get() &&
 							m.updateNativeEnabledSig.Get() && m.updateAvailableSig.Get() != ""
 					})
 					myui.Show(canInstall, func() {
-						myui.Row().Style(
-							s.Height(34), s.Padding(0, 16), s.Radius(8), centerBoth, s.Gap(6),
-							s.Cursor(s.CursorPointer),
-							s.BorderWidth(1), s.BorderColor(colComposeBorder),
-							myui.GradientFill(myui.LinearGradient{
-								Angle: 132,
-								Oklab: true,
-								Stops: []myui.GradientStop{
-									{Color: colComposeBgStart, At: 0},
-									{Color: colComposeBgEnd, At: 1},
-								},
-							}),
-							s.Shadow(
-								s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: colComposeInnerHi, Inset: true},
-								s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colComposeShadow},
-							),
-							s.Hover(
-								s.BorderColor(colComposeBorderHover),
-								myui.GradientFill(myui.LinearGradient{
-									Angle: 132,
-									Oklab: true,
-									Stops: []myui.GradientStop{
-										{Color: colComposeHoverStart, At: 0},
-										{Color: colComposeHoverEnd, At: 1},
-									},
-								}),
-							),
-							s.Pressed(s.Scale(0.96)),
-							myui.Animate(trTactile),
-						).OnClick(func() {
-							m.installNativeUpdate()
-						}).Children(func() {
-							myui.Icon(icoDownload).Style(s.Width(13.5), s.Height(13.5), s.TextColor(colComposeFg))
-							myui.Text("立即增量更新").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colComposeFg))
+						renderArcActionButton(ArcActionButtonSpec{
+							Variant:   ArcBtnPrimary,
+							Height:    34,
+							PaddingX:  16,
+							FontSize:  12.5,
+							IconSize:  13.5,
+							IdleIcon:  icoDownload,
+							IdleLabel: "立即更新",
+							OnClick: func() {
+								m.installNativeUpdate()
+							},
 						})
 					})
 
@@ -421,47 +431,57 @@ func renderUpdateSettingsSection(m *MailModel) {
 						return !m.updateNativeEnabledSig.Get() && res != nil && res.HasUpdate && res.ReleaseURL != ""
 					})
 					myui.Show(hasFallbackURL, func() {
-						myui.Row().Style(
-							s.Height(34), s.Padding(0, 15), s.Radius(8), centerBoth,
-							s.Cursor(s.CursorPointer),
-							s.Background(colPrimaryBtnBg), s.Hover(s.Background(colPrimaryBtnHover)),
-							s.Pressed(s.Scale(0.96)), myui.Animate(trTactile),
-						).OnClick(func() {
-							if res := m.updateResultSig.Peek(); res != nil && res.ReleaseURL != "" {
-								url := res.ReleaseURL
-								go func() { _ = mygo.Shell.OpenExternal(url) }()
-							}
-						}).Children(func() {
-							myui.Text("前往下载").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colPrimaryBtnFg))
+						renderArcActionButton(ArcActionButtonSpec{
+							Variant:   ArcBtnPrimary,
+							Height:    34,
+							PaddingX:  15,
+							FontSize:  12.5,
+							IdleLabel: "前往下载",
+							OnClick: func() {
+								if res := m.updateResultSig.Peek(); res != nil && res.ReleaseURL != "" {
+									url := res.ReleaseURL
+									go func() { _ = mygo.Shell.OpenExternal(url) }()
+								}
+							},
 						})
 					})
 
-					// 下载中显示取消按钮；空闲时显示检查更新按钮
+					// 下载中显示取消按钮；空闲时显示动态状态「检查更新」胶囊
 					myui.Show(m.updateDownloadingSig, func() {
 						myui.Row().Style(
-							styleSecondaryBtn, s.Height(34), s.Padding(0, 14), centerBoth,
+							s.Height(34), s.Padding(0, 14), s.Radius(999), centerBoth,
+							s.Cursor(s.CursorPointer),
+							s.Background(colArcSecondaryBg),
+							s.BorderWidth(1), s.BorderColor(colBorderStrong),
+							s.Hover(s.Background(colDangerSoft), s.BorderColor(colArcErrorBorder)),
+							s.Pressed(s.Scale(0.96)), myui.Animate(trTactile),
 						).OnClick(func() {
 							m.cancelUpdateDownload()
 						}).Children(func() {
-							myui.Text("取消下载").Style(s.FontSize(12.5), s.TextColor(colAccentRed))
+							myui.Text("取消下载").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colAccentRed))
 						})
 					}, func() {
-						myui.Row().Style(styleSecondaryBtn, s.Height(34), s.Padding(0, 14), centerBoth, s.Gap(6)).OnClick(func() {
-							m.checkUpdate()
-						}).Children(func() {
-							myui.Icon(icoRefresh).Style(s.Width(13.5), s.Height(13.5), s.TextColor(colTextSecondary))
-							myui.Text(func() string {
-								if m.checkingUpdateSig.Get() {
-									return "检查中…"
-								}
-								return "检查更新"
-							}).Style(s.FontSize(12.5), s.TextColor(colTextPrimary))
+						renderArcActionButton(ArcActionButtonSpec{
+							State:        m.updateCheckState,
+							Variant:      ArcBtnSecondary,
+							Height:       34,
+							PaddingX:     15,
+							FontSize:     12.5,
+							IconSize:     13.5,
+							IdleIcon:     icoRefresh,
+							IdleLabel:    "检查更新",
+							PendingLabel: "检查中…",
+							SuccessLabel: "检查完成",
+							ErrorLabel:   "检查失败",
+							OnClick: func() {
+								m.checkUpdate()
+							},
 						})
 					})
 				})
 			})
 
-			// 2. 下载与校验平滑进度区（带分阶段胶囊 + 8px 羽色平滑阻尼进度条）
+			// 下载进度面板（3 阶段精简胶囊 + 8px 单调平滑羽色进度条）
 			myui.Show(m.updateDownloadingSig, func() {
 				myui.Column().Style(
 					s.Width(s.Fill),
@@ -475,20 +495,19 @@ func renderUpdateSettingsSection(m *MailModel) {
 					s.Exit(s.Opacity(0), s.Y(-4)),
 					myui.Animate(trExpandPanel),
 				).Children(func() {
-					// 3 阶段状态胶囊
 					myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 						stageStep := func() int {
 							_, _, _, ratio := m.updateProgressState()
 							if ratio >= 1.0 {
-								return 2 // 校验安装
+								return 2
 							}
 							if ratio > 0 {
-								return 1 // 下载中
+								return 1
 							}
-							return 0 // 连接中
+							return 0
 						}
 						myui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-							for idx, lbl := range []string{"1. 连接服务器", "2. 下载增量补丁", "3. 签名校验安装"} {
+							for idx, lbl := range []string{"1. 连接中", "2. 下载更新", "3. 准备安装"} {
 								stepIdx := idx
 								myui.Row().Style(
 									s.Height(22), s.Padding(0, 8), s.Radius(999), centerBoth,
@@ -510,7 +529,7 @@ func renderUpdateSettingsSection(m *MailModel) {
 										s.TextColor(func() s.Color {
 											cur := stageStep()
 											if cur == stepIdx {
-												return colAccentIndigo
+												return colTextPrimary
 											}
 											if cur > stepIdx {
 												return colAccentGreen
@@ -524,28 +543,25 @@ func renderUpdateSettingsSection(m *MailModel) {
 						myui.Text(func() string {
 							_, _, pct, _ := m.updateProgressState()
 							return pct
-						}).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(colAccentIndigo))
+						}).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
 					})
 
-					// 8px 羽色极光平滑阻尼进度条
 					renderFeatherProgressBar(func() float64 {
 						_, _, _, ratio := m.updateProgressState()
 						return ratio
 					}, 8)
 
-					myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-						myui.Text(func() string {
-							_, detail, _, _ := m.updateProgressState()
-							return detail
-						}).Style(s.FontSize(11.5), s.TextColor(colTextMuted))
-						myui.Text("Ed25519 签名验证保护").Style(s.FontSize(11), s.TextColor(colTextSubtle))
-					})
+					myui.Text(func() string {
+						_, detail, _, _ := m.updateProgressState()
+						return detail
+					}).Style(s.FontSize(11.5), s.TextColor(colTextMuted))
 				})
 			})
 		})
 
-		// 3. 更新日志卡片（存在更新说明时优雅展示）
-		myui.Show(func() bool { return m.activeUpdateNotes() != "" }, func() {
+		// 2. 分版本时间线卡片式「更新日志」（单版本直接展示，跨多版本时最新版本展开、历史跨版本可折叠）
+		hasNotes := myui.NewMemo(func() bool { return m.activeUpdateNotes() != "" })
+		myui.Show(hasNotes, func() {
 			m.updateMarkdownOpts.WrapCode = true
 			if m.updateMarkdownOpts.OnLink == nil {
 				m.updateMarkdownOpts.OnLink = func(dest string) {
@@ -554,24 +570,353 @@ func renderUpdateSettingsSection(m *MailModel) {
 					}
 				}
 			}
+			myui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+				renderAboutGroupHeader("更新日志", "")
+				type updateNotesKey struct {
+					notes  string
+					target string
+				}
+				myui.DynamicOn(func() updateNotesKey {
+					return updateNotesKey{
+						notes:  m.activeUpdateNotes(),
+						target: m.activeUpdateTargetVersion(),
+					}
+				}, func(snap updateNotesKey) {
+					sections := parseUpdateNoteSections(snap.notes, snap.target)
+					myui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+						for idx, sec := range sections {
+							secIdx := idx
+							secVer := sec.Version
+							secBody := sec.Body
+							isLatest := secIdx == 0
+							expanded := myui.NewMemo(func() bool {
+								if isLatest {
+									return !m.updateExpandedVers.Get()["collapse:"+secVer]
+								}
+								return m.updateExpandedVers.Get()[secVer]
+							})
+							myui.Column().Style(
+								s.Width(s.Fill),
+								s.Radius(12),
+								s.Background(colMetaCardBg),
+								s.BorderWidth(1),
+								s.BorderColor(colBorder),
+								s.Overflow(s.Clip),
+							).Children(func() {
+								// 版本卡片头部（多版本时点击可折叠/展开）
+								myui.Row().Style(
+									s.Width(s.Fill),
+									s.Padding(11, 16),
+									s.Align(s.Center),
+									s.Justify(s.SpaceBetween),
+									s.Cursor(s.CursorPointer),
+									s.Hover(s.Background(colSubtleBg)),
+									myui.Animate(trTactile),
+								).OnClick(func() {
+									if isLatest {
+										m.ToggleUpdateNoteVersion("collapse:" + secVer)
+									} else {
+										m.ToggleUpdateNoteVersion(secVer)
+									}
+								}).Children(func() {
+									myui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+										if secVer != "" {
+											myui.Row().Style(
+												s.Height(20), s.Padding(0, 8), s.Radius(999), centerBoth,
+												s.Background(func() s.Color {
+													if isLatest {
+														return colAccentSoft
+													}
+													return colSubtleBg
+												}),
+											).Children(func() {
+												myui.Text("v" + secVer).Style(
+													s.FontSize(11), s.FontWeight(s.Semibold),
+													s.TextColor(func() s.Color {
+														if isLatest {
+															return colArcSelFg
+														}
+														return colTextSecondary
+													}),
+												)
+											})
+										}
+										if isLatest {
+											myui.Row().Style(
+												s.Height(18), s.Padding(0, 7), s.Radius(999), centerBoth,
+												s.Background(colSuccessSoft),
+											).Children(func() {
+												myui.Text("最新").Style(s.FontSize(10.5), s.FontWeight(s.Medium), s.TextColor(colAccentGreen))
+											})
+										} else {
+											myui.Text("包含于本次升级").Style(s.FontSize(11.5), s.TextColor(colTextMuted))
+										}
+									})
+									myui.Icon(icoChevronDown).Style(
+										s.Width(13), s.Height(13),
+										s.TextColor(colTextMuted),
+										s.Rotate(func() float32 {
+											if expanded.Get() {
+												return 0
+											}
+											return -90
+										}),
+										myui.Animate(trTactile),
+									)
+								})
+
+								myui.Show(expanded, func() {
+									myui.Column().Style(
+										s.Width(s.Fill),
+										s.Padding(12, 16),
+										s.Background(colCardBg),
+										s.BorderWidth(1, 0, 0, 0),
+										s.BorderColor(colBorderSubtle),
+									).Children(func() {
+										markdown.View(func() string { return secBody }, &m.updateMarkdownOpts)
+									})
+								})
+							})
+						}
+					})
+				})
+			})
+		})
+
+		// 3. 分类：更新设置（自动检查频率与是否自动下载策略）
+		myui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+			renderAboutGroupHeader("更新", "软件打开时自动检查一次，之后每隔 30 分钟自动检查一次")
 			myui.Column().Style(
 				s.Width(s.Fill),
-				s.Padding(16, 18),
 				s.Radius(12),
 				s.Background(colMetaCardBg),
 				s.BorderWidth(1),
 				s.BorderColor(colBorder),
-				s.Gap(10),
+				s.Overflow(s.Clip),
 			).Children(func() {
-				myui.Text("更新日志").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
-				myui.Column().Style(
-					s.Width(s.Fill), s.Padding(12, 14), s.Radius(9),
-					s.Background(colCardBg), s.BorderWidth(1), s.BorderColor(colBorderSubtle),
-				).Children(func() {
-					markdown.View(m.activeUpdateNotes, &m.updateMarkdownOpts)
+				renderUpdatePolicyOption(
+					m,
+					UpdatePolicyAutoDownload,
+					"自动下载更新",
+					"推荐",
+					"检测到新版本后自动在后台下载，完成后提示重启更新",
+					false,
+				)
+				renderUpdatePolicyOption(
+					m,
+					UpdatePolicyCheckOnly,
+					"仅检测不下载",
+					"",
+					"检测到新版本时仅显示红点提醒，由你手动决定何时下载",
+					true,
+				)
+				renderUpdatePolicyOption(
+					m,
+					UpdatePolicyManual,
+					"仅手动检查",
+					"",
+					"关闭后台定时检测，仅在手动点击「检查更新」时联网检查",
+					true,
+				)
+			})
+		})
+
+		// 4. 分类：项目与官网（GitHub 官网 / Releases / 问题反馈 / 日志与诊断）
+		myui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+			renderAboutGroupHeader("项目与官网", "")
+			myui.Column().Style(
+				s.Width(s.Fill),
+				s.Radius(12),
+				s.Background(colMetaCardBg),
+				s.BorderWidth(1),
+				s.BorderColor(colBorder),
+				s.Overflow(s.Clip),
+			).Children(func() {
+				renderAboutLinkRow(icoGlobe, "GitHub 官网", "github.com/"+repo+" · 项目主页与源代码", "打开", true, false, func() {
+					go func() { _ = mygo.Shell.OpenExternal(repoURL) }()
+				})
+				renderAboutLinkRow(icoTag, "版本历史（Releases）", "查看全部历史发行版与完整更新记录", "打开", true, true, func() {
+					go func() { _ = mygo.Shell.OpenExternal(releasesURL) }()
+				})
+				renderAboutLinkRow(icoBug, "问题反馈与建议（Issues）", "提交使用问题、Bug 报告或功能建议", "打开", true, true, func() {
+					go func() { _ = mygo.Shell.OpenExternal(issuesURL) }()
+				})
+				renderAboutLinkRow(icoFolderOpen, "打开日志目录", "在文件管理器中查看本地运行与同步日志", "打开", false, true, func() {
+					m.OpenLogDir()
+				})
+				renderAboutLinkRow(icoCopy, "复制版本与环境信息", "一键复制版本号、Commit 与平台信息用于反馈", "复制", false, true, func() {
+					m.CopyDiagnosticsInfo()
 				})
 			})
 		})
+
+		// 5. 分类：应用与运行环境信息
+		myui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+			renderAboutGroupHeader("应用信息", "")
+			myui.Column().Style(
+				s.Width(s.Fill),
+				s.Padding(4, 16),
+				s.Radius(12),
+				s.Background(colMetaCardBg),
+				s.BorderWidth(1),
+				s.BorderColor(colBorder),
+			).Children(func() {
+				commitShort := strings.TrimSpace(version.Commit)
+				if len(commitShort) > 8 {
+					commitShort = commitShort[:8]
+				}
+				if commitShort == "" {
+					commitShort = "none"
+				}
+				buildDate := strings.TrimSpace(version.BuildDate)
+				if buildDate == "" {
+					buildDate = "unknown"
+				}
+				renderAboutInfoRow("当前版本", "v"+currentVer, false)
+				renderAboutInfoRow("构建提交", commitShort, true)
+				renderAboutInfoRow("构建日期", buildDate, true)
+				renderAboutInfoRow("运行平台", runtime.GOOS+"/"+runtime.GOARCH, true)
+				renderAboutInfoRow("开源协议", "MIT License", true)
+			})
+			myui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Padding(2, 4)).Children(func() {
+				myui.Text("Plume · Built with Go & MyGo").Style(s.FontSize(11.5), s.TextColor(colTextMuted))
+				myui.Text("© KevinXC5").Style(s.FontSize(11.5), s.TextColor(colTextSubtle))
+			})
+		})
+	})
+}
+
+func renderAboutGroupHeader(title, subtitle string) {
+	myui.Column().Style(s.Width(s.Fill), s.Gap(2), s.Padding(0, 2)).Children(func() {
+		myui.Text(title).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
+		if subtitle != "" {
+			myui.Text(subtitle).Style(s.FontSize(11.5), s.TextColor(colTextMuted))
+		}
+	})
+}
+
+func renderUpdatePolicyOption(m *MailModel, policy, title, badge, desc string, topDivider bool) {
+	selected := myui.NewMemo(func() bool {
+		return normalizeUpdatePolicy(m.updatePolicy.Get()) == policy
+	})
+	rowStyle := []s.Attr{
+		s.Width(s.Fill),
+		s.Padding(12, 16),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+		s.Gap(12),
+		s.Cursor(s.CursorPointer),
+		s.Background(func() s.Color {
+			if selected.Get() {
+				return colAccentSoft
+			}
+			return s.Transparent
+		}),
+		s.Hover(s.Background(colSubtleBg)),
+		myui.Animate(trTactile),
+	}
+	if topDivider {
+		rowStyle = append(rowStyle, s.BorderWidth(1, 0, 0, 0), s.BorderColor(colBorderSubtle))
+	}
+	myui.Row().Style(rowStyle...).OnClick(func() {
+		m.SetUpdatePolicy(policy)
+	}).Children(func() {
+		myui.Row().Style(s.Align(s.Center), s.Gap(12), s.Grow(1), s.MinWidth(0)).Children(func() {
+			// Arc 单色单选圆点指示器
+			myui.Row().Style(
+				s.Width(17), s.Height(17), s.Radius(999), centerBoth, s.NoShrink(true),
+				s.BorderWidth(1.5),
+				s.BorderColor(func() s.Color {
+					if selected.Get() {
+						return colArcControlOn
+					}
+					return colBorderStrong
+				}),
+				s.Background(func() s.Color {
+					if selected.Get() {
+						return colArcControlOn
+					}
+					return s.Transparent
+				}),
+			).Children(func() {
+				myui.Show(selected, func() {
+					myui.Box().Style(s.Width(6), s.Height(6), s.Radius(999), s.Background(colArcControlGlyph))
+				})
+			})
+
+			myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+				myui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+					myui.Text(title).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+					if badge != "" {
+						myui.Row().Style(
+							s.Height(18), s.Padding(0, 7), s.Radius(999), centerBoth,
+							s.Background(colSubtleBg), s.BorderWidth(1), s.BorderColor(colBorder),
+						).Children(func() {
+							myui.Text(badge).Style(s.FontSize(10.5), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
+						})
+					}
+				})
+				myui.Text(desc).Style(s.FontSize(11.5), s.TextColor(colTextMuted))
+			})
+		})
+	})
+}
+
+func renderAboutLinkRow(icon *myui.SVG, title, subtitle, actionLabel string, external, topDivider bool, onClick func()) {
+	rowStyle := []s.Attr{
+		s.Width(s.Fill),
+		s.Padding(12, 16),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+		s.Gap(12),
+		s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(colSubtleBg)),
+		s.Pressed(s.Scale(0.995)),
+		myui.Animate(trTactile),
+	}
+	if topDivider {
+		rowStyle = append(rowStyle, s.BorderWidth(1, 0, 0, 0), s.BorderColor(colBorderSubtle))
+	}
+	myui.Row().Style(rowStyle...).OnClick(onClick).Children(func() {
+		myui.Row().Style(s.Align(s.Center), s.Gap(11), s.Grow(1), s.MinWidth(0)).Children(func() {
+			myui.Row().Style(
+				s.Width(30), s.Height(30), s.Radius(8), centerBoth, s.NoShrink(true),
+				s.Background(colSubtleBg), s.BorderWidth(1), s.BorderColor(colBorderSubtle),
+			).Children(func() {
+				myui.Icon(icon).Style(s.Width(14.5), s.Height(14.5), s.TextColor(colTextSecondary))
+			})
+			myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+				myui.Text(title).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+				myui.Text(subtitle).Style(s.FontSize(11.5), s.TextColor(colTextMuted), s.SingleLine(true))
+			})
+		})
+		myui.Row().Style(s.Align(s.Center), s.Gap(4), s.NoShrink(true)).Children(func() {
+			if actionLabel != "" {
+				myui.Text(actionLabel).Style(s.FontSize(12), s.TextColor(colTextSecondary))
+			}
+			if external {
+				myui.Icon(icoExternalLink).Style(s.Width(12.5), s.Height(12.5), s.TextColor(colTextMuted))
+			} else {
+				myui.Icon(icoChevronRt).Style(s.Width(13), s.Height(13), s.TextColor(colTextMuted))
+			}
+		})
+	})
+}
+
+func renderAboutInfoRow(label, value string, topDivider bool) {
+	rowStyle := []s.Attr{
+		s.Width(s.Fill),
+		s.Padding(10, 0),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+		s.Gap(12),
+	}
+	if topDivider {
+		rowStyle = append(rowStyle, s.BorderWidth(1, 0, 0, 0), s.BorderColor(colBorderSubtle))
+	}
+	myui.Row().Style(rowStyle...).Children(func() {
+		myui.Text(label).Style(s.FontSize(12.5), s.TextColor(colTextSecondary))
+		myui.Text(value).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
 	})
 }
 
@@ -582,24 +927,41 @@ func (m *MailModel) updateProgressState() (title, detail, pctLabel string, ratio
 	}
 	downloaded := m.updateDownloadedSig.Get()
 	total := m.updateTotalSig.Get()
+	maxRatio := m.updateMaxRatioSig.Get()
 	switch {
 	case total > 0 && downloaded >= total:
-		return fmt.Sprintf("正在校验并安装 %s…", ver),
+		return fmt.Sprintf("正在准备安装 %s…", ver),
 			fmt.Sprintf("已下载 %s / %s", mail.FormatByteSize(total), mail.FormatByteSize(total)),
 			"100%", 1.0
 	case total > 0:
 		r := min(1.0, max(0.0, float64(downloaded)/float64(total)))
-		pct := min(100, int(downloaded*100/total))
-		return fmt.Sprintf("正在下载增量更新 %s", ver),
+		if maxRatio > r {
+			r = maxRatio
+		}
+		pct := min(100, int(r*100))
+		return fmt.Sprintf("正在下载 %s", ver),
 			fmt.Sprintf("已下载 %s / %s", mail.FormatByteSize(downloaded), mail.FormatByteSize(total)),
 			fmt.Sprintf("%d%%", pct), r
 	case downloaded > 0:
-		return fmt.Sprintf("正在下载增量更新 %s", ver),
+		return fmt.Sprintf("正在下载 %s", ver),
 			fmt.Sprintf("已下载 %s", mail.FormatByteSize(downloaded)),
-			"", -1
+			"", maxRatio
 	default:
-		return fmt.Sprintf("正在准备下载 %s…", ver), "正在连接更新服务器…", "", -1
+		return fmt.Sprintf("正在准备下载 %s…", ver), "正在连接更新服务器…", "", maxRatio
 	}
+}
+
+func (m *MailModel) activeUpdateTargetVersion() string {
+	if v := strings.TrimSpace(m.readyUpdateVersion()); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(m.updateAvailableSig.Get()); v != "" {
+		return v
+	}
+	if res := m.updateResultSig.Get(); res != nil && res.HasUpdate {
+		return strings.TrimSpace(res.LatestVersion)
+	}
+	return ""
 }
 
 func (m *MailModel) activeUpdateNotes() string {
