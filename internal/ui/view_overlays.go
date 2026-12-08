@@ -2091,35 +2091,64 @@ func renderSettingsReadingTab(m *MailModel) {
 	})
 
 	myui.Column().Style(s.Width(s.Fill), s.Padding(22, 24), s.Gap(16)).Children(func() {
+		// 1. 聚合设置卡片：会话聚合与已聚合发件人集中归拢，对齐标准设置行边距
 		renderSettingsCard(func() {
 			renderSettingsRow("会话聚合", "按主题合并往来邮件，默认展开最新一封并按序折叠其余邮件", func() {
 				renderSettingsToggle(m.groupByThread, func(v bool) { m.SetGroupByThread(v) })
 			})
 			renderSettingsDivider()
-			renderSettingsRow("阅读时自动标为已读", "打开未读邮件后立即更新已读状态", func() {
-				renderSettingsToggle(m.markReadOnOpen, func(v bool) { m.SetMarkReadOnOpen(v) })
-			})
-		})
-
-		renderSettingsCard(func() {
-			myui.Column().Style(s.Width(s.Fill), s.Padding(12, 16), s.Gap(10)).Children(func() {
-				myui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
-					myui.Text("已聚合发件人").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
-					myui.Text("同一发件人的全部邮件将归为一组，右键邮件即可随时加入或取消").Style(s.FontSize(12), s.TextColor(colTextMuted))
+			myui.Column().Style(s.Width(s.Fill), s.Padding(13, 0)).Children(func() {
+				myui.Row().Style(
+					s.Width(s.Fill),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Gap(16),
+				).Children(func() {
+					myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+						myui.Text("已聚合发件人").Style(s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+						myui.Text("同一发件人的全部邮件将归为一组，右键邮件即可随时加入或取消").Style(s.FontSize(12), s.TextColor(colTextMuted))
+					})
+					myui.Row().Style(
+						s.Height(24),
+						s.Padding(0, 10),
+						s.Radius(999),
+						s.NoShrink(true),
+						centerBoth,
+						s.Background(colSubtleBg),
+					).Children(func() {
+						myui.Text(func() string {
+							n := len(aggItems.Get())
+							if n == 0 {
+								return "暂无"
+							}
+							return strconv.Itoa(n) + " 位"
+						}).Style(
+							s.FontSize(11.5),
+							s.FontWeight(s.Medium),
+							s.TextColor(func() s.Color {
+								if hasAggSenders.Get() {
+									return colTextSecondary
+								}
+								return colTextMuted
+							}),
+							s.SingleLine(true),
+						)
+					})
 				})
+
 				myui.Show(hasAggSenders, func() {
-					myui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+					myui.Column().Style(s.Width(s.Fill), s.Padding(10, 0, 0, 0), s.Gap(6)).Children(func() {
 						myui.For(aggItems, func(it AggregatedSenderItem) string {
 							return it.Key
 						}, func(it AggregatedSenderItem) {
 							key := it.Key
 							myui.Row().Style(
 								s.Width(s.Fill),
-								s.Padding(8, 10),
-								s.Radius(8),
-								s.Background(colSubtleBg),
+								s.Padding(8, 12),
+								s.Radius(9),
+								s.Background(colCardBg),
 								s.BorderWidth(1),
-								s.BorderColor(colBorderSubtle),
+								s.BorderColor(colBorder),
 								s.Align(s.Center),
 								s.Justify(s.SpaceBetween),
 								s.Gap(10),
@@ -2144,13 +2173,16 @@ func renderSettingsReadingTab(m *MailModel) {
 							})
 						})
 					})
-				}, func() {
-					myui.Text("暂无已聚合的发件人").Style(s.FontSize(12), s.TextColor(colTextSubtle))
 				})
 			})
 		})
 
+		// 2. 阅读偏好卡片
 		renderSettingsCard(func() {
+			renderSettingsRow("阅读时自动标为已读", "打开未读邮件后立即更新已读状态", func() {
+				renderSettingsToggle(m.markReadOnOpen, func(v bool) { m.SetMarkReadOnOpen(v) })
+			})
+			renderSettingsDivider()
 			renderSettingsRow("默认正文格式", "控制富文本邮件的默认展示方式", func() {
 				renderSettingsSegmentTrack(func() {
 					renderSettingsSegmentOption("原版排版", func() bool { return !m.preferPlainText.Get() }, func() {
