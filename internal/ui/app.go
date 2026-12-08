@@ -49,6 +49,7 @@ func Run(opts RunOptions) error {
 		mygo.App.SetVersion(version.Version)
 	}
 	mygo.App.SetName("Plume")
+	mygo.App.SetLocale("zh-Hans")
 
 	// 单实例保护：窗口隐藏后台常驻期间再次点击桌面图标时，直接唤起已有窗口而不是重复启动进程。
 	if !mygo.App.RequestSingleInstanceLock() {
@@ -118,6 +119,14 @@ func Run(opts RunOptions) error {
 		})
 	})
 	model.bindUpdater(upMgr)
+
+	// macOS 顶部原生系统菜单栏与 Dock 右键菜单（含关于、检查更新、系统设置、账号管理、写邮件、同步与外观切换）
+	if runtime.GOOS == "darwin" {
+		menuCtrl := newAppMenuController(model, showMainWindow)
+		model.onMenuSync = menuCtrl.Sync
+		mygo.App.SetMenu(menuCtrl.AppMenu())
+		mygo.App.Dock.SetMenu(menuCtrl.DockMenu())
+	}
 
 	// 注册 OnWindowAllClosed 防止最后窗口隐藏或关闭时自动退出；Cmd+Q / Ctrl+Q / 托盘退出才结束进程。
 	mygo.App.OnWindowAllClosed(func() {})

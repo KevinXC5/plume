@@ -276,6 +276,7 @@ type MailModel struct {
 	onThemeModeChange func(mode string)
 	onThemeChange     func(dark bool)
 	onLoadHTML        func(html string, dark bool)
+	onMenuSync        func()
 
 	// 联系人往来邮件弹窗
 	contactDialogOpen   *myui.Signal[bool]
@@ -1295,6 +1296,13 @@ func (m *MailModel) SetThemeMode(mode string) {
 		}
 	}
 	m.SavePrefs()
+	m.syncMenu()
+}
+
+func (m *MailModel) syncMenu() {
+	if m.onMenuSync != nil {
+		m.onMenuSync()
+	}
 }
 
 func (m *MailModel) ToggleDarkMode() {
@@ -1360,8 +1368,7 @@ func (m *MailModel) OpenAISettings() {
 	if !m.aiKeyConfigured.Peek() {
 		m.aiSettingsSubTab.Set("provider")
 	}
-	m.settingsTab.Set("ai")
-	m.settingsOpen.Set(true)
+	m.OpenSettingsTab("ai")
 }
 
 // SaveAICustomPrompt 持久化 AI 通用设置中的自定义补充指令。
@@ -2698,6 +2705,62 @@ func (m *MailModel) startIMAPCountdown(seq uint64, ctx context.Context, actionTe
 	}()
 }
 
+// OpenSettingsTab 打开设置弹窗并定位到指定分类（tabID 为空时保持当前分类）。
+func (m *MailModel) OpenSettingsTab(tabID string) {
+	if m.manageAccountsOpen.Peek() {
+		m.CloseManageAccounts()
+	}
+	if tabID != "" {
+		m.SelectSettingsTab(tabID)
+	}
+	m.settingsOpen.Set(true)
+}
+
+// OpenCheckForUpdates 打开「设置 → 关于」并立即触发一次更新检查（若已在检查或下载中则直接展示当前进度）。
+func (m *MailModel) OpenCheckForUpdates() {
+	m.OpenSettingsTab("about")
+	if !m.checkingUpdateSig.Peek() && !m.updateDownloadingSig.Peek() {
+		m.checkUpdate()
+	}
+}
+
+// OpenAddAccount 打开邮箱账号管理弹窗并直接进入添加新账号表单。
+func (m *MailModel) OpenAddAccount() {
+	if m.settingsOpen.Peek() {
+		m.CloseSettings()
+	}
+	m.StartAddAccount(mail.ProviderGmail)
+	m.manageAccountsOpen.Set(true)
+}
+
+// ToggleSelectedStar 切换当前选中邮件的红旗标星状态。
+func (m *MailModel) ToggleSelectedStar() {
+	if cur := m.selectedMessage.Peek(); cur != nil {
+		m.ToggleStar(cur.ID)
+	}
+}
+
+// ToggleSelectedRead 切换当前选中邮件的已读/未读状态。
+func (m *MailModel) ToggleSelectedRead() {
+	if cur := m.selectedMessage.Peek(); cur != nil {
+		m.ToggleReadByID(*cur)
+	}
+}
+
+// ArchiveSelected 将当前选中邮件（或已多选邮件）移入归档。
+func (m *MailModel) ArchiveSelected() {
+	if cur := m.selectedMessage.Peek(); cur != nil {
+		m.ArchiveMessages(*cur)
+	}
+}
+
+// DeleteSelected 将当前选中邮件（或已多选邮件）移入已删除。
+func (m *MailModel) DeleteSelected() {
+	if cur := m.selectedMessage.Peek(); cur != nil {
+		m.DeleteMessages(*cur)
+	}
+}
+
 // CloseSettings 关闭设置弹窗，并复位邮箱账号页内编辑态与在途验证请求。
 func (m *MailModel) CloseSettings() {
 	if m.settingsAccountsMode.Peek() != "" {
@@ -2727,6 +2790,9 @@ func (m *MailModel) CloseManageAccounts() {
 
 // OpenManageAccounts 打开双栏邮箱账号管理大弹窗：已有账号默认选中第一个进入编辑态，无账号时直接进入新建态。
 func (m *MailModel) OpenManageAccounts() {
+	if m.settingsOpen.Peek() {
+		m.CloseSettings()
+	}
 	m.cancelPendingIMAPOp()
 	if !m.isDemoMode.Peek() {
 		if accts := m.accounts.Peek(); len(accts) > 0 {
@@ -4388,7 +4454,10 @@ func (m *MailModel) bindUpdater(u *UpdateManager) {
 		})
 	}
 	u.installFailFn = func() {
-		m.dispatch(func() { m.updateDownloadingSig.Set(false) })
+		m.dispatch(func() {
+			m.updateDownloadingSig.Set(false)
+			m.syncMenu()
+		})
 	}
 }
 
@@ -4399,6 +4468,7 @@ func (m *MailModel) applyUpdateStatus(st UpdateStatus) {
 	m.updateInstalledVerSig.Set(st.InstalledVersion)
 	m.updateCanReinstallSig.Set(st.CanReinstall)
 	m.updateNotesSig.Set(st.Notes)
+	m.syncMenu()
 }
 
 func (m *MailModel) readyUpdateVersion() string {
@@ -4503,6 +4573,7 @@ func (m *MailModel) checkUpdate() {
 			}
 			m.updateResultSig.Set(res)
 			m.flashActionState(m.updateCheckState, ActionSuccess, 1800*time.Millisecond)
+			m.syncMenu()
 		})
 	}()
 }
@@ -4512,6 +4583,7 @@ func (m *MailModel) installNativeUpdate() {
 		return
 	}
 	m.updateDownloadingSig.Set(true)
+	m.syncMenu()
 	m.updateDownloadedSig.Set(0)
 	m.updateTotalSig.Set(0)
 	m.updateMaxRatioSig.Set(0)
@@ -4522,6 +4594,7 @@ func (m *MailModel) installNativeUpdate() {
 			m.updateDownloadingSig.Set(false)
 			if err != nil {
 				m.updateErrSig.Set(err.Error())
+				m.syncMenu()
 				return
 			}
 			m.updateMaxRatioSig.Set(1.0)
@@ -4535,6 +4608,7 @@ func (m *MailModel) cancelUpdateDownload() {
 		m.updater.CancelInstall()
 	}
 	m.updateDownloadingSig.Set(false)
+	m.syncMenu()
 }
 
 func (m *MailModel) restartForUpdate() {

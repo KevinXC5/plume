@@ -1,9 +1,11 @@
 package ui
 
 import (
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	myui "github.com/egoist/mygo/ui"
 
 	"github.com/KevinXC5/plume/internal/mail"
@@ -482,5 +484,168 @@ func TestAISettingsSubTabsSeparation(t *testing.T) {
 
 	m.CloseSettings()
 	tt.Advance(150 * time.Millisecond)
+	assertZeroSignalViolations(t, tt)
+}
+
+func TestApplicationMenuActionsAndSync(t *testing.T) {
+	m := NewMailModel(nil, true)
+	tt := myui.NewTester(BuildAppView(m), 1440, 900)
+	tt.Advance(200 * time.Millisecond)
+
+	showCount := 0
+	var openedURLs []string
+	ctrl := newAppMenuController(m, func() { showCount++ })
+	ctrl.openURLFn = func(rawURL string) { openedURLs = append(openedURLs, rawURL) }
+	m.onMenuSync = ctrl.Sync
+
+	appMenu := ctrl.AppMenu()
+	topItems := appMenu.Items()
+	wantTop := []string{"Plume", "文件", "编辑", "邮件", "显示", "窗口", "帮助"}
+	if len(topItems) != len(wantTop) {
+		t.Fatalf("顶层菜单数量不符: got=%d want=%d", len(topItems), len(wantTop))
+	}
+	for i, want := range wantTop {
+		if topItems[i].Label != want {
+			t.Fatalf("顶层菜单[%d]标题不符: got=%q want=%q", i, topItems[i].Label, want)
+		}
+	}
+
+	mustItem := func(id string) *mygo.MenuItem {
+		t.Helper()
+		it := appMenu.ItemByID(id)
+		if it == nil {
+			t.Fatalf("菜单项 %q 未找到", id)
+		}
+		return it
+	}
+
+	// 1. 校验快捷键与系统设置、关于、账号管理、AI 设置、存储清理的联动（含弹窗互斥）
+	if got := mustItem(menuIDAppSettings).Accelerator; got != "CmdOrCtrl+," {
+		t.Fatalf("系统设置快捷键不符: got=%q", got)
+	}
+	if got := mustItem(menuIDFileCompose).Accelerator; got != "CmdOrCtrl+N" {
+		t.Fatalf("写新邮件快捷键不符: got=%q", got)
+	}
+	if got := mustItem(menuIDFileSync).Accelerator; got != "CmdOrCtrl+R" {
+		t.Fatalf("同步快捷键不符: got=%q", got)
+	}
+	if got := mustItem(menuIDViewPalette).Accelerator; got != "CmdOrCtrl+K" {
+		t.Fatalf("命令面板快捷键不符: got=%q", got)
+	}
+
+	mustItem(menuIDAppAbout).Click(nil, nil)
+	tt.Advance(150 * time.Millisecond)
+	if !m.settingsOpen.Peek() || m.settingsTab.Peek() != "about" {
+		t.Fatalf("点击关于 Plume 后应打开设置关于页，open=%v tab=%q", m.settingsOpen.Peek(), m.settingsTab.Peek())
+	}
+
+	mustItem(menuIDAppAccounts).Click(nil, nil)
+	tt.Advance(150 * time.Millisecond)
+	if !m.manageAccountsOpen.Peek() || m.settingsOpen.Peek() {
+		t.Fatalf("点击管理邮箱账号后应打开账号弹窗并关闭设置弹窗，accounts=%v settings=%v", m.manageAccountsOpen.Peek(), m.settingsOpen.Peek())
+	}
+
+	mustItem(menuIDAppAISettings).Click(nil, nil)
+	tt.Advance(150 * time.Millisecond)
+	if !m.settingsOpen.Peek() || m.settingsTab.Peek() != "ai" || m.manageAccountsOpen.Peek() {
+		t.Fatalf("点击 AI 助手设置后应切到 ai 页并关闭账号弹窗，open=%v tab=%q accounts=%v", m.settingsOpen.Peek(), m.settingsTab.Peek(), m.manageAccountsOpen.Peek())
+	}
+
+	mustItem(menuIDFileStorage).Click(nil, nil)
+	tt.Advance(150 * time.Millisecond)
+	if !m.settingsOpen.Peek() || m.settingsTab.Peek() != "storage" {
+		t.Fatalf("点击存储与清理后应切到 storage 页，open=%v tab=%q", m.settingsOpen.Peek(), m.settingsTab.Peek())
+	}
+	m.CloseSettings()
+
+	// 2. 校验写新邮件、命令面板与快捷视图切换
+	mustItem(menuIDFileCompose).Click(nil, nil)
+	tt.Advance(150 * time.Millisecond)
+	if !m.composeOpen.Peek() {
+		t.Fatal("点击写新邮件后撰写弹窗应打开")
+	}
+	m.composeOpen.Set(false)
+
+	// 验证命令面板菜单项开关状态切换（独立模型，避免触发 MyGo 上游 command.Palette 内部 list.KeepFocus OwnedWrites）
+	mPalette := NewMailModel(nil, true)
+	ctrlPalette := newAppMenuController(mPalette, nil)
+	paletteItem := ctrlPalette.AppMenu().ItemByID(menuIDViewPalette)
+	paletteItem.Click(nil, nil)
+	if !mPalette.palette.Open.Peek() {
+		t.Fatal("点击命令面板后应打开命令面板")
+	}
+	paletteItem.Click(nil, nil)
+	if mPalette.palette.Open.Peek() {
+		t.Fatal("再次点击命令面板后应关闭命令面板")
+	}
+
+	mustItem(menuIDViewGoFlagged).Click(nil, nil)
+	tt.Advance(150 * time.Millisecond)
+	if m.activeView.Peek() != ViewFlagged {
+		t.Fatalf("点击前往红旗邮件后视图应为 ViewFlagged，实际=%v", m.activeView.Peek())
+	}
+	mustItem(menuIDViewGoInbox).Click(nil, nil)
+	tt.Advance(150 * time.Millisecond)
+
+	// 2.1 校验「邮件」菜单对当前选中邮件的操作（标星、AI 摘要）
+	origStar := m.selectedMessage.Peek().Starred
+	mustItem(menuIDMailToggleStar).Click(nil, nil)
+	tt.Advance(150 * time.Millisecond)
+	if m.selectedMessage.Peek().Starred == origStar {
+		t.Fatal("点击切换红旗标星后选中邮件标星状态应反转")
+	}
+	mustItem(menuIDMailAISummary).Click(nil, nil)
+	tt.Advance(150 * time.Millisecond)
+	if !m.aiSummaryOpen.Peek() {
+		t.Fatal("点击 AI 邮件摘要后摘要面板应展开")
+	}
+
+	// 3. 校验外观模式单选与 model.SetThemeMode 双向同步
+	mustItem(menuIDViewThemeDark).Click(nil, nil)
+	tt.Advance(150 * time.Millisecond)
+	if m.themeMode.Peek() != "dark" || !mustItem(menuIDViewThemeDark).IsChecked() || mustItem(menuIDViewThemeLight).IsChecked() {
+		t.Fatalf("切到深色模式后菜单单选态未同步，mode=%q dark=%v light=%v",
+			m.themeMode.Peek(), mustItem(menuIDViewThemeDark).IsChecked(), mustItem(menuIDViewThemeLight).IsChecked())
+	}
+	m.SetThemeMode("light")
+	if !mustItem(menuIDViewThemeLight).IsChecked() || mustItem(menuIDViewThemeDark).IsChecked() {
+		t.Fatalf("代码侧切换浅色模式后菜单单选态未同步，light=%v dark=%v",
+			mustItem(menuIDViewThemeLight).IsChecked(), mustItem(menuIDViewThemeDark).IsChecked())
+	}
+
+	// 4. 校验检查更新徽标联动（有新版本 / 下载中 / 待重启）
+	checkItem := mustItem(menuIDAppCheckUpdate)
+	if checkItem.Badge != "" {
+		t.Fatalf("初始检查更新徽标应为空，实际=%q", checkItem.Badge)
+	}
+	m.applyUpdateStatus(UpdateStatus{Enabled: true, Available: "0.2.0"})
+	if checkItem.Badge != "有新版本" {
+		t.Fatalf("发现新版本后徽标应为「有新版本」，实际=%q", checkItem.Badge)
+	}
+	m.updateDownloadingSig.Set(true)
+	m.syncMenu()
+	if checkItem.Badge != "下载中" {
+		t.Fatalf("下载更新中徽标应为「下载中」，实际=%q", checkItem.Badge)
+	}
+	m.updateDownloadingSig.Set(false)
+	m.applyUpdateStatus(UpdateStatus{Enabled: true, Available: "0.2.0", Installed: true, InstalledVersion: "0.2.0"})
+	if checkItem.Badge != "待重启" {
+		t.Fatalf("安装完成后徽标应为「待重启」，实际=%q", checkItem.Badge)
+	}
+
+	// 5. 校验帮助菜单外链与 Dock 菜单基本项
+	mustItem(menuIDHelpGitHub).Click(nil, nil)
+	mustItem(menuIDHelpIssues).Click(nil, nil)
+	if len(openedURLs) != 2 || !strings.Contains(openedURLs[0], "github.com/") || !strings.HasSuffix(openedURLs[1], "/issues") {
+		t.Fatalf("帮助菜单外链异常: %+v", openedURLs)
+	}
+	if len(ctrl.DockMenu().Items()) < 5 {
+		t.Fatalf("Dock 菜单项数量过少: %d", len(ctrl.DockMenu().Items()))
+	}
+	if showCount == 0 {
+		t.Fatal("菜单交互应调用 showWindowFn 唤起主窗口")
+	}
+
+	tt.Advance(200 * time.Millisecond)
 	assertZeroSignalViolations(t, tt)
 }
