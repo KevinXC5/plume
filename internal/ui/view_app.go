@@ -27,6 +27,14 @@ func BuildAppView(m *MailModel) func() {
 			m.onThemeChange(dark)
 		})
 
+		// 未读邮件数量与 macOS 菜单栏、Windows 系统托盘及系统角标实时联动
+		myui.Watch(m.unreadCount.Get, func(unread, prev int) {
+			if unread == prev || m.onUnreadChange == nil {
+				return
+			}
+			m.onUnreadChange(unread)
+		})
+
 		// 无论点击关闭按钮、遮罩或按 Esc 关闭邮箱管理弹窗，均立刻取消在途连接并复位表单状态
 		myui.Watch(m.manageAccountsOpen.Get, func(open, prev bool) {
 			if prev && !open {

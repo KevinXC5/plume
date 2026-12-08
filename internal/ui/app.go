@@ -91,9 +91,18 @@ func Run(opts RunOptions) error {
 	// quitting 为 true 时才允许窗口真正关闭并退出进程；常规点击关闭按钮/Cmd+W 仅隐藏窗口到后台常驻。
 	var quitting atomic.Bool
 	var (
-		trayMu  sync.Mutex
-		appTray *mygo.Tray
+		trayMu   sync.Mutex
+		trayCtrl *trayController
 	)
+
+	model.onUnreadChange = func(unread int) {
+		trayMu.Lock()
+		tc := trayCtrl
+		trayMu.Unlock()
+		if tc != nil {
+			tc.UpdateUnread(unread)
+		}
+	}
 
 	showMainWindow := func() {
 		win := model.win
@@ -200,72 +209,45 @@ func Run(opts RunOptions) error {
 			}
 		})
 
-		// Windows（及非 macOS 桌面平台）隐藏窗口后会离开任务栏，需常驻系统托盘图标供随时唤起或退出。
-		if runtime.GOOS != "darwin" {
-			trayMenu := mygo.NewMenu([]*mygo.MenuItem{
-				{
-					ID:    "plume-tray-show",
-					Label: "显示 Plume",
-					Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-						showMainWindow()
-					},
-				},
-				{
-					ID:    "plume-tray-compose",
-					Label: "写邮件",
-					Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-						showMainWindow()
-						model.dispatch(func() {
-							model.OpenCompose("", "", "")
-						})
-					},
-				},
-				{
-					ID:    "plume-tray-sync",
-					Label: "立即同步",
-					Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-						model.dispatch(func() {
-							model.RefreshInbox()
-						})
-					},
-				},
-				mygo.Separator(),
-				{
-					ID:          "plume-tray-quit",
-					Label:       "退出 Plume",
-					Accelerator: "Ctrl+Q",
-					Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-						mygo.App.Quit()
-					},
-				},
-			})
-			initTrayIcon := embeddedIconLight
-			if mygo.Theme.IsDark() {
-				initTrayIcon = embeddedIconDark
-			}
-			if t, terr := mygo.NewTray(mygo.TrayOptions{
-				ID:      "plume-main-tray",
-				Icon:    initTrayIcon,
-				ToolTip: "Plume 邮件客户端",
-				Menu:    trayMenu,
-			}); terr == nil {
-				trayMu.Lock()
-				appTray = t
-				trayMu.Unlock()
-				t.OnClick(func() {
-					showMainWindow()
+		// macOS 菜单栏与 Windows（及其他桌面平台）系统托盘：常驻后台并实时显示未读邮件数量。
+		tc := newTrayController(model.unreadCount.Peek(), trayCallbacks{
+			OnShowWindow: func() {
+				showMainWindow()
+			},
+			OnOpenUnread: func() {
+				showMainWindow()
+				model.dispatch(func() {
+					model.CloseSettings()
+					model.SelectQuickView(ViewAllUnread)
 				})
-				t.OnAppearanceChange(func() {
-					icon := embeddedIconLight
-					if t.Dark() {
-						icon = embeddedIconDark
-					}
-					_ = t.SetIcon(icon, false)
+			},
+			OnOpenInbox: func() {
+				showMainWindow()
+				model.dispatch(func() {
+					model.CloseSettings()
+					model.SelectQuickView(ViewAllInbox)
 				})
-			} else {
-				log.Printf("[ui] 创建系统托盘图标失败: %v", terr)
-			}
-		}
+			},
+			OnOpenCompose: func() {
+				showMainWindow()
+				model.dispatch(func() {
+					model.OpenCompose("", "", "")
+				})
+			},
+			OnSyncNow: func() {
+				model.dispatch(func() {
+					model.RefreshInbox()
+				})
+			},
+			OnQuit: func() {
+				mygo.App.Quit()
+			},
+		})
+		trayMu.Lock()
+		trayCtrl = tc
+		trayMu.Unlock()
+		// 兜底补刷一次，确保初始化期间发生的未读变动也立即同步到托盘
+		tc.UpdateUnread(model.unreadCount.Peek())
 
 		// 创建窗口级单例原生 WKWebView 复用渲染 HTML 邮件（ScrollToContainer 避免双滚动条）
 		if wv, werr := win.NewWebView(mygo.WebViewOptions{
@@ -433,11 +415,11 @@ func Run(opts RunOptions) error {
 					body = "您收到新邮件"
 				}
 				if len(ev.Messages) > 1 {
-					body = first.FromName + " 等发来 " + strconv.Itoa(len(ev.Messages)) + " 封新邮件"
+					body = sender + " 等发来 " + strconv.Itoa(len(ev.Messages)) + " 封新邮件"
 				}
 				n := mygo.NewNotification(mygo.NotificationOptions{
 					ID:       "plume-mail-" + first.ID,
-					Title:    first.FromName + " · " + ev.Account.Label,
+					Title:    title,
 					Subtitle: sub,
 					Body:     body,
 					Silent:   !model.notifySound.Peek(),
@@ -483,11 +465,11 @@ func Run(opts RunOptions) error {
 			model.RecordWindowBounds(b.X, b.Y, b.Width, b.Height, model.win.IsMaximized())
 		}
 		trayMu.Lock()
-		t := appTray
-		appTray = nil
+		tc := trayCtrl
+		trayCtrl = nil
 		trayMu.Unlock()
-		if t != nil {
-			t.Destroy()
+		if tc != nil {
+			tc.Destroy()
 		}
 		select {
 		case <-model.stopCh:

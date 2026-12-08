@@ -275,6 +275,7 @@ type MailModel struct {
 	// 外部钩子（真机运行时注入）
 	onThemeModeChange func(mode string)
 	onThemeChange     func(dark bool)
+	onUnreadChange    func(unread int)
 	onLoadHTML        func(html string, dark bool)
 	onMenuSync        func()
 
