@@ -1138,3 +1138,100 @@ func TestAggregatedGroupContextDeleteAndBatchExpansion(t *testing.T) {
 
 	assertZeroSignalViolations(t, tt)
 }
+
+func TestNewMailNotifyChannelRoutingAndMacOSPlacement(t *testing.T) {
+	// 1. 校验前后台智能分流规则：双开时前台仅应用内弹窗、后台仅系统通知；单开时严格按单项投递
+	cases := []struct {
+		name         string
+		notifyOn     bool
+		sysOn        bool
+		sysSupported bool
+		inAppOn      bool
+		windowActive bool
+		wantInApp    bool
+		wantSys      bool
+	}{
+		{"总开关关闭", false, true, true, true, true, false, false},
+		{"双开且窗口前台活跃_仅弹应用内卡片", true, true, true, true, true, true, false},
+		{"双开且窗口后台未聚焦_仅推系统通知", true, true, true, true, false, false, true},
+		{"仅开系统通知_前台也发系统通知", true, true, true, false, true, false, true},
+		{"仅开系统通知_后台发系统通知", true, true, true, false, false, false, true},
+		{"仅开应用内弹窗_前台弹卡片", true, false, true, true, true, true, false},
+		{"仅开应用内弹窗_后台弹卡片", true, false, true, true, false, true, false},
+		{"双开但环境不支持系统通知_退回应用内卡片", true, true, false, true, false, true, false},
+	}
+	for _, tc := range cases {
+		gotInApp, gotSys := resolveNewMailNotifyChannels(tc.notifyOn, tc.sysOn, tc.sysSupported, tc.inAppOn, tc.windowActive)
+		if gotInApp != tc.wantInApp || gotSys != tc.wantSys {
+			t.Fatalf("%s: got=(inApp=%v, sys=%v), want=(inApp=%v, sys=%v)",
+				tc.name, gotInApp, gotSys, tc.wantInApp, tc.wantSys)
+		}
+	}
+
+	orig := platformOverride
+	t.Cleanup(func() { platformOverride = orig })
+
+	sampleEv := mail.NewMailEvent{
+		Account: mail.AccountConfig{
+			Label:    "163",
+			Provider: mail.Provider163,
+		},
+		Messages: []mail.Message{
+			{
+				ID:        "notify-pos-1",
+				FromName:  "kevinxc",
+				FromEmail: "kevin@example.com",
+				Subject:   "Re: test",
+				Snippet:   "这是一封用于校验应用内通知卡片位置的测试邮件",
+				Date:      time.Now(),
+			},
+		},
+	}
+
+	// 2. macOS 平台：应用内新邮件弹窗锚定在窗口右下角，彻底避开 macOS 屏幕右上角系统通知横幅
+	platformOverride = "darwin"
+	mMac := NewMailModel(nil, true)
+	const winH float32 = 880
+	ttMac := myui.NewTester(BuildAppView(mMac), 1320, winH)
+	ttMac.Advance(200 * time.Millisecond)
+	mMac.ShowNewMailPopup(sampleEv)
+	ttMac.Advance(300 * time.Millisecond)
+
+	rectMac, ok := ttMac.Find("实时推送已送达")
+	if !ok {
+		t.Fatal("macOS 下应渲染应用内新邮件弹窗")
+	}
+	if rectMac.Y < winH/2 {
+		t.Fatalf("macOS 下应用内新邮件弹窗应位于窗口下半区（右下角）避让系统通知，实际 Y=%.1f (winH=%.1f)", rectMac.Y, winH)
+	}
+
+	// 当更新浮动卡片同时显示时，macOS 右下角新邮件弹窗应自动上移避让
+	mMac.updateInstalledSig.Set(true)
+	mMac.updateInstalledVerSig.Set("9.9.9")
+	ttMac.Advance(300 * time.Millisecond)
+	rectMacRaised, ok := ttMac.Find("实时推送已送达")
+	if !ok {
+		t.Fatal("更新卡片存在时应用内新邮件弹窗应保持可见")
+	}
+	if rectMacRaised.Y >= rectMac.Y-80 {
+		t.Fatalf("更新卡片显示时 macOS 新邮件弹窗应明显上移避让，之前 Y=%.1f 之后 Y=%.1f", rectMac.Y, rectMacRaised.Y)
+	}
+	assertZeroSignalViolations(t, ttMac)
+
+	// 3. Windows 平台：系统通知位于屏幕右下角，应用内新邮件弹窗保持在窗口右上角
+	platformOverride = "windows"
+	mWin := NewMailModel(nil, true)
+	ttWin := myui.NewTester(BuildAppView(mWin), 1320, winH)
+	ttWin.Advance(200 * time.Millisecond)
+	mWin.ShowNewMailPopup(sampleEv)
+	ttWin.Advance(300 * time.Millisecond)
+
+	rectWin, ok := ttWin.Find("实时推送已送达")
+	if !ok {
+		t.Fatal("Windows 下应渲染应用内新邮件弹窗")
+	}
+	if rectWin.Y > winH/2 {
+		t.Fatalf("Windows 下应用内新邮件弹窗应位于窗口上半区（右上角），实际 Y=%.1f (winH=%.1f)", rectWin.Y, winH)
+	}
+	assertZeroSignalViolations(t, ttWin)
+}

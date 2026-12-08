@@ -381,8 +381,12 @@ func Run(opts RunOptions) error {
 
 		win.Show()
 
+		isMainWindowActive := func() bool {
+			return win != nil && !win.IsDestroyed() && win.IsVisible() && !win.IsMinimized() && win.IsFocused()
+		}
+
 		// 绑定新邮件到达回调（由 IMAP IDLE 实时推送、后台定时同步与手动刷新统一去重触发）：
-		// 毫秒级刷新列表 + 弹出应用内右上角卡片 + 投递原生系统桌面通知（应用 Cmd+H 隐藏时仍可及时触达）
+		// 毫秒级刷新列表，并按窗口前后台状态智能分流应用内弹窗与系统桌面通知，避免双重提醒重叠
 		pushCtx, pushCancel := context.WithCancel(context.Background())
 		engine.SetOnNewMail(func(ev mail.NewMailEvent) {
 			model.reloadFromEngine()
@@ -393,17 +397,19 @@ func Run(opts RunOptions) error {
 			sysOn := model.notifySystem.Peek()
 			inAppOn := model.notifyInAppPopup.Peek()
 			sysSupported := model.notifySysSupported.Peek() || mygo.NotificationsSupported()
+			windowActive := isMainWindowActive()
+			showInApp, sendSystem := resolveNewMailNotifyChannels(notifyOn, sysOn, sysSupported, inAppOn, windowActive)
 			acctLabel := strings.TrimSpace(ev.Account.Label)
 			if acctLabel == "" {
 				acctLabel = string(ev.Account.Provider)
 			}
-			log.Printf("[notify] 收到 %d 封新未读邮件 (account=%s, enabled=%v, system=%v, supported=%v, inApp=%v)",
-				len(ev.Messages), acctLabel, notifyOn, sysOn, sysSupported, inAppOn)
-			if !notifyOn {
+			log.Printf("[notify] 收到 %d 封新未读邮件 (account=%s, enabled=%v, system=%v, supported=%v, inApp=%v, active=%v -> showInApp=%v, sendSystem=%v)",
+				len(ev.Messages), acctLabel, notifyOn, sysOn, sysSupported, inAppOn, windowActive, showInApp, sendSystem)
+			if !showInApp && !sendSystem {
 				return
 			}
 			previewOn := model.notifyPreview.Peek()
-			if inAppOn {
+			if showInApp {
 				popupEv := ev
 				if !previewOn {
 					msgsCopy := make([]mail.Message, len(ev.Messages))
@@ -416,7 +422,7 @@ func Run(opts RunOptions) error {
 				model.ShowNewMailPopup(popupEv)
 			}
 			first := ev.Messages[0]
-			if sysOn && sysSupported {
+			if sendSystem {
 				sender := strings.TrimSpace(first.FromName)
 				if sender == "" {
 					sender = strings.TrimSpace(first.FromEmail)

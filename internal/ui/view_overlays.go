@@ -98,6 +98,7 @@ func renderOverlays(m *MailModel) {
 	renderCommandPalette(m)
 	renderNewMailBanner(
 		m.newMailPopup,
+		func() bool { return m.updateFloatingCardMode() != updateBannerNone },
 		m.OpenNewMailFromPopup,
 		m.MarkNewMailReadFromPopup,
 		func() { m.DismissNewMailPopup(0) },
@@ -2485,11 +2486,11 @@ func renderSettingsNotificationsTab(m *MailModel) {
 				renderSettingsToggle(m.notifyEnabled, func(v bool) { m.SetNotifyEnabled(v) })
 			})
 			renderSettingsDivider()
-			renderSettingsRow("系统桌面通知", "通过 macOS / Windows 系统通知中心实时推送新邮件（若未弹出请检查系统通知权限）", func() {
+			renderSettingsRow("系统桌面通知", "通过系统通知中心推送新邮件，应用在前台时自动改用应用内弹窗", func() {
 				renderSettingsToggle(m.notifySystem, func(v bool) { m.SetNotifySystem(v) })
 			})
 			renderSettingsDivider()
-			renderSettingsRow("应用内新邮件弹窗", "新邮件到达时在窗口右上角弹出可交互预览卡片", func() {
+			renderSettingsRow("应用内新邮件弹窗", "新邮件到达时在窗口内弹出可交互预览卡片", func() {
 				renderSettingsToggle(m.notifyInAppPopup, func(v bool) { m.SetNotifyInAppPopup(v) })
 			})
 		})
@@ -3969,10 +3970,18 @@ func renderArcToastViewport(m *MailModel) {
 		v.Style(
 			s.Position(s.Absolute),
 			s.Bottom(func() s.Length {
-				if m.updateFloatingCardMode() != updateBannerNone {
+				hasUpdate := m.updateFloatingCardMode() != updateBannerNone
+				hasBottomMail := newMailBannerBottomAnchored() && m.newMailPopup.Get() != nil
+				switch {
+				case hasUpdate && hasBottomMail:
+					return s.Px(344)
+				case hasBottomMail:
+					return s.Px(208)
+				case hasUpdate:
 					return s.Px(148)
+				default:
+					return s.Px(20)
 				}
-				return s.Px(20)
 			}),
 			s.Right(24),
 			s.Gap(8),

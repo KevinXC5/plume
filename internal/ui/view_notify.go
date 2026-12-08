@@ -19,10 +19,35 @@ type NewMailPopupItem struct {
 	ExtraCount int
 }
 
-// renderNewMailBanner 渲染位于窗口右上角的高颜值新邮件悬浮通知卡片（完全自包含，可一行挂接到叠加层）。
+// newMailBannerBottomAnchored 返回应用内新邮件弹窗是否应锚定在窗口右下角。
+// macOS 系统通知横幅固定出现在屏幕右上角，应用内弹窗放在窗口右下角可彻底避免重叠；
+// Windows 系统通知在屏幕右下角，应用内弹窗保持在窗口右上角互不干扰。
+func newMailBannerBottomAnchored() bool {
+	return isDarwinUI()
+}
+
+// resolveNewMailNotifyChannels 根据通知开关与主窗口前台活跃状态决定本次新邮件的投递通道：
+// - 系统通知与应用内弹窗同时开启时，前台聚焦仅弹应用内卡片，后台/未聚焦仅推系统通知，杜绝双重弹窗重叠；
+// - 仅开启其中一项（或运行环境不支持系统通知）时，严格按已开启通道投递。
+func resolveNewMailNotifyChannels(notifyOn, sysOn, sysSupported, inAppOn, windowActive bool) (showInApp, sendSystem bool) {
+	if !notifyOn {
+		return false, false
+	}
+	canSys := sysOn && sysSupported
+	if canSys && inAppOn {
+		if windowActive {
+			return true, false
+		}
+		return false, true
+	}
+	return inAppOn, canSys
+}
+
+// renderNewMailBanner 渲染应用内新邮件悬浮通知卡片（完全自包含，可一行挂接到叠加层）。
 // 采用有限时长的弹簧入场与平滑淡出动效，零无限循环动画，静置保持 0.0% CPU。
 func renderNewMailBanner(
 	item *myui.Signal[*NewMailPopupItem],
+	hasUpdateCard func() bool,
 	onOpen func(mail.Message),
 	onMarkRead func(mail.Message),
 	onDismiss func(),
@@ -42,12 +67,13 @@ func renderNewMailBanner(
 	myui.For(items, func(ev NewMailPopupItem) string {
 		return fmt.Sprintf("new-mail-banner:%d:%s", ev.Seq, ev.Message.ID)
 	}, func(ev NewMailPopupItem) {
-		renderNewMailBannerCard(ev, onOpen, onMarkRead, onDismiss)
+		renderNewMailBannerCard(ev, hasUpdateCard, onOpen, onMarkRead, onDismiss)
 	})
 }
 
 func renderNewMailBannerCard(
 	ev NewMailPopupItem,
+	hasUpdateCard func() bool,
 	onOpen func(mail.Message),
 	onMarkRead func(mail.Message),
 	onDismiss func(),
@@ -95,9 +121,19 @@ func renderNewMailBannerCard(
 		provider = msg.Provider
 	}
 
+	anchorStyle := s.Top(58)
+	if newMailBannerBottomAnchored() {
+		anchorStyle = s.Bottom(func() s.Length {
+			if hasUpdateCard != nil && hasUpdateCard() {
+				return s.Px(156)
+			}
+			return s.Px(20)
+		})
+	}
+
 	myui.Column().Style(
 		s.Position(s.Absolute),
-		s.Top(58),
+		anchorStyle,
 		s.Right(18),
 		s.Width(364),
 		s.Radius(14),

@@ -1682,7 +1682,7 @@ func (m *MailModel) SendTestNotification() {
 				m.flashActionState(m.notifyTestState, ActionError, 2400*time.Millisecond)
 				return
 			}
-			m.flashTransientMessage(m.notifyTestMsg, "测试通知已发送，请留意系统通知中心与右上角卡片", 3600*time.Millisecond)
+			m.flashTransientMessage(m.notifyTestMsg, "测试通知已发送，请留意系统通知中心与应用内卡片", 3600*time.Millisecond)
 			m.flashActionState(m.notifyTestState, ActionSuccess, 1800*time.Millisecond)
 		})
 	}()
