@@ -249,10 +249,10 @@ func estimateExpandedPillWidth(label string) float32 {
 			textW += 12.2
 		}
 	}
-	// 左内边距 7 + 图标 16 + 间距 6 + 文字宽 + 右内边距 11 + 边框 2
-	w := 42 + textW
-	if w < 56 {
-		w = 56
+	// 左内边距 5 + 图标 16 + 间距 5 + 文字宽 + 右内边距 9 + 边框 2
+	w := 37 + textW
+	if w < 52 {
+		w = 52
 	}
 	return w
 }
@@ -393,7 +393,7 @@ func renderArcExpandingButtonGroup(
 	items []ArcExpandingAction,
 ) {
 	myui.Row().Style(
-		s.Padding(3),
+		s.Padding(2),
 		s.Radius(999),
 		s.Background(colExpandTrackBg),
 		s.BorderWidth(1),
@@ -424,7 +424,7 @@ func renderArcExpandingButtonGroup(
 			}
 
 			el := myui.Row().Label(item.Label).Style(
-				s.Height(28),
+				s.Height(24),
 				s.Width(func() s.Length {
 					if isExpanded.Get() {
 						if item.ExpandedWidth > 0 {
@@ -432,9 +432,9 @@ func renderArcExpandingButtonGroup(
 						}
 						return s.Px(estimateExpandedPillWidth(currentLabel()))
 					}
-					return s.Px(30)
+					return s.Px(28)
 				}),
-				s.Padding(0, 7),
+				s.Padding(0, 5),
 				s.Radius(999),
 				s.Align(s.Center),
 				s.Justify(s.Start),
@@ -494,8 +494,8 @@ func renderArcExpandingButtonGroup(
 						}
 						return item.Icon
 					}).Style(
-						s.Width(14.5),
-						s.Height(14.5),
+						s.Width(14),
+						s.Height(14),
 						s.TextColor(func() s.Color {
 							if isConfirm.Get() {
 								return colArcSuccessIcon
@@ -515,7 +515,7 @@ func renderArcExpandingButtonGroup(
 				})
 
 				myui.Box().Style(
-					s.Padding(0, 0, 0, 6),
+					s.Padding(0, 0, 0, 5),
 					s.NoShrink(true),
 					s.Opacity(func() float32 {
 						if isExpanded.Get() {
@@ -540,7 +540,7 @@ func renderArcExpandingButtonGroup(
 						}
 						return item.Label
 					}).Style(
-						s.FontSize(12),
+						s.FontSize(11.5),
 						s.FontWeight(s.Medium),
 						s.SingleLine(true),
 						s.NoShrink(true),
