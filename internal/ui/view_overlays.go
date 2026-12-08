@@ -1172,18 +1172,23 @@ func renderEditAccountPane(m *MailModel) {
 			s.Align(s.Center),
 			s.Justify(s.SpaceBetween),
 		).Children(func() {
-			myui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
-				myui.Box().Style(
-					s.Width(10), s.Height(10), s.Radius(5),
-					s.Background(func() s.Color {
-						if hex := m.imapColorHex.Get(); hex != "" {
-							return s.Hex(hex)
-						}
-						return colAccentBlue
-					}),
-				)
-				myui.Column().Style(s.Gap(1)).Children(func() {
-					myui.Text(m.imapEmail).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
+			myui.Row().Style(s.Align(s.Center), s.Gap(12)).Children(func() {
+				myui.DynamicOn(m.addProviderType.Get, func(pt mail.ProviderType) {
+					renderProviderTileStatic(pt, 36, true)
+				})
+				myui.Column().Style(s.Gap(2)).Children(func() {
+					myui.Row().Style(s.Align(s.Center), s.Gap(7)).Children(func() {
+						myui.Text(m.imapEmail).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
+						myui.Box().Style(
+							s.Width(8), s.Height(8), s.Radius(4), s.NoShrink(true),
+							s.Background(func() s.Color {
+								if hex := m.imapColorHex.Get(); hex != "" {
+									return s.Hex(hex)
+								}
+								return colAccentBlue
+							}),
+						)
+					})
 					myui.Text(func() string {
 						return mail.PresetByType(m.addProviderType.Get()).Title
 					}).Style(s.FontSize(11.5), s.TextColor(colTextMuted))
@@ -1320,64 +1325,144 @@ func renderEditAccountPane(m *MailModel) {
 	})
 }
 
+// providerCardMeta 返回服务商选择卡片上展示的精炼标题与域名/协议副标。
+func providerCardMeta(pt mail.ProviderType, fallback string) (name, domain string) {
+	switch pt {
+	case mail.ProviderGmail:
+		return "Gmail", "gmail.com"
+	case mail.ProviderQQ:
+		return "QQ 邮箱", "qq.com"
+	case mail.Provider163:
+		return "网易 163", "163.com"
+	case mail.ProviderICloud:
+		return "iCloud", "icloud.com"
+	case mail.ProviderIMAP:
+		return "自定义", "IMAP / SMTP"
+	default:
+		return fallback, "IMAP / SMTP"
+	}
+}
+
 // renderAddAccountPane 右侧「添加新邮箱账号」向导面板。
 func renderAddAccountPane(m *MailModel) {
 	myui.Column().Style(
 		s.Width(s.Fill),
 		s.Padding(20, 24),
-		s.Gap(16),
+		s.Gap(14),
 	).Children(func() {
-		// 服务商分段选择轨道
+		// 5 列等宽品牌服务商选择卡片网格（带统一 Logo 瓷片底座、Magic Move 选中滑移底壳与右上角勾标）
 		myui.Row().Style(
 			s.Width(s.Fill),
-			s.Height(36),
-			s.Padding(3),
-			s.Radius(10),
-			s.Background(colSegTrack),
-			s.Gap(2),
+			s.Gap(10),
 		).Children(func() {
 			for _, preset := range mail.AllPresets {
 				p := preset
+				cardTitle, cardSub := providerCardMeta(p.Type, p.ShortLabel)
 				isSel := myui.NewMemo(func() bool {
 					return m.addProviderType.Get() == p.Type
 				})
+				isHovered := myui.NewSignal(false)
+
 				myui.Box().Style(
 					s.Grow(1),
-					s.Height(s.Fill),
-					s.Radius(7),
+					s.MinWidth(0),
+					s.Height(94),
+					s.Radius(12),
 					s.Cursor(s.CursorPointer),
-					s.Pressed(s.Scale(0.97)),
+					s.Background(func() s.Color {
+						if isSel.Get() {
+							return s.Transparent
+						}
+						if isHovered.Get() {
+							return colProviderCardHoverBg
+						}
+						return colProviderCardBg
+					}),
+					s.BorderWidth(1),
+					s.BorderColor(func() s.Color {
+						if isSel.Get() {
+							return s.Transparent
+						}
+						if isHovered.Get() {
+							return colBorderStrong
+						}
+						return colBorder
+					}),
+					s.Shadow(func() s.BoxShadow {
+						if !isSel.Get() && isHovered.Get() {
+							return s.BoxShadow{X: 0, Y: 2, Blur: 8, Color: colProviderCardHoverShd}
+						}
+						return s.BoxShadow{}
+					}),
+					s.Pressed(s.Scale(0.98)),
 					myui.Animate(trTactile),
-				).OnClick(func() {
+				).OnHover(func(h bool) {
+					isHovered.Set(h)
+				}).OnClick(func() {
 					m.SelectAddProvider(p.Type)
 				}).Children(func() {
+					// 选中态高对比悬浮底壳：通过 Magic Move 物理弹簧在卡片间丝滑滑移
 					myui.Show(isSel, func() {
 						myui.Box().Style(
 							s.Position(s.Absolute),
 							s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
-							s.Radius(7),
-							s.Background(colSegThumb),
-							s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}),
+							s.Radius(12),
+							s.Background(colProviderCardSelBg),
+							s.BorderWidth(1.5),
+							s.BorderColor(colProviderCardSelBorder),
+							s.Shadow(s.BoxShadow{X: 0, Y: 4, Blur: 14, Color: colProviderCardSelShd}),
 							myui.Animate(trAddTab),
 						)
 					})
-					myui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), centerBoth, s.Gap(5)).Children(func() {
-						myui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Background(s.Hex(p.ColorHex)))
-						myui.Text(p.ShortLabel).Style(
-							s.FontSize(12.5),
-							s.FontWeight(func() s.Weight {
-								if isSel.Get() {
-									return s.Semibold
-								}
-								return s.Regular
-							}),
-							s.TextColor(func() s.Color {
-								if isSel.Get() {
-									return colTextPrimary
-								}
-								return colTextSecondary
-							}),
-						)
+
+					// 右上角精致选中对勾徽章
+					myui.Show(isSel, func() {
+						myui.Row().Style(
+							s.Position(s.Absolute),
+							s.Top(8), s.Right(8),
+							s.Width(16), s.Height(16), s.Radius(8),
+							centerBoth,
+							s.Background(colArcControlOn),
+							s.Enter(s.Opacity(0), s.Scale(0.65)),
+							myui.Animate(trTactile),
+						).Children(func() {
+							myui.Icon(icoCheck).Style(s.Width(9.5), s.Height(9.5), s.TextColor(colArcControlGlyph))
+						})
+					})
+
+					// 居中纵向排版：统一品牌 Logo 瓷片底座 + 品牌名 + 域名/协议副标
+					myui.Column().Style(
+						s.Width(s.Fill),
+						s.Height(s.Fill),
+						s.Padding(12, 10, 10, 10),
+						centerBoth,
+						s.Gap(7),
+					).Children(func() {
+						renderProviderTile(p.Type, 36, isSel)
+
+						myui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(2)).Children(func() {
+							myui.Text(cardTitle).Style(
+								s.FontSize(12.5),
+								s.SingleLine(true),
+								s.FontWeight(func() s.Weight {
+									if isSel.Get() {
+										return s.Semibold
+									}
+									return s.Medium
+								}),
+								s.TextColor(func() s.Color {
+									if isSel.Get() {
+										return colTextPrimary
+									}
+									return colTextSecondary
+								}),
+							)
+							myui.Text(cardSub).Style(
+								s.FontSize(10.5),
+								s.SingleLine(true),
+								s.TextColor(colTextMuted),
+							)
+						})
 					})
 				})
 			}
@@ -1419,11 +1504,11 @@ func renderAddProviderForm(m *MailModel, preset mail.ProviderPreset) {
 		s.Enter(s.Opacity(0), s.Y(4)),
 		myui.Animate(trReaderEnter),
 	).Children(func() {
-		// 服务商说明与获取链接
+		// 服务商说明与获取链接（带品牌 Logo 呼应顶部选择卡片）
 		myui.Row().Style(
 			s.Width(s.Fill),
 			s.Padding(12, 14),
-			s.Radius(10),
+			s.Radius(11),
 			s.Background(colMetaCardBg),
 			s.BorderWidth(1),
 			s.BorderColor(colBorder),
@@ -1431,9 +1516,12 @@ func renderAddProviderForm(m *MailModel, preset mail.ProviderPreset) {
 			s.Justify(s.SpaceBetween),
 			s.Gap(12),
 		).Children(func() {
-			myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-				myui.Text(preset.Title).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
-				myui.Text(preset.AuthHint).Style(s.FontSize(12), s.LineHeight(1.45), s.TextColor(colTextMuted))
+			myui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(12)).Children(func() {
+				renderProviderTileStatic(preset.Type, 34, true)
+				myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+					myui.Text(preset.Title).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
+					myui.Text(preset.AuthHint).Style(s.FontSize(12), s.LineHeight(1.45), s.TextColor(colTextMuted))
+				})
 			})
 			if preset.HelpURL != "" {
 				helpURL := preset.HelpURL
@@ -1443,7 +1531,7 @@ func renderAddProviderForm(m *MailModel, preset mail.ProviderPreset) {
 				).OnClick(func() {
 					go func() { _ = mygo.Shell.OpenExternal(helpURL) }()
 				}).Children(func() {
-					myui.Icon(icoGlobe).Style(s.Width(12), s.Height(12), s.TextColor(colTextSecondary))
+					myui.Icon(icoExternalLink).Style(s.Width(12), s.Height(12), s.TextColor(colTextSecondary))
 					myui.Text("获取授权码").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
 				})
 			}

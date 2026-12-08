@@ -81,21 +81,25 @@ func renderPlumeAppLogo(darkMode *myui.Signal[bool], size float32) {
 	})
 }
 
-// renderProviderBadge 渲染官方高清邮箱品牌 Logo（Gmail / QQ / 163 / iCloud）或同体量立体自定义邮局图标。
-func renderProviderBadge(pt mail.ProviderType, size float32) {
-	var src myui.ImageSource
+// providerLogoSource 返回指定邮箱服务商对应的 64×64 PNG 品牌图标源。
+func providerLogoSource(pt mail.ProviderType) myui.ImageSource {
 	switch pt {
 	case mail.ProviderGmail:
-		src = imgLogoGmail
+		return imgLogoGmail
 	case mail.ProviderQQ:
-		src = imgLogoQQ
+		return imgLogoQQ
 	case mail.Provider163:
-		src = imgLogo163
+		return imgLogo163
 	case mail.ProviderICloud:
-		src = imgLogoICloud
+		return imgLogoICloud
 	default:
-		src = imgLogoCustom
+		return imgLogoCustom
 	}
+}
+
+// renderProviderBadge 渲染官方高清邮箱品牌 Logo（Gmail / QQ / 163 / iCloud）或同体量立体自定义邮局图标。
+func renderProviderBadge(pt mail.ProviderType, size float32) {
+	src := providerLogoSource(pt)
 	if src != nil {
 		img := src
 		myui.Image(func() myui.ImageSource { return img }).Style(s.Width(size), s.Height(size), s.NoShrink(true))
@@ -115,6 +119,77 @@ func renderProviderBadge(pt mail.ProviderType, size float32) {
 		s.BorderColor(colBorder),
 	).Children(func() {
 		myui.Icon(icoMail).Style(s.Width(icoSize), s.Height(icoSize), s.TextColor(colTextSecondary))
+	})
+}
+
+func renderProviderLogoImg(pt mail.ProviderType, logoSize float32) {
+	src := providerLogoSource(pt)
+	if src != nil {
+		img := src
+		myui.Image(func() myui.ImageSource { return img }).Style(
+			s.Width(logoSize),
+			s.Height(logoSize),
+			s.NoShrink(true),
+		)
+		return
+	}
+	myui.Icon(icoMail).Style(s.Width(logoSize), s.Height(logoSize), s.TextColor(colTextSecondary))
+}
+
+func providerTileLogoSize(tileSize float32) float32 {
+	return tileSize * 0.60
+}
+
+// renderProviderTileStatic 渲染静态样式的品牌 Logo 圆角瓷片底座（无信号依赖，避免 StaticEffects）。
+func renderProviderTileStatic(pt mail.ProviderType, tileSize float32, accented bool) {
+	tint := providerTintFor(pt)
+	bg := colProviderTileBg
+	border := colProviderTileBorder
+	if accented {
+		bg = tint.bg
+		border = tint.border
+	}
+	myui.Row().Style(
+		s.Width(tileSize),
+		s.Height(tileSize),
+		s.Radius(tileSize*0.27),
+		s.NoShrink(true),
+		centerBoth,
+		s.Background(bg),
+		s.BorderWidth(1),
+		s.BorderColor(border),
+		s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colProviderTileShadow}),
+	).Children(func() {
+		renderProviderLogoImg(pt, providerTileLogoSize(tileSize))
+	})
+}
+
+// renderProviderTile 渲染响应选中信号的品牌 Logo 圆角瓷片底座，选中时浮现品牌柔和微光。
+func renderProviderTile(pt mail.ProviderType, tileSize float32, accented *myui.Memo[bool]) {
+	tint := providerTintFor(pt)
+	myui.Row().Style(
+		s.Width(tileSize),
+		s.Height(tileSize),
+		s.Radius(tileSize*0.27),
+		s.NoShrink(true),
+		centerBoth,
+		s.Background(func() s.Color {
+			if accented.Get() {
+				return tint.bg
+			}
+			return colProviderTileBg
+		}),
+		s.BorderWidth(1),
+		s.BorderColor(func() s.Color {
+			if accented.Get() {
+				return tint.border
+			}
+			return colProviderTileBorder
+		}),
+		s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colProviderTileShadow}),
+		myui.Animate(trTactile),
+	).Children(func() {
+		renderProviderLogoImg(pt, providerTileLogoSize(tileSize))
 	})
 }
 
@@ -175,6 +250,19 @@ var (
 	icoFileArchive  = lucideSVG(`<path d="M16 22h2a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v18"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><circle cx="10" cy="20" r="2"/><path d="M10 7V6"/><path d="M10 12v-1"/><path d="M10 18v-2"/>`)
 	icoFileVideo    = lucideSVG(`<path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/><rect x="2" y="6" width="14" height="12" rx="2"/>`)
 	icoFileAudio    = lucideSVG(`<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>`)
+
+	// Markdown 撰写工具栏专业矢量图标（标准 Lucide 24×24）
+	icoMdHeading       = lucideSVG(`<path d="M6 12h12"/><path d="M6 20V4"/><path d="M18 20V4"/>`)
+	icoMdBold          = lucideSVG(`<path d="M6 12h9a4 4 0 0 1 0 8H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h7a4 4 0 0 1 0 8"/>`)
+	icoMdItalic        = lucideSVG(`<line x1="19" x2="10" y1="4" y2="4"/><line x1="14" x2="5" y1="20" y2="20"/><line x1="15" x2="9" y1="4" y2="20"/>`)
+	icoMdStrikethrough = lucideSVG(`<path d="M16 4H9a3 3 0 0 0-2.83 4"/><path d="M14 12a4 4 0 0 1 0 8H6"/><line x1="4" x2="20" y1="12" y2="12"/>`)
+	icoMdList          = lucideSVG(`<path d="M3 12h.01"/><path d="M3 18h.01"/><path d="M3 6h.01"/><path d="M8 12h13"/><path d="M8 18h13"/><path d="M8 6h13"/>`)
+	icoMdListOrdered   = lucideSVG(`<path d="M10 12h11"/><path d="M10 18h11"/><path d="M10 6h11"/><path d="M4 10h2"/><path d="M4 6h1v4"/><path d="M6 18H4c0-1 2-2 2-3s-1-1.5-2-1"/>`)
+	icoMdListTodo      = lucideSVG(`<rect x="3" y="5" width="6" height="6" rx="1"/><path d="m3 17 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/>`)
+	icoMdQuote         = lucideSVG(`<path d="M17 6H3"/><path d="M21 12H8"/><path d="M21 18H8"/><path d="M3 12v6"/>`)
+	icoMdCodeBlock     = lucideSVG(`<path d="M10 9.5 8 12l2 2.5"/><path d="m14 9.5 2 2.5-2 2.5"/><rect width="18" height="18" x="3" y="3" rx="2"/>`)
+	icoMdLink          = lucideSVG(`<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>`)
+	icoMdDivider       = lucideSVG(`<line x1="3" x2="21" y1="12" y2="12"/><polyline points="8 8 12 4 16 8"/><polyline points="16 16 12 20 8 16"/>`)
 )
 
 // attachmentBadgeSpec 描述不同常见附件格式的视觉图标与色标。

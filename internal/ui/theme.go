@@ -7,6 +7,8 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
+
+	"github.com/KevinXC5/plume/internal/mail"
 )
 
 // Arc UI 浅/深色自适应语义调色板（包级一次性注册 s.LightDark，零视图树重建毫秒级换肤）
@@ -95,6 +97,17 @@ var (
 	colSecBtnBg     = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#23252B"))
 	colSecBtnHover  = s.LightDark(s.Hex("#F7F7F8"), s.Hex("#2B2E36"))
 	colSecBtnShadow = s.LightDark(s.RGBA(15, 23, 42, 0.05), s.RGBA(0, 0, 0, 0.30))
+
+	// 品牌服务商选择卡片与 Logo 瓷片底座语义令牌
+	colProviderCardBg        = s.LightDark(s.Hex("#FAFAFB"), s.Hex("#1C1D22"))
+	colProviderCardHoverBg   = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#23252C"))
+	colProviderCardSelBg     = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#252831"))
+	colProviderCardSelBorder = s.LightDark(s.Hex("#1F1F1F"), s.RGBA(255, 255, 255, 0.52))
+	colProviderCardHoverShd  = s.LightDark(s.RGBA(15, 23, 42, 0.05), s.RGBA(0, 0, 0, 0.24))
+	colProviderCardSelShd    = s.LightDark(s.RGBA(15, 23, 42, 0.09), s.RGBA(0, 0, 0, 0.38))
+	colProviderTileBg        = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#2A2D36"))
+	colProviderTileBorder    = s.LightDark(s.Hex("#EBECEF"), s.RGBA(255, 255, 255, 0.08))
+	colProviderTileShadow    = s.LightDark(s.RGBA(15, 23, 42, 0.06), s.RGBA(0, 0, 0, 0.28))
 
 	colBadgeDarkBg  = s.LightDark(s.Hex("#ECEEF2"), s.Hex("#2C2F37"))
 	colBadgeDarkFg  = s.LightDark(s.Hex("#171717"), s.Hex("#F3F4F6"))
@@ -372,6 +385,50 @@ func arcTheme(dark bool) *myui.Theme {
 		Active:     s.RGBA(84, 98, 234, 0.56),
 	}
 	return t
+}
+
+// providerTintPalette 为各主流邮箱品牌提供包级一次性注册的微光底色与柔和边框。
+type providerTintPalette struct {
+	bg     s.Color
+	border s.Color
+}
+
+var (
+	providerTintGmail = providerTintPalette{
+		bg:     s.LightDark(s.RGBA(234, 67, 53, 0.08), s.RGBA(234, 67, 53, 0.16)),
+		border: s.LightDark(s.RGBA(234, 67, 53, 0.24), s.RGBA(248, 113, 113, 0.34)),
+	}
+	providerTintQQ = providerTintPalette{
+		bg:     s.LightDark(s.RGBA(37, 99, 235, 0.08), s.RGBA(59, 130, 246, 0.16)),
+		border: s.LightDark(s.RGBA(37, 99, 235, 0.24), s.RGBA(96, 165, 250, 0.34)),
+	}
+	providerTint163 = providerTintPalette{
+		bg:     s.LightDark(s.RGBA(220, 38, 38, 0.08), s.RGBA(220, 38, 38, 0.16)),
+		border: s.LightDark(s.RGBA(220, 38, 38, 0.24), s.RGBA(248, 113, 113, 0.34)),
+	}
+	providerTintICloud = providerTintPalette{
+		bg:     s.LightDark(s.RGBA(2, 132, 199, 0.08), s.RGBA(14, 165, 233, 0.16)),
+		border: s.LightDark(s.RGBA(2, 132, 199, 0.24), s.RGBA(56, 189, 248, 0.34)),
+	}
+	providerTintCustom = providerTintPalette{
+		bg:     s.LightDark(s.RGBA(99, 102, 241, 0.09), s.RGBA(129, 140, 248, 0.16)),
+		border: s.LightDark(s.RGBA(99, 102, 241, 0.25), s.RGBA(129, 140, 248, 0.34)),
+	}
+)
+
+func providerTintFor(pt mail.ProviderType) providerTintPalette {
+	switch pt {
+	case mail.ProviderGmail:
+		return providerTintGmail
+	case mail.ProviderQQ:
+		return providerTintQQ
+	case mail.Provider163:
+		return providerTint163
+	case mail.ProviderICloud:
+		return providerTintICloud
+	default:
+		return providerTintCustom
+	}
 }
 
 func tagColorsForHex(hex string) (bg, fg s.Color) {
