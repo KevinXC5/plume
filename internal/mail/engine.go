@@ -25,7 +25,7 @@ type cachedAccountData struct {
 	SyncedAt time.Time `json:"syncedAt"`
 }
 
-// NewMailEvent 描述通过 IMAP IDLE 实时推送检测到的新到达未读邮件事件。
+// NewMailEvent 描述同步或实时推送检测到的新到达未读邮件事件。
 type NewMailEvent struct {
 	Account  AccountConfig
 	Messages []Message
@@ -86,12 +86,13 @@ type Engine struct {
 	folderPages      map[string]FolderPageState // "accountID\x00folderID" -> 远端历史分页状态
 
 	// 独立推送管理锁（绝不与 mu 嵌套加锁，杜绝死锁并支持动态增删账号启停 IDLE）
-	pushMu       sync.Mutex
-	pushCtx      context.Context
-	pushCancel   context.CancelFunc
-	pushGen      uint64
-	pushWatchers map[string]pushWatcherEntry
-	onNewMail    func(NewMailEvent)
+	pushMu            sync.Mutex
+	pushCtx           context.Context
+	pushCancel        context.CancelFunc
+	pushGen           uint64
+	pushWatchers      map[string]pushWatcherEntry
+	onNewMail         func(NewMailEvent)
+	notifiedRemoteIDs map[string]map[string]struct{} // accountID -> 本次运行已触发过通知的邮件标识去重集
 }
 
 func NewEngine(st *store.Store) (*Engine, error) {
@@ -100,16 +101,17 @@ func NewEngine(st *store.Store) (*Engine, error) {
 		syncLimit = clampSyncLimit(st.LoadPrefs().SyncLimit)
 	}
 	e := &Engine{
-		store:            st,
-		folders:          map[string][]Folder{},
-		messages:         map[string][]Message{},
-		providers:        map[string]Provider{},
-		lastFolderSync:   map[string]time.Time{},
-		inFlight:         map[string]bool{},
-		fullBodyInFlight: map[string]bool{},
-		defaultSyncLimit: syncLimit,
-		folderPages:      map[string]FolderPageState{},
-		pushWatchers:     map[string]pushWatcherEntry{},
+		store:             st,
+		folders:           map[string][]Folder{},
+		messages:          map[string][]Message{},
+		providers:         map[string]Provider{},
+		lastFolderSync:    map[string]time.Time{},
+		inFlight:          map[string]bool{},
+		fullBodyInFlight:  map[string]bool{},
+		defaultSyncLimit:  syncLimit,
+		folderPages:       map[string]FolderPageState{},
+		pushWatchers:      map[string]pushWatcherEntry{},
+		notifiedRemoteIDs: map[string]map[string]struct{}{},
 	}
 	if err := e.loadAccounts(); err != nil {
 		return nil, err
@@ -797,6 +799,18 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 		return nil, err
 	}
 
+	// 仅针对收件箱常规最新同步检测新到达未读邮件，且必须在流式 OnBatch 写入缓存前抓取基线快照，
+	// 避免定时同步/手动刷新提前把新邮件写入本地缓存后吞掉提醒。
+	trackNewMail := opts.Query == "" && opts.BeforeSeq == 0 && strings.EqualFold(targetBox, "INBOX")
+	var (
+		beforeRemoteIDs  map[string]struct{}
+		latestInboxDate  time.Time
+		hasInboxBaseline bool
+	)
+	if trackNewMail {
+		beforeRemoteIDs, latestInboxDate, hasInboxBaseline = e.snapshotInboxSyncBaseline(accountID, flightKey)
+	}
+
 	userOnBatch := opts.OnBatch
 	syncOpts := opts
 	syncOpts.FolderID = targetBox
@@ -885,6 +899,9 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 	}
 	log.Printf("[mail] 同步账号 %s (%s) 完成: %d 封邮件, %d 个文件夹, total=%d oldest=%d hasMore=%v",
 		acct.Email, targetBox, len(res.Messages), len(res.Folders), res.TotalMessages, res.OldestSeq, res.HasMore)
+	if trackNewMail {
+		e.emitNewMailNotifications(acct, res.Messages, beforeRemoteIDs, latestInboxDate, hasInboxBaseline)
+	}
 	return res, nil
 }
 
@@ -1424,6 +1441,7 @@ func (e *Engine) stopAccountWatcher(accountID string) {
 	if ok {
 		delete(e.pushWatchers, accountID)
 	}
+	delete(e.notifiedRemoteIDs, accountID)
 	e.pushMu.Unlock()
 	if ok && entry.cancel != nil {
 		entry.cancel()
@@ -1449,24 +1467,17 @@ func (e *Engine) stopAllWatchers() {
 	}
 }
 
-// handleRealtimeInboxChange 响应某个账号的 IMAP IDLE 变更推送：
-// 1. 快照同步前本地已知的 RemoteID 集合；
-// 2. 立即对 INBOX 执行增量同步（MaxResults=24，同时顺带刷新云端最新文件夹列表）；
-// 3. 比对同步前后 RemoteID 差集，筛选出真正新到达的未读邮件并通过 onNewMail 回调通知上层。
+// handleRealtimeInboxChange 响应某个账号的 IMAP IDLE / NOOP 变更推送：
+// 立即对 INBOX 执行增量同步（MaxResults=24，同时顺带刷新云端最新文件夹列表），
+// 新到达未读邮件的差集比对、去重与 onNewMail 回调由 SyncAccount 统一触发。
 func (e *Engine) handleRealtimeInboxChange(ctx context.Context, accountID string) {
 	if ctx.Err() != nil {
 		return
 	}
 
-	beforeRemoteIDs := e.snapshotRemoteIDs(accountID)
-
-	var (
-		res *SyncResult
-		err error
-	)
 	for attempt := 0; attempt < 2; attempt++ {
 		syncCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
-		res, err = e.SyncAccount(syncCtx, accountID, SyncOptions{
+		res, err := e.SyncAccount(syncCtx, accountID, SyncOptions{
 			FolderID:   "INBOX",
 			MaxResults: 24,
 		})
@@ -1476,65 +1487,137 @@ func (e *Engine) handleRealtimeInboxChange(ctx context.Context, accountID string
 			return
 		}
 		if res != nil {
-			break
+			return
 		}
 		// 若恰好撞上同文件夹正在同步（inFlight 去重返回 nil），稍等后补拉一次确保不漏新信
 		if !sleepWithContext(ctx, 600*time.Millisecond) {
 			return
 		}
 	}
-	if res == nil {
-		return
-	}
-
-	coldStart := len(beforeRemoteIDs) == 0
-	newUnread := make([]Message, 0)
-	for _, m := range res.Messages {
-		if !m.Unread || m.Deleted || m.Archived {
-			continue
-		}
-		if _, existed := beforeRemoteIDs[m.RemoteID]; existed {
-			continue
-		}
-		if coldStart && time.Since(m.Date) > 15*time.Minute {
-			continue
-		}
-		newUnread = append(newUnread, m)
-	}
-	if len(newUnread) == 0 {
-		return
-	}
-
-	sort.SliceStable(newUnread, func(i, j int) bool {
-		return newUnread[i].Date.After(newUnread[j].Date)
-	})
-
-	acct, ok := e.accountByID(accountID)
-	if !ok {
-		return
-	}
-	e.pushMu.Lock()
-	cb := e.onNewMail
-	e.pushMu.Unlock()
-	if cb != nil {
-		cb(NewMailEvent{
-			Account:  acct,
-			Messages: newUnread,
-		})
-	}
 }
 
-func (e *Engine) snapshotRemoteIDs(accountID string) map[string]struct{} {
+func messageNotifyKey(m Message) string {
+	if rid := strings.TrimSpace(m.RemoteID); rid != "" {
+		return rid
+	}
+	return strings.TrimSpace(m.ID)
+}
+
+func messageInInbox(m Message) bool {
+	if len(m.FolderIDs) == 0 {
+		return true
+	}
+	for _, f := range m.FolderIDs {
+		if strings.EqualFold(strings.TrimSpace(f), "INBOX") {
+			return true
+		}
+	}
+	return false
+}
+
+// snapshotInboxSyncBaseline 采集本次 INBOX 同步前本地已知邮件标识、最新收件箱邮件时间及是否已有同步基线。
+func (e *Engine) snapshotInboxSyncBaseline(accountID, flightKey string) (known map[string]struct{}, latestInboxDate time.Time, hasBaseline bool) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	list := e.messages[accountID]
-	out := make(map[string]struct{}, len(list))
+	known = make(map[string]struct{}, len(list))
 	for _, m := range list {
-		if m.RemoteID != "" {
-			out[m.RemoteID] = struct{}{}
+		if k := messageNotifyKey(m); k != "" {
+			known[k] = struct{}{}
+		}
+		if messageInInbox(m) {
+			hasBaseline = true
+			if m.Date.After(latestInboxDate) {
+				latestInboxDate = m.Date
+			}
 		}
 	}
-	return out
+	if !hasBaseline && !e.lastFolderSync[flightKey].IsZero() {
+		hasBaseline = true
+	}
+	return known, latestInboxDate, hasBaseline
+}
+
+// emitNewMailNotifications 统一筛选 INBOX 同步新增的未读邮件，经内存去重后触发 onNewMail 回调。
+func (e *Engine) emitNewMailNotifications(
+	acct AccountConfig,
+	synced []Message,
+	beforeKnown map[string]struct{},
+	latestInboxDate time.Time,
+	hasBaseline bool,
+) {
+	if len(synced) == 0 {
+		return
+	}
+	const (
+		coldStartWindow   = 15 * time.Minute
+		dateSkewTolerance = 1 * time.Hour
+		maxNotifiedPerAcc = 2000
+	)
+	now := time.Now()
+	candidates := make([]Message, 0)
+	for _, m := range synced {
+		if !m.Unread || m.Deleted || m.Archived {
+			continue
+		}
+		key := messageNotifyKey(m)
+		if key == "" {
+			continue
+		}
+		if _, existed := beforeKnown[key]; existed {
+			continue
+		}
+		if !hasBaseline {
+			// 冷启动（首次添加账号或清空缓存后首次同步）：仅提醒最近 15 分钟内到达的新邮件，避免历史未读刷屏。
+			if now.Sub(m.Date) > coldStartWindow {
+				continue
+			}
+		} else if !latestInboxDate.IsZero() && !m.Date.IsZero() && m.Date.Before(latestInboxDate.Add(-dateSkewTolerance)) {
+			// 已有缓存时排除明显早于本地最新邮件的历史老信（例如调大同步封数拉回旧未读）。
+			continue
+		}
+		candidates = append(candidates, m)
+	}
+	if len(candidates) == 0 {
+		return
+	}
+
+	e.pushMu.Lock()
+	cb := e.onNewMail
+	if cb == nil {
+		e.pushMu.Unlock()
+		return
+	}
+	seen := e.notifiedRemoteIDs[acct.ID]
+	if seen == nil {
+		seen = make(map[string]struct{}, len(candidates))
+		e.notifiedRemoteIDs[acct.ID] = seen
+	} else if len(seen) > maxNotifiedPerAcc {
+		// 超过上限时重建集合，防止长驻进程内存缓慢增长
+		seen = make(map[string]struct{}, len(candidates))
+		e.notifiedRemoteIDs[acct.ID] = seen
+	}
+	newUnread := make([]Message, 0, len(candidates))
+	for _, m := range candidates {
+		key := messageNotifyKey(m)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		newUnread = append(newUnread, m)
+	}
+	e.pushMu.Unlock()
+
+	if len(newUnread) == 0 {
+		return
+	}
+	sort.SliceStable(newUnread, func(i, j int) bool {
+		return newUnread[i].Date.After(newUnread[j].Date)
+	})
+	cb(NewMailEvent{
+		Account:  acct,
+		Messages: newUnread,
+	})
 }
 
 func (e *Engine) accountByID(accountID string) (AccountConfig, bool) {

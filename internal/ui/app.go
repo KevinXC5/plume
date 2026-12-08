@@ -368,15 +368,29 @@ func Run(opts RunOptions) error {
 
 		win.Show()
 
-		// 绑定 RFC 2177 IMAP IDLE 实时推送：新邮件到达时毫秒级刷新列表 + 弹出高颜值右上角卡片 + 联动系统通知
+		// 绑定新邮件到达回调（由 IMAP IDLE 实时推送、后台定时同步与手动刷新统一去重触发）：
+		// 毫秒级刷新列表 + 弹出应用内右上角卡片 + 投递原生系统桌面通知（应用 Cmd+H 隐藏时仍可及时触达）
 		pushCtx, pushCancel := context.WithCancel(context.Background())
 		engine.SetOnNewMail(func(ev mail.NewMailEvent) {
 			model.reloadFromEngine()
-			if len(ev.Messages) == 0 || !model.notifyEnabled.Peek() {
+			if len(ev.Messages) == 0 {
+				return
+			}
+			notifyOn := model.notifyEnabled.Peek()
+			sysOn := model.notifySystem.Peek()
+			inAppOn := model.notifyInAppPopup.Peek()
+			sysSupported := model.notifySysSupported.Peek() || mygo.NotificationsSupported()
+			acctLabel := strings.TrimSpace(ev.Account.Label)
+			if acctLabel == "" {
+				acctLabel = string(ev.Account.Provider)
+			}
+			log.Printf("[notify] 收到 %d 封新未读邮件 (account=%s, enabled=%v, system=%v, supported=%v, inApp=%v)",
+				len(ev.Messages), acctLabel, notifyOn, sysOn, sysSupported, inAppOn)
+			if !notifyOn {
 				return
 			}
 			previewOn := model.notifyPreview.Peek()
-			if model.notifyInAppPopup.Peek() {
+			if inAppOn {
 				popupEv := ev
 				if !previewOn {
 					msgsCopy := make([]mail.Message, len(ev.Messages))
@@ -389,8 +403,19 @@ func Run(opts RunOptions) error {
 				model.ShowNewMailPopup(popupEv)
 			}
 			first := ev.Messages[0]
-			if model.notifySystem.Peek() && mygo.NotificationsSupported() {
-				sub := first.Subject
+			if sysOn && sysSupported {
+				sender := strings.TrimSpace(first.FromName)
+				if sender == "" {
+					sender = strings.TrimSpace(first.FromEmail)
+				}
+				if sender == "" {
+					sender = "新邮件"
+				}
+				title := sender
+				if acctLabel != "" {
+					title = sender + " · " + acctLabel
+				}
+				sub := strings.TrimSpace(first.Subject)
 				if sub == "" {
 					sub = "（无主题）"
 				}
@@ -415,7 +440,15 @@ func Run(opts RunOptions) error {
 						model.OpenNewMailFromPopup(first)
 					})
 				})
-				go func() { _ = n.Show() }()
+				go func(msgID, label string) {
+					ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+					defer cancel()
+					if err := n.ShowContext(ctx); err != nil {
+						log.Printf("[notify] 发送系统通知失败 (account=%s, id=%s): %v", label, msgID, err)
+						return
+					}
+					log.Printf("[notify] 系统通知已投递 (account=%s, id=%s)", label, msgID)
+				}(first.ID, acctLabel)
 			}
 		})
 		engine.StartRealtimePush(pushCtx)
@@ -487,7 +520,7 @@ func startAutoSyncLoop(m *MailModel) {
 			if mins <= 0 {
 				continue
 			}
-			if time.Since(lastSyncAt) < time.Duration(mins)*time.Minute {
+			if time.Since(lastSyncAt) < time.Duration(mins)*time.Minute-2*time.Second {
 				continue
 			}
 			if len(m.engine.Accounts()) > 0 && !m.syncing.Peek() {

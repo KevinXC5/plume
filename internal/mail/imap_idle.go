@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	// RFC 2177 建议客户端在 29 分钟内重发 IDLE；取 14 分钟兼顾 NAT / 家用路由超时与零开销。
-	imapIdleRefreshInterval = 14 * time.Minute
+	// RFC 2177 建议客户端在 29 分钟内重发 IDLE；本地代理与家用 NAT 常见空闲超时约 5 分钟，
+	// 取 4 分钟定期优雅续期，兼顾 0.0% CPU 静置与防止长连接半开假活。
+	imapIdleRefreshInterval = 4 * time.Minute
 	imapIdleDebounce        = 800 * time.Millisecond
 	imapIdleDialTimeout     = 25 * time.Second
 	imapIdleCmdTimeout      = 15 * time.Second
@@ -35,18 +36,20 @@ func (p *IMAPProvider) WatchInbox(ctx context.Context, onChange func()) {
 		return
 	}
 	backoffIdx := 0
+	hadSession := false
 
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 
-		stable, err := p.runIdleSession(ctx, onChange)
+		stable, err := p.runIdleSession(ctx, hadSession, onChange)
 		if ctx.Err() != nil {
 			return
 		}
 		if stable {
 			backoffIdx = 0
+			hadSession = true
 		}
 
 		delay := imapIdleBackoffSteps[backoffIdx]
@@ -68,8 +71,9 @@ func (p *IMAPProvider) WatchInbox(ctx context.Context, onChange func()) {
 }
 
 // runIdleSession 建立一条专用 IDLE 推送连接并循环维护 INBOX 实时监听，
-// 返回 stable=true 表示该连接曾成功进入 IDLE 状态（用于重置退避计数）。
-func (p *IMAPProvider) runIdleSession(ctx context.Context, onChange func()) (bool, error) {
+// 返回 stable=true 表示该连接曾成功进入监听状态（用于重置退避计数）。
+// reconnected=true 表示本次为断线重连恢复，首次 Select 后会触发一次 onChange 补拉断线期间到达的新邮件。
+func (p *IMAPProvider) runIdleSession(ctx context.Context, reconnected bool, onChange func()) (bool, error) {
 	notifyCh := make(chan struct{}, 1)
 	triggerNotify := func() {
 		select {
@@ -146,19 +150,32 @@ func (p *IMAPProvider) runIdleSession(ctx context.Context, onChange func()) (boo
 		closeClient()
 	}()
 
+	// 部分 IMAP 服务器在 LOGIN 响应中不附带更新后的 CAPABILITY（未认证前不暴露 IDLE），
+	// 若当前缓存能力集未声明 IDLE，显式发一次 CAPABILITY 刷新认证后的真实能力。
 	caps := c.Caps()
+	if caps == nil || (!caps.Has(imap.CapIMAP4rev2) && !caps.Has(imap.CapIdle)) {
+		applyConnDeadline(ctx, conn, imapIdleCmdTimeout)
+		if freshCaps, capErr := c.Capability().Wait(); capErr == nil && freshCaps != nil {
+			caps = freshCaps
+		}
+		if conn != nil {
+			_ = conn.SetDeadline(time.Time{})
+		}
+	}
 	supportsIdle := caps == nil || caps.Has(imap.CapIMAP4rev2) || caps.Has(imap.CapIdle)
 	stable := false
 	firstSelect := true
+	needReconnectSync := reconnected
 
 	for {
 		if ctx.Err() != nil {
 			return stable, ctx.Err()
 		}
 
-		// 选择只读 INBOX 并记录最新邮件数量；若非首轮且计数较上次发生变化，说明续期间隙到达了新邮件。
+		// 使用标准 SELECT（本专用连接仅执行 SELECT + IDLE/NOOP，不执行 FETCH/STORE，绝不会改动未读标记），
+		// 相比只读 EXAMINE 对 iCloud 及部分企业邮的单向 EXISTS 推送兼容性更稳定。
 		applyConnDeadline(ctx, conn, imapIdleCmdTimeout)
-		sel, err := c.Select("INBOX", &imap.SelectOptions{ReadOnly: true}).Wait()
+		sel, err := c.Select("INBOX", nil).Wait()
 		if conn != nil {
 			_ = conn.SetDeadline(time.Time{})
 		}
@@ -175,7 +192,12 @@ func (p *IMAPProvider) runIdleSession(ctx context.Context, onChange func()) (boo
 		// 清空本轮 Select 响应期间可能产生的旧通道信号
 		drainSignal(notifyCh)
 
-		if !firstSelect && sel.NumMessages != prevNum {
+		if needReconnectSync {
+			needReconnectSync = false
+			if onChange != nil {
+				onChange()
+			}
+		} else if !firstSelect && sel.NumMessages != prevNum {
 			if onChange != nil {
 				onChange()
 			}
@@ -188,7 +210,11 @@ func (p *IMAPProvider) runIdleSession(ctx context.Context, onChange func()) (boo
 
 		// 极少数不支持 RFC 2177 IDLE 的老服务器：降级为 60s 低频 NOOP 保活拉取单向通知
 		if !supportsIdle {
-			stable = true
+			if !stable {
+				stable = true
+				log.Printf("[imap-idle] 账号 %s 服务端未声明 IDLE 能力，降级为 %v NOOP 轮询 (messages=%d)",
+					p.account.Email, imapNoopFallbackPeriod, sel.NumMessages)
+			}
 			if !sleepWithContext(ctx, imapNoopFallbackPeriod) {
 				return stable, ctx.Err()
 			}
