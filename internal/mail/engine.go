@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -18,12 +17,6 @@ import (
 
 	"github.com/KevinXC5/plume/internal/store"
 )
-
-type cachedAccountData struct {
-	Folders  []Folder  `json:"folders"`
-	Messages []Message `json:"messages"`
-	SyncedAt time.Time `json:"syncedAt"`
-}
 
 // NewMailEvent 描述同步或实时推送检测到的新到达未读邮件事件。
 type NewMailEvent struct {
@@ -45,9 +38,6 @@ const (
 	defaultSyncLimitValue = 50
 	minSyncLimitValue     = 10
 	maxSyncLimitValue     = 500
-	// 超过 24KB 的大体积 HTML 正文（常见含 base64 内嵌图片）自动外置到独立文件按需读取，
-	// 避免常驻在内存列表与主缓存 JSON 中导致内存暴涨。
-	inlineHTMLMaxBytes = 24 * 1024
 )
 
 // FolderPageState 记录单个账号某文件夹的远端邮件总数与历史分页游标状态。
@@ -71,10 +61,11 @@ func clampSyncLimit(limit int) int {
 	return limit
 }
 
-// Engine 负责管理全部真实邮箱账号、本地秒开缓存、长连接复用池、常用文件夹预同步与 IMAP IDLE 实时推送。
+// Engine 负责管理全部真实邮箱账号、本地 SQLite 秒开缓存、长连接复用池、常用文件夹预同步与 IMAP IDLE 实时推送。
 type Engine struct {
 	mu               sync.RWMutex
 	store            *store.Store
+	db               *MailDB
 	accounts         []AccountConfig
 	folders          map[string][]Folder
 	messages         map[string][]Message
@@ -97,11 +88,18 @@ type Engine struct {
 
 func NewEngine(st *store.Store) (*Engine, error) {
 	syncLimit := defaultSyncLimitValue
+	var db *MailDB
 	if st != nil {
 		syncLimit = clampSyncLimit(st.LoadPrefs().SyncLimit)
+		var err error
+		db, err = OpenMailDB(st.MailDBPath())
+		if err != nil {
+			return nil, fmt.Errorf("初始化本地邮件 SQLite 数据库失败: %w", err)
+		}
 	}
 	e := &Engine{
 		store:             st,
+		db:                db,
 		folders:           map[string][]Folder{},
 		messages:          map[string][]Message{},
 		providers:         map[string]Provider{},
@@ -114,6 +112,9 @@ func NewEngine(st *store.Store) (*Engine, error) {
 		notifiedRemoteIDs: map[string]map[string]struct{}{},
 	}
 	if err := e.loadAccounts(); err != nil {
+		if e.db != nil {
+			_ = e.db.Close()
+		}
 		return nil, err
 	}
 	e.loadCaches()
@@ -151,7 +152,10 @@ func (e *Engine) FolderPage(accountID, folderID string) FolderPageState {
 
 func (e *Engine) Store() *store.Store { return e.store }
 
-// Close 停止全部实时推送监听并释放所有账号的 IMAP 长连接池。
+// MailDB 返回底层 SQLite 邮件缓存数据库句柄（供本地检索与存储扩展使用）。
+func (e *Engine) MailDB() *MailDB { return e.db }
+
+// Close 停止全部实时推送监听、释放所有账号的 IMAP 长连接池并优雅关闭 SQLite 数据库。
 func (e *Engine) Close() {
 	e.stopAllWatchers()
 
@@ -167,6 +171,9 @@ func (e *Engine) Close() {
 		if c, ok := p.(interface{ Close() }); ok {
 			c.Close()
 		}
+	}
+	if e.db != nil {
+		_ = e.db.Close()
 	}
 }
 
@@ -189,80 +196,81 @@ func (e *Engine) saveAccountsLocked() error {
 }
 
 func (e *Engine) loadCaches() {
+	if e.db == nil {
+		return
+	}
 	e.mu.Lock()
 	accounts := append([]AccountConfig(nil), e.accounts...)
 	e.mu.Unlock()
 
-	migratedAny := false
 	for _, acct := range accounts {
-		var cached cachedAccountData
-		if err := e.store.LoadJSON(cachePath(acct.ID), &cached); err == nil {
-			for i := range cached.Messages {
-				if acct.Label != "" {
-					cached.Messages[i].AccountLabel = acct.Label
-				}
-				if acct.ColorHex != "" {
-					cached.Messages[i].AccountColorHex = acct.ColorHex
-				}
-			}
-			// 自动将旧版大体积内联 HTML 拆存至 cache/bodies/ 并重写瘦身紧凑缓存
-			if e.externalizeMessages(cached.Messages) {
-				migratedAny = true
-				_ = e.store.SaveJSONCompact(cachePath(acct.ID), cached)
-			}
-			e.mu.Lock()
-			e.folders[acct.ID] = cached.Folders
-			e.messages[acct.ID] = cached.Messages
-			e.mu.Unlock()
-		}
-	}
-	if migratedAny {
-		runtime.GC()
-		debug.FreeOSMemory()
-	}
-}
-
-// externalizeMessages 将超过 24KB 的大体积 BodyHTML 拆存到独立正文缓存文件并清空内存字段，
-// 返回是否发生了外置变更。
-func (e *Engine) externalizeMessages(msgs []Message) bool {
-	if e.store == nil || len(msgs) == 0 {
-		return false
-	}
-	changed := false
-	for i := range msgs {
-		if len(msgs[i].BodyHTML) <= inlineHTMLMaxBytes {
-			continue
-		}
-		ref, err := e.store.SaveBodyHTML(msgs[i].ID, msgs[i].BodyHTML)
+		folders, msgs, err := e.db.LoadAccountCache(acct.ID)
 		if err != nil {
+			log.Printf("[mail] 加载 SQLite 缓存失败 (account=%s): %v", acct.ID, err)
 			continue
 		}
-		msgs[i].BodyHTMLBytes = len(msgs[i].BodyHTML)
-		msgs[i].BodyHTMLRef = ref
-		msgs[i].BodyHTML = ""
-		changed = true
+		for i := range msgs {
+			if acct.Label != "" {
+				msgs[i].AccountLabel = acct.Label
+			}
+			if acct.ColorHex != "" {
+				msgs[i].AccountColorHex = acct.ColorHex
+			}
+		}
+		e.mu.Lock()
+		if len(folders) > 0 {
+			e.folders[acct.ID] = folders
+		}
+		if len(msgs) > 0 {
+			e.messages[acct.ID] = msgs
+		}
+		e.mu.Unlock()
 	}
-	return changed
 }
 
-// LoadMessageHTML 返回单封邮件用于渲染的完整 HTML（大正文零常驻缓存，毫秒级按需从本地磁盘读取，
-// 切到下一封邮件后旧正文立即无引用可被 GC 回收）。
+// preserveExistingFullBodiesLocked 在落盘前用内存里已有的完整正文状态保护入参批次，
+// 防止 512 KiB 截断同步覆盖此前补拉好的完整 HTML 正文。
+func (e *Engine) preserveExistingFullBodiesLocked(accountID string, incoming []Message) []Message {
+	out := append([]Message(nil), incoming...)
+	existing := e.messages[accountID]
+	if len(existing) == 0 || len(out) == 0 {
+		return out
+	}
+	fullByID := make(map[string]Message)
+	for _, m := range existing {
+		if m.BodyFullLoaded {
+			fullByID[m.ID] = m
+		}
+	}
+	if len(fullByID) == 0 {
+		return out
+	}
+	for i := range out {
+		if prev, ok := fullByID[out[i].ID]; ok {
+			out[i] = preserveFullBody(prev, out[i])
+		}
+	}
+	return out
+}
+
+// LoadMessageHTML 返回单封邮件用于渲染的完整 HTML（HTML 正文统一存放在 SQLite message_bodies 表，
+// 零常驻内存，切到下一封邮件后旧正文立即无引用可被 GC 回收）。
 func (e *Engine) LoadMessageHTML(msg Message) string {
 	if msg.BodyHTML != "" {
 		return msg.BodyHTML
 	}
-	if msg.BodyHTMLRef == "" || e.store == nil {
+	if e.db == nil {
 		return ""
 	}
-	raw, err := e.store.LoadBodyHTML(msg.BodyHTMLRef)
+	key := msg.BodyHTMLRef
+	if key == "" {
+		key = msg.ID
+	}
+	raw, err := e.db.LoadBodyHTML(key)
 	if err != nil {
 		return ""
 	}
 	return raw
-}
-
-func cachePath(accountID string) string {
-	return filepath.Join("cache", accountID+".json")
 }
 
 func (e *Engine) Accounts() []AccountConfig {
@@ -484,18 +492,15 @@ func (e *Engine) UpdateAccount(ctx context.Context, cfg AccountConfig, newPasswo
 		}
 		return AccountConfig{}, fmt.Errorf("保存账号配置失败: %w", err)
 	}
-	// 同步刷新本地缓存消息中的账号标签与色值，并写回磁盘缓存
-	var updatedCache *cachedAccountData
+	// 同步刷新本地缓存消息中的账号标签与色值，并在解锁后单条 SQL 更新数据库
+	updatedDisplay := false
 	if msgs, ok := e.messages[cfg.ID]; ok {
 		for i := range msgs {
 			msgs[i].AccountLabel = cfg.Label
 			msgs[i].AccountColorHex = cfg.ColorHex
 		}
 		e.messages[cfg.ID] = msgs
-		updatedCache = &cachedAccountData{
-			Folders:  append([]Folder(nil), e.folders[cfg.ID]...),
-			Messages: append([]Message(nil), msgs...),
-		}
+		updatedDisplay = true
 	}
 	var oldProv Provider
 	var cfgUpdProv interface{ UpdateAccountConfig(AccountConfig) }
@@ -513,8 +518,8 @@ func (e *Engine) UpdateAccount(ctx context.Context, cfg AccountConfig, newPasswo
 	if cfgUpdProv != nil {
 		cfgUpdProv.UpdateAccountConfig(cfg)
 	}
-	if updatedCache != nil {
-		_ = e.store.SaveJSONCompact(cachePath(cfg.ID), updatedCache)
+	if updatedDisplay && e.db != nil {
+		_ = e.db.UpdateAccountDisplay(cfg.ID, cfg.Label, cfg.ColorHex)
 	}
 
 	if oldProv != nil {
@@ -593,7 +598,9 @@ func (e *Engine) RemoveAccount(accountID string) error {
 		}
 	}
 	_ = e.store.DeleteSecret("acct:" + accountID)
-	_ = e.store.DeleteFile(cachePath(accountID))
+	if e.db != nil {
+		_ = e.db.DeleteAccountData(accountID)
+	}
 	return err
 }
 
@@ -743,10 +750,16 @@ func (e *Engine) SearchAccountStream(ctx context.Context, accountID, folderID, q
 	}
 
 	if len(all) > 0 {
-		e.externalizeMessages(all)
 		e.mu.Lock()
-		e.messages[accountID] = mergeFolderMessages(e.messages[accountID], all)
+		resolved := e.preserveExistingFullBodiesLocked(accountID, all)
 		e.mu.Unlock()
+		if e.db != nil {
+			_ = e.db.UpsertMessages(resolved)
+		}
+		e.mu.Lock()
+		e.messages[accountID] = mergeFolderMessages(e.messages[accountID], resolved)
+		e.mu.Unlock()
+		all = resolved
 		sort.SliceStable(all, func(i, j int) bool {
 			return all[i].Date.After(all[j].Date)
 		})
@@ -840,14 +853,22 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 	}
 	if syncOpts.Query == "" || userOnBatch != nil {
 		syncOpts.OnBatch = func(batch []Message) {
+			resolved := batch
 			if len(batch) > 0 {
-				e.externalizeMessages(batch)
 				e.mu.Lock()
-				e.messages[accountID] = mergeFolderMessages(e.messages[accountID], batch)
+				resolved = e.preserveExistingFullBodiesLocked(accountID, batch)
+				e.mu.Unlock()
+				if e.db != nil {
+					if err := e.db.UpsertMessages(resolved); err != nil {
+						log.Printf("[mail] 流式写入 SQLite 缓存失败 (account=%s): %v", accountID, err)
+					}
+				}
+				e.mu.Lock()
+				e.messages[accountID] = mergeFolderMessages(e.messages[accountID], resolved)
 				e.mu.Unlock()
 			}
 			if userOnBatch != nil {
-				userOnBatch(batch)
+				userOnBatch(resolved)
 			}
 		}
 	}
@@ -861,12 +882,27 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 		return nil, err
 	}
 	if syncOpts.Query == "" && len(res.Messages) > 0 {
-		e.externalizeMessages(res.Messages)
+		e.mu.Lock()
+		resolvedRes := e.preserveExistingFullBodiesLocked(accountID, res.Messages)
+		e.mu.Unlock()
+		if e.db != nil {
+			if err := e.db.UpsertMessages(resolvedRes); err != nil {
+				log.Printf("[mail] 写入 SQLite 邮件缓存失败 (account=%s): %v", accountID, err)
+			}
+		}
+		res.Messages = resolvedRes
 	}
 
+	var (
+		foldersToSave []Folder
+		updateFolders bool
+		deleteIDs     []string
+	)
 	e.mu.Lock()
 	if len(res.Folders) > 0 {
 		e.folders[accountID] = res.Folders
+		foldersToSave = append([]Folder(nil), res.Folders...)
+		updateFolders = true
 	}
 	if syncOpts.Query == "" {
 		page := e.folderPages[flightKey]
@@ -887,7 +923,10 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 			}
 		} else {
 			// 常规最新同步：最新窗口内以远端为准（准确清除已删/移走邮件），同时保留此前已翻页加载的更老历史邮件
-			e.messages[accountID] = replaceLatestFolderWindow(e.messages[accountID], targetBox, res.Messages, res.HasMore)
+			prevMsgs := e.messages[accountID]
+			nextMsgs := replaceLatestFolderWindow(prevMsgs, targetBox, res.Messages, res.HasMore)
+			e.messages[accountID] = nextMsgs
+			deleteIDs = diffRemovedMessageIDs(prevMsgs, nextMsgs)
 			e.lastFolderSync[flightKey] = res.SyncedAt
 			if res.TotalMessages == 0 || len(res.Messages) == 0 {
 				page.OldestSeq = res.OldestSeq
@@ -908,15 +947,12 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 		}
 	}
 	_ = e.saveAccountsLocked()
-	cached := cachedAccountData{
-		Folders:  e.folders[accountID],
-		Messages: e.messages[accountID],
-		SyncedAt: res.SyncedAt,
-	}
 	e.mu.Unlock()
 
-	if syncOpts.Query == "" {
-		_ = e.store.SaveJSONCompact(cachePath(accountID), cached)
+	if e.db != nil && syncOpts.Query == "" && (updateFolders || len(deleteIDs) > 0) {
+		if err := e.db.ApplySyncBatch(accountID, foldersToSave, updateFolders, nil, deleteIDs); err != nil {
+			log.Printf("[mail] 提交 SQLite 同步批次失败 (account=%s): %v", accountID, err)
+		}
 	}
 	log.Printf("[mail] 同步账号 %s (%s) 完成: %d 封邮件, %d 个文件夹, total=%d oldest=%d hasMore=%v",
 		acct.Email, targetBox, len(res.Messages), len(res.Folders), res.TotalMessages, res.OldestSeq, res.HasMore)
@@ -1001,10 +1037,15 @@ func (e *Engine) PresyncCommonFolders(ctx context.Context, accountID string, onF
 		if e.RecentlySyncedFolder(accountID, f.ID, 2*time.Minute) {
 			continue
 		}
-		fCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		fCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
+		var batchFn func([]Message)
+		if onFolderDone != nil {
+			batchFn = func(_ []Message) { onFolderDone() }
+		}
 		_, err := e.SyncAccount(fCtx, accountID, SyncOptions{
 			FolderID:   f.ID,
 			MaxResults: 18,
+			OnBatch:    batchFn,
 		})
 		cancel()
 		if err == nil && onFolderDone != nil {
@@ -1018,7 +1059,8 @@ func (e *Engine) SyncAll(ctx context.Context) (syncedCount int, firstErr error) 
 	return e.SyncAllStream(ctx, nil)
 }
 
-// SyncAllStream 并发流式同步全部已连接账号收件箱，每拉回一批立即回调 onBatch 渐进刷新列表。
+// SyncAllStream 并发流式同步全部已连接账号收件箱，每个账号独立限时且每拉回一批立即回调 onBatch 渐进刷新列表，
+// 单个海外或慢速邮箱超时绝不阻塞其他邮箱结果上屏。
 func (e *Engine) SyncAllStream(ctx context.Context, onBatch func()) (syncedCount int, firstErr error) {
 	accounts := e.Accounts()
 	if len(accounts) == 0 {
@@ -1033,13 +1075,99 @@ func (e *Engine) SyncAllStream(ctx context.Context, onBatch func()) (syncedCount
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			acctCtx, cancel := context.WithTimeout(ctx, 22*time.Second)
+			defer cancel()
 			var batchFn func([]Message)
 			if onBatch != nil {
 				batchFn = func(_ []Message) { onBatch() }
 			}
-			_, err := e.SyncAccount(ctx, acctID, SyncOptions{
+			_, err := e.SyncAccount(acctCtx, acctID, SyncOptions{
 				FolderID:   "INBOX",
 				MaxResults: e.DefaultSyncLimit(),
+				OnBatch:    batchFn,
+			})
+			mu.Lock()
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+			} else {
+				syncedCount++
+			}
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	return syncedCount, firstErr
+}
+
+// SyncRoleStream 并发流式同步指定账号集合中对应角色（如已发送/草稿箱/红旗/归档/已删除）的远端目录：
+// 每个账号独立限时，谁先拉回一批谁立刻通过 onBatch 增量上屏，彻底避免单个超时账号堵住全部列表。
+func (e *Engine) SyncRoleStream(ctx context.Context, accountIDs []string, role FolderRole, limit int, onBatch func()) (syncedCount int, firstErr error) {
+	if role == "" {
+		return 0, nil
+	}
+	if limit <= 0 {
+		limit = e.DefaultSyncLimit()
+	}
+	allAccts := e.Accounts()
+	if len(allAccts) == 0 {
+		return 0, nil
+	}
+	filterSet := map[string]bool{}
+	for _, id := range accountIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			filterSet[id] = true
+		}
+	}
+
+	type syncTarget struct {
+		acctID   string
+		folderID string
+	}
+	var targets []syncTarget
+	for _, a := range allAccts {
+		if len(filterSet) > 0 && !filterSet[a.ID] {
+			continue
+		}
+		folders := e.FoldersFor(a.ID)
+		folderID := ""
+		for _, f := range folders {
+			if f.Role == role {
+				folderID = f.ID
+				break
+			}
+		}
+		if folderID == "" && role == RoleInbox {
+			folderID = "INBOX"
+		}
+		if folderID == "" || e.RecentlySyncedFolder(a.ID, folderID, 45*time.Second) {
+			continue
+		}
+		targets = append(targets, syncTarget{acctID: a.ID, folderID: folderID})
+	}
+	if len(targets) == 0 {
+		return 0, nil
+	}
+
+	var (
+		wg sync.WaitGroup
+		mu sync.Mutex
+	)
+	for _, tgt := range targets {
+		tgt := tgt
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			acctCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			var batchFn func([]Message)
+			if onBatch != nil {
+				batchFn = func(_ []Message) { onBatch() }
+			}
+			_, err := e.SyncAccount(acctCtx, tgt.acctID, SyncOptions{
+				FolderID:   tgt.folderID,
+				MaxResults: limit,
 				OnBatch:    batchFn,
 			})
 			mu.Lock()
@@ -1231,6 +1359,7 @@ func (e *Engine) SetReadLocal(accountID, remoteID string, read bool) {
 		return
 	}
 	e.messages[accountID] = next
+	var updatedFolders []Folder
 	if delta != 0 && len(affectedFolders) > 0 {
 		folders := append([]Folder(nil), e.folders[accountID]...)
 		for i := range folders {
@@ -1239,18 +1368,14 @@ func (e *Engine) SetReadLocal(accountID, remoteID string, read bool) {
 				if folders[i].Unread < 0 {
 					folders[i].Unread = 0
 				}
+				updatedFolders = append(updatedFolders, folders[i])
 			}
 		}
 		e.folders[accountID] = folders
 	}
-	cached := cachedAccountData{
-		Folders:  append([]Folder(nil), e.folders[accountID]...),
-		Messages: next,
-		SyncedAt: time.Now(),
-	}
 	e.mu.Unlock()
-	if e.store != nil {
-		_ = e.store.SaveJSONCompact(cachePath(accountID), cached)
+	if e.db != nil {
+		_ = e.db.UpdateReadState(accountID, remoteID, !read, updatedFolders)
 	}
 }
 
@@ -1357,11 +1482,16 @@ func (e *Engine) updateCachedMessage(accountID, remoteID string, mutate func(*Me
 	list := e.messages[accountID]
 	changed := false
 	next := make([]Message, 0, len(list))
+	var updatedMsgs []Message
+	var removedIDs []string
 	for _, m := range list {
 		if m.RemoteID == remoteID {
 			changed = true
 			if mutate(&m) {
 				next = append(next, m)
+				updatedMsgs = append(updatedMsgs, m)
+			} else {
+				removedIDs = append(removedIDs, m.ID)
 			}
 			continue
 		}
@@ -1372,14 +1502,16 @@ func (e *Engine) updateCachedMessage(accountID, remoteID string, mutate func(*Me
 		return
 	}
 	e.messages[accountID] = next
-	cached := cachedAccountData{
-		Folders:  e.folders[accountID],
-		Messages: next,
-		SyncedAt: time.Now(),
-	}
 	e.mu.Unlock()
 
-	_ = e.store.SaveJSONCompact(cachePath(accountID), cached)
+	if e.db != nil {
+		for _, m := range updatedMsgs {
+			_ = e.db.UpdateMessageFlags(m)
+		}
+		if len(removedIDs) > 0 {
+			_ = e.db.DeleteMessagesByIDs(removedIDs)
+		}
+	}
 }
 
 // SetOnNewMail 注册新邮件实时到达回调，由 IMAP IDLE 推送触发后在后台 goroutine 中调用。
@@ -1750,15 +1882,7 @@ func (e *Engine) EnsureFullMessage(ctx context.Context, accountID, messageID str
 	updatedMsg.BodyTruncated = false
 	updatedMsg.BodyFullLoaded = true
 
-	tmp := []Message{updatedMsg}
-	e.externalizeMessages(tmp)
-	updatedMsg = tmp[0]
-
-	var (
-		foldersSnap []Folder
-		msgsSnap    []Message
-		found       bool
-	)
+	var found bool
 	e.mu.Lock()
 	for i := range e.messages[accountID] {
 		if e.messages[accountID][i].ID == messageID {
@@ -1769,23 +1893,27 @@ func (e *Engine) EnsureFullMessage(ctx context.Context, accountID, messageID str
 			updatedMsg.Archived = cur.Archived
 			updatedMsg.Deleted = cur.Deleted
 			updatedMsg.FolderIDs = cur.FolderIDs
-			e.messages[accountID][i] = updatedMsg
 			found = true
 			break
 		}
 	}
-	if found {
-		foldersSnap = append([]Folder(nil), e.folders[accountID]...)
-		msgsSnap = append([]Message(nil), e.messages[accountID]...)
-	}
 	e.mu.Unlock()
 
-	if found && e.store != nil {
-		_ = e.store.SaveJSONCompact(cachePath(accountID), cachedAccountData{
-			Folders:  foldersSnap,
-			Messages: msgsSnap,
-			SyncedAt: time.Now(),
-		})
+	if found && e.db != nil {
+		batch := []Message{updatedMsg}
+		if err := e.db.UpsertMessages(batch); err == nil {
+			updatedMsg = batch[0]
+		}
+	}
+	if found {
+		e.mu.Lock()
+		for i := range e.messages[accountID] {
+			if e.messages[accountID][i].ID == messageID {
+				e.messages[accountID][i] = updatedMsg
+				break
+			}
+		}
+		e.mu.Unlock()
 	}
 	return &updatedMsg, found, nil
 }
@@ -1885,17 +2013,34 @@ func (e *Engine) PermanentDeleteMessage(ctx context.Context, msg Message) error 
 		}
 	}
 	e.messages[msg.AccountID] = kept
-	cached := cachedAccountData{
-		Folders:  append([]Folder(nil), e.folders[msg.AccountID]...),
-		Messages: append([]Message(nil), kept...),
-		SyncedAt: time.Now(),
-	}
 	e.mu.Unlock()
-	_ = e.store.SaveJSONCompact(cachePath(msg.AccountID), cached)
+	if e.db != nil {
+		_ = e.db.DeleteMessageByID(msg.ID)
+	}
 	return nil
 }
 
-// ClearLocalCache 清除全部账号的本地缓存文件与内存缓存（不删除账号配置与凭据），供存储空间清理中心使用。
+// diffRemovedMessageIDs 找出 prev 中存在但 next 中已移除的邮件 ID 集合。
+func diffRemovedMessageIDs(prev, next []Message) []string {
+	if len(prev) == 0 {
+		return nil
+	}
+	kept := make(map[string]struct{}, len(next))
+	for _, m := range next {
+		kept[m.ID] = struct{}{}
+	}
+	var removed []string
+	for _, m := range prev {
+		if m.ID != "" {
+			if _, ok := kept[m.ID]; !ok {
+				removed = append(removed, m.ID)
+			}
+		}
+	}
+	return removed
+}
+
+// ClearLocalCache 清除全部账号的本地 SQLite 缓存与内存缓存（不删除账号配置与凭据），供存储空间清理中心使用。
 func (e *Engine) ClearLocalCache() {
 	e.mu.Lock()
 	accounts := append([]AccountConfig(nil), e.accounts...)
@@ -1905,10 +2050,12 @@ func (e *Engine) ClearLocalCache() {
 	e.lastFolderSync = map[string]time.Time{}
 	e.folderPages = map[string]FolderPageState{}
 	e.mu.Unlock()
-	for _, a := range accounts {
-		_ = e.store.DeleteFile(cachePath(a.ID))
+	if e.db != nil {
+		_ = e.db.ClearAll()
 	}
-	_ = e.store.ClearBodiesDir()
+	if e.store != nil {
+		_ = e.store.ClearAttachmentsDir()
+	}
 	runtime.GC()
 	debug.FreeOSMemory()
 }

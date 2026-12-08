@@ -18,7 +18,40 @@ type indexedText struct {
 	text string
 }
 
+// readerGroupViewKey 描述阅读区顶层结构签名：仅当选中的组或其成员列表发生变化时重建，
+// 组内手风琴切换展开项或单封标星/已读变化不触发整页重建。
+type readerGroupViewKey struct {
+	empty     bool
+	groupKey  string
+	kind      MessageGroupKind
+	leadID    string
+	memberSig string
+}
+
+func computeReaderGroupViewKey(g *MessageGroup) readerGroupViewKey {
+	if g == nil || len(g.Messages) == 0 {
+		return readerGroupViewKey{empty: true}
+	}
+	var b strings.Builder
+	for i, msg := range g.Messages {
+		if i > 0 {
+			b.WriteByte('|')
+		}
+		b.WriteString(msg.ID)
+	}
+	return readerGroupViewKey{
+		groupKey:  g.Key,
+		kind:      g.Kind,
+		leadID:    g.LeadID,
+		memberSig: b.String(),
+	}
+}
+
 func renderReaderPane(m *MailModel) {
+	groupViewKey := myui.NewMemo(func() readerGroupViewKey {
+		return computeReaderGroupViewKey(m.selectedGroup.Get())
+	})
+
 	myui.Column().Style(stylePaneCardShell).Children(func() {
 		myui.Column().Style(stylePaneCard).Children(func() {
 			renderReaderToolbar(m)
@@ -28,9 +61,9 @@ func renderReaderPane(m *MailModel) {
 				s.Width(s.Fill),
 				s.MinHeight(0),
 			).Children(func() {
-				myui.DynamicOn(m.selectedID.Get, func(string) {
-					cur := m.selectedMessage.Peek()
-					if cur == nil {
+				myui.DynamicOn(groupViewKey.Get, func(vk readerGroupViewKey) {
+					g := m.selectedGroup.Peek()
+					if vk.empty || g == nil || len(g.Messages) == 0 {
 						hasNoAccts := myui.NewMemo(func() bool { return len(m.accounts.Get()) == 0 })
 						myui.Show(hasNoAccts, func() {
 							// 全新安装无账号时的 Arc UI 干净欢迎页（零虚假示例数据）
@@ -64,7 +97,11 @@ func renderReaderPane(m *MailModel) {
 						})
 						return
 					}
-					renderEmailDetailContent(m, *cur)
+					if len(g.Messages) > 1 {
+						renderGroupedEmailsContent(m, *g)
+						return
+					}
+					renderEmailDetailContent(m, g.Messages[0])
 				})
 			})
 		})
@@ -197,12 +234,37 @@ func renderReaderToolbar(m *MailModel) {
 				myui.Icon(icoMore).Style(s.Width(15.5), s.Height(15.5), s.TextColor(colTextSecondary))
 			})
 			myui.Popover(moreBtn, m.moreMenuOpen, func(panel myui.Element) {
-				styleArcPopover(panel, 186)
+				styleArcPopover(panel, 196)
 				renderPopoverItem(icoMailUnread, "标记为未读", "", func() {
 					m.moreMenuOpen.Set(false)
 					if cur := m.selectedMessage.Peek(); cur != nil {
 						m.MarkUnread(cur.ID)
 					}
+				})
+				myui.Row().Style(
+					s.Width(s.Fill),
+					s.Height(30),
+					s.Padding(0, 9),
+					s.Radius(7),
+					s.Align(s.Center),
+					s.Gap(8),
+					s.Cursor(s.CursorPointer),
+					s.Hover(s.Background(colNavHover)),
+					s.Pressed(s.Scale(0.98)),
+					myui.Animate(trTactile),
+				).OnClick(func() {
+					m.moreMenuOpen.Set(false)
+					if cur := m.selectedMessage.Peek(); cur != nil {
+						m.ToggleAggregateSender(*cur)
+					}
+				}).Children(func() {
+					myui.Icon(icoLayers).Style(s.Width(13.5), s.Height(13.5), s.TextColor(colTextSecondary))
+					myui.Text(func() string {
+						if cur := m.selectedMessage.Get(); cur != nil && m.IsSenderAggregated(cur.FromName, cur.FromEmail) {
+							return "取消聚合该发件人"
+						}
+						return "聚合该发件人邮件"
+					}).Style(s.FontSize(12.5), s.TextColor(colTextPrimary), s.SingleLine(true))
 				})
 				renderPopoverItem(icoCode, "切换富文本 / 纯文本", "", func() {
 					m.moreMenuOpen.Set(false)
@@ -264,7 +326,7 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 		// 1. 智能聚合提示条
 		if email.AggregateHint != "" {
 			showHint := myui.NewMemo(func() bool {
-				return !m.aggregatedSenders.Get()[email.FromName]
+				return !m.IsSenderAggregated(email.FromName, email.FromEmail)
 			})
 			myui.Show(showHint, func() {
 				myui.Row().Style(
@@ -290,7 +352,7 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 						s.Padding(0, 11),
 						centerBoth,
 					).OnClick(func() {
-						m.AggregateSender(email.FromName)
+						m.AggregateSenderByMsg(email)
 					}).Children(func() {
 						myui.Text("立即聚合").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
 					})
@@ -299,182 +361,7 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 		}
 
 		// 2. AI 摘要弹簧展开卡片（对接真实 AI 缓存、加载态、错态与配置引导）
-		myui.Show(m.aiSummaryOpen, func() {
-			emailID := email.ID
-			canRegenerate := myui.NewMemo(func() bool {
-				return m.aiKeyConfigured.Get() && !m.aiSummaryLoading.Get()
-			})
-			cardMode := myui.NewMemo(func() string {
-				_, _, hasReal := m.AISummaryTextFor(emailID)
-				if !m.aiKeyConfigured.Get() && !hasReal {
-					return "unconfigured"
-				}
-				if m.aiSummaryLoading.Get() {
-					return "loading"
-				}
-				if m.aiSummaryErr.Get() != "" {
-					return "error"
-				}
-				return "content"
-			})
-			aiSummaryText := func() string {
-				txt, _, _ := m.AISummaryTextFor(emailID)
-				return txt
-			}
-			aiReplies := myui.NewMemoFunc(func() []indexedText {
-				_, reps, _ := m.AISummaryTextFor(emailID)
-				out := make([]indexedText, len(reps))
-				for i, qr := range reps {
-					out[i] = indexedText{idx: i, text: qr}
-				}
-				return out
-			}, nil)
-			hasReplies := myui.NewMemo(func() bool {
-				return len(aiReplies.Get()) > 0
-			})
-
-			myui.Column().Style(
-				s.Width(s.Fill),
-				s.Padding(14, 16),
-				s.Radius(12),
-				s.Background(colAIBannerBg),
-				s.BorderWidth(1),
-				s.BorderColor(colAIBannerEdge),
-				s.Gap(10),
-				s.Enter(s.Opacity(0), s.Y(-8), s.Scale(0.99)),
-				s.Exit(s.Opacity(0), s.Y(-6), s.Scale(0.99)),
-				myui.Animate(trExpandPanel),
-			).Children(func() {
-				myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-					myui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-						myui.Icon(icoSparkles).Style(s.Width(14), s.Height(14), s.TextColor(colTextPrimary))
-						myui.Text("AI 智能摘要").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
-					})
-					myui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
-						myui.Show(canRegenerate, func() {
-							myui.Row().Style(
-								s.Width(22), s.Height(22), s.Radius(6), centerBoth,
-								s.Cursor(s.CursorPointer),
-								s.Hover(s.Background(colSubtleBg)),
-								s.Pressed(s.Scale(0.94)),
-								myui.Animate(trTactile),
-							).Tooltip("重新生成").OnClick(func() {
-								m.RegenerateAISummary()
-							}).Children(func() {
-								myui.Icon(icoRefresh).Style(s.Width(12), s.Height(12), s.TextColor(colTextMuted))
-							})
-						})
-						myui.Row().Style(
-							s.Width(22), s.Height(22), s.Radius(6), centerBoth,
-							s.Cursor(s.CursorPointer),
-							s.Hover(s.Background(colSubtleBg)), myui.Animate(trTactile),
-						).OnClick(func() {
-							m.aiSummaryOpen.Set(false)
-						}).Children(func() {
-							myui.Icon(icoClose).Style(s.Width(12), s.Height(12), s.TextColor(colTextMuted))
-						})
-					})
-				})
-
-				myui.DynamicOn(cardMode.Get, func(mode string) {
-					switch mode {
-					case "unconfigured":
-						myui.Row().Style(
-							s.Width(s.Fill),
-							s.Align(s.Center),
-							s.Justify(s.SpaceBetween),
-							s.Gap(12),
-						).Children(func() {
-							myui.Text("尚未配置 AI 模型，配置后可自动提炼邮件核心要点与回复建议。").Style(
-								s.Grow(1),
-								s.FontSize(12.5),
-								s.LineHeight(1.55),
-								s.TextColor(colTextSecondary),
-							)
-							renderArcActionButton(ArcActionButtonSpec{
-								Variant:   ArcBtnPrimary,
-								Height:    29,
-								PaddingX:  13,
-								FontSize:  12,
-								IdleLabel: "前往配置 AI",
-								OnClick: func() {
-									m.OpenAISettings()
-								},
-							})
-						})
-
-					case "loading":
-						myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-							myui.Text("正在使用 AI 分析邮件内容…").Style(
-								s.FontSize(13),
-								s.TextColor(colTextSecondary),
-							)
-						})
-
-					case "error":
-						myui.Row().Style(
-							s.Width(s.Fill),
-							s.Align(s.Center),
-							s.Justify(s.SpaceBetween),
-							s.Gap(12),
-						).Children(func() {
-							myui.Text(m.aiSummaryErr).Style(
-								s.Grow(1),
-								s.FontSize(12.5),
-								s.LineHeight(1.55),
-								s.TextColor(colAccentRed),
-							)
-							myui.Row().Style(
-								styleSecondaryBtn,
-								s.Height(28),
-								s.Padding(0, 12),
-								s.NoShrink(true),
-								centerBoth,
-							).OnClick(func() {
-								m.RegenerateAISummary()
-							}).Children(func() {
-								myui.Text("重试").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
-							})
-						})
-
-					default:
-						m.aiMarkdownOpts.WrapCode = true
-						if m.aiMarkdownOpts.OnLink == nil {
-							m.aiMarkdownOpts.OnLink = func(dest string) {
-								if myui.SafeToOpen(dest) {
-									go func(u string) { _ = mygo.Shell.OpenExternal(u) }(dest)
-								}
-							}
-						}
-						myui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-							markdown.View(aiSummaryText, &m.aiMarkdownOpts)
-
-							myui.Show(hasReplies, func() {
-								myui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Wrap(true), s.Padding(2, 0, 0, 0)).Children(func() {
-									myui.For(aiReplies, func(it indexedText) string {
-										return strconv.Itoa(it.idx) + ":" + it.text
-									}, func(it indexedText) {
-										qr := it.text
-										myui.Row().Style(
-											styleSecondaryBtn,
-											s.Padding(5, 11),
-											s.Radius(999),
-											s.Gap(5),
-											s.Align(s.Center),
-										).OnClick(func() {
-											m.OpenReplyCompose("回复", qr)
-										}).Children(func() {
-											myui.Icon(icoReply).Style(s.Width(11.5), s.Height(11.5), s.TextColor(colTextSecondary))
-											myui.Text(qr).Style(s.FontSize(12), s.TextColor(colTextPrimary))
-										})
-									})
-								})
-							})
-						})
-					}
-				})
-			})
-		})
+		renderAISummaryCard(m, email.ID)
 
 		// 3. 邮件主标题
 		myui.Text(email.Subject).Style(
@@ -589,27 +476,669 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 		}
 
 		// 8. 邮件正文：真实 HTML 邮件优先在单例原生 WKWebView 中安全渲染，可随时切纯净纯文本
-		useHTML := myui.NewMemo(func() bool {
-			return email.HasHTML() && m.htmlView != nil && !m.preferPlainText.Get()
-		})
-		myui.Show(useHTML, func() {
-			myui.Box().Style(
-				s.Width(s.Fill),
-				s.Height(func() s.Length {
-					h := m.htmlBodyHeight.Get()
-					if h < 120 {
-						h = 120
+		renderEmailBodyContent(m, email)
+	})
+}
+
+// renderGroupedEmailsContent 渲染聚合邮件组的手风琴堆叠视图：
+// 顶部展示聚合总标题与账号标识，默认展开最新一封，下方按时间顺序折叠排列其余全部邮件。
+func renderGroupedEmailsContent(m *MailModel, group MessageGroup) {
+	acctID := group.AccountID
+	fallbackLabel := group.AccountLabel
+	fallbackColorHex := group.AccountColorHex
+	hasAcctBadge := myui.NewMemo(func() bool {
+		lbl, _ := m.AccountBadgeFor(acctID, fallbackLabel, fallbackColorHex)
+		return lbl != ""
+	})
+	leadSnap := group.Lead
+
+	myui.Column().Style(
+		s.Width(s.Fill),
+		s.Padding(16, 24, 36, 24),
+		s.Gap(12),
+		s.Enter(s.Opacity(0), s.Y(6)),
+		myui.Animate(trReaderEnter),
+	).Children(func() {
+		// 1. 聚合总标题栏（发件人聚合显示「xxx 的所有邮件」，会话聚合显示会话主题）
+		myui.Row().Style(
+			s.Width(s.Fill),
+			s.Padding(0, 2, 12, 2),
+			s.BorderWidth(0, 0, 1, 0),
+			s.BorderColor(colBorderSubtle),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.Gap(12),
+		).Children(func() {
+			myui.Text(func() string {
+				if group.Kind == GroupSender {
+					name, _ := m.ResolveContactDisplay(group.SenderName, group.SenderEmail)
+					if strings.TrimSpace(name) == "" {
+						name = group.SenderEmail
 					}
-					return s.Px(h)
-				}),
-				s.Radius(12),
-				s.Overflow(s.Clip),
-				s.Background(colMainBg),
-			).Children(func() {
-				myui.WebView(m.htmlView).Style(s.Width(s.Fill), s.Height(s.Fill))
+					return name + " 的所有邮件"
+				}
+				return group.Title
+			}).Style(
+				s.Grow(1),
+				s.MinWidth(0),
+				s.FontSize(16),
+				s.FontWeight(s.Bold),
+				s.TextColor(colTextPrimary),
+				s.SingleLine(true),
+			)
+
+			myui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+				myui.Text("共 " + strconv.Itoa(len(group.Messages)) + " 封").Style(
+					s.FontSize(12),
+					s.TextColor(colTextMuted),
+					s.SingleLine(true),
+				)
+				myui.Show(hasAcctBadge, func() {
+					myui.Row().Style(
+						s.Height(19),
+						s.Padding(0, 7),
+						s.Radius(5),
+						s.NoShrink(true),
+						centerBoth,
+						s.Background(func() s.Color {
+							_, colHex := m.AccountBadgeFor(acctID, fallbackLabel, fallbackColorHex)
+							bg, _ := tagColorsForHex(colHex)
+							return bg
+						}),
+					).Children(func() {
+						myui.Text(func() string {
+							lbl, _ := m.AccountBadgeFor(acctID, fallbackLabel, fallbackColorHex)
+							return lbl
+						}).Style(
+							s.FontSize(11),
+							s.FontWeight(s.Medium),
+							s.TextColor(func() s.Color {
+								_, colHex := m.AccountBadgeFor(acctID, fallbackLabel, fallbackColorHex)
+								_, fg := tagColorsForHex(colHex)
+								return fg
+							}),
+						)
+					})
+				})
+				if group.Kind == GroupSender {
+					myui.Row().Style(
+						styleSecondaryBtn,
+						s.Height(24),
+						s.Padding(0, 9),
+						centerBoth,
+					).OnClick(func() {
+						m.UnaggregateSenderByMsg(leadSnap)
+					}).Children(func() {
+						myui.Text("取消聚合").Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+					})
+				}
 			})
-		}, func() {
-			renderPlainTextBody(email.BodyText)
+		})
+
+		// 2. 手风琴堆叠列表：按时间从新到旧排列，点击任意折叠行切换展开并自动收起上一封
+		myui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+			for _, initialMsg := range group.Messages {
+				renderGroupedAccordionItem(m, initialMsg)
+			}
+		})
+	})
+}
+
+// renderGroupedAccordionItem 渲染聚合阅读区中的单封邮件卡片（折叠紧凑行 / 展开完整阅读卡）。
+func renderGroupedAccordionItem(m *MailModel, initial mail.Message) {
+	msgID := initial.ID
+	avatarSeed := initial.FromEmail
+	if avatarSeed == "" {
+		avatarSeed = initial.FromName
+	}
+	avBg, avFg, avBorder := avatarColorsFor(avatarSeed)
+
+	// 从当前选中组实时投影该封邮件的最新状态（已读、标星、按需补拉后的完整正文）
+	liveMsg := myui.NewMemoFunc(func() mail.Message {
+		if g := m.selectedGroup.Get(); g != nil {
+			for _, it := range g.Messages {
+				if it.ID == msgID {
+					return it
+				}
+			}
+		}
+		return initial
+	}, nil)
+
+	isExpanded := myui.NewMemo(func() bool {
+		return m.expandedReaderID.Get() == msgID
+	})
+	isUnread := myui.NewMemo(func() bool {
+		return liveMsg.Get().Unread
+	})
+	isStarred := myui.NewMemo(func() bool {
+		return liveMsg.Get().Starred
+	})
+	hasAttach := myui.NewMemo(func() bool {
+		return liveMsg.Get().HasAttach
+	})
+
+	// 注意：不使用 s.Exit 过渡动画包裹含原生 WebView 的展开体，避免切换瞬间出现双 WebView 挂载。
+	myui.DynamicOn(isExpanded.Get, func(expanded bool) {
+		msg := liveMsg.Peek()
+		timeLabel := formatGroupMessageTime(msg.Date)
+		_, _, timeCN := mail.FormatMessageTimes(msg.Date)
+
+		if !expanded {
+			// 折叠行：头像 + 发件人 + 主题 + 附件/标星 + 右侧时间，点击立即展开
+			myui.Row().
+				Label("展开邮件：" + msg.Subject).
+				Style(
+					s.Width(s.Fill),
+					s.Padding(10, 14),
+					s.Radius(10),
+					s.Background(colCardBg),
+					s.BorderWidth(1),
+					s.BorderColor(colBorderSubtle),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Gap(12),
+					s.Cursor(s.CursorPointer),
+					s.Hover(s.Background(colRowHover), s.BorderColor(colBorder)),
+					s.Pressed(s.Scale(0.995)),
+					myui.Animate(trRow),
+				).OnClick(func() {
+				m.SelectReaderMessage(msgID)
+			}).Children(func() {
+				myui.Row().Style(s.Align(s.Center), s.Gap(9), s.MinWidth(0), s.Grow(1)).Children(func() {
+					myui.Show(isUnread, func() {
+						myui.Box().Style(
+							s.Width(6),
+							s.Height(6),
+							s.Radius(3),
+							s.NoShrink(true),
+							s.Background(colAccentBlue),
+						)
+					})
+					myui.Row().Style(
+						s.Width(26), s.Height(26), s.Radius(13), s.NoShrink(true),
+						centerBoth,
+						s.Background(avBg),
+						s.BorderWidth(1),
+						s.BorderColor(avBorder),
+					).Children(func() {
+						myui.Text(func() string {
+							name, _ := m.ResolveContactDisplay(msg.FromName, msg.FromEmail)
+							return contactAvatarInitial(name, msg.AvatarText)
+						}).Style(
+							s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(avFg),
+						)
+					})
+					myui.Text(func() string {
+						name, _ := m.ResolveContactDisplay(msg.FromName, msg.FromEmail)
+						return name
+					}).Style(
+						s.FontSize(13),
+						s.FontWeight(s.Semibold),
+						s.TextColor(colTextPrimary),
+						s.NoShrink(true),
+						s.SingleLine(true),
+					)
+					myui.Text(msg.Subject).Style(
+						s.FontSize(12.5),
+						s.TextColor(colTextSecondary),
+						s.SingleLine(true),
+					)
+					myui.Show(hasAttach, func() {
+						myui.Icon(icoPaperclip).Style(s.Width(12), s.Height(12), s.NoShrink(true), s.TextColor(colTextMuted))
+					})
+				})
+
+				myui.Row().Style(s.Align(s.Center), s.Gap(7), s.NoShrink(true)).Children(func() {
+					myui.Show(isStarred, func() {
+						myui.Icon(icoStarFilled).Style(s.Width(11.5), s.Height(11.5), s.TextColor(colAccentAmber))
+					})
+					myui.Text(timeLabel).Style(
+						s.FontSize(12),
+						s.TextColor(colTextMuted),
+						s.SingleLine(true),
+					)
+				})
+			})
+			return
+		}
+
+		// 展开态阅读卡：发件人头部 + 可折叠元数据详情卡 + AI 摘要 + 主题 + 附件 + 完整正文
+		myui.Column().Style(
+			s.Width(s.Fill),
+			s.Padding(16, 20, 22, 20),
+			s.Radius(12),
+			s.Background(colCardBg),
+			s.BorderWidth(1),
+			s.BorderColor(colBorder),
+			s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 10, Color: colSecBtnShadow}),
+			s.Gap(14),
+		).Children(func() {
+			// 发件人头部行（点击头部整行空白或头像/发件人/时间区均可收起当前卡片，与折叠行点击展开对称）
+			myui.Row().
+				Label("展开头部：" + msg.Subject).
+				Style(
+					s.Width(s.Fill),
+					s.Padding(6, 8),
+					s.Margin(-6, -8, 0, -8),
+					s.Radius(8),
+					s.Align(s.Start),
+					s.Justify(s.SpaceBetween),
+					s.Gap(12),
+					s.Cursor(s.CursorPointer),
+					s.Hover(s.Background(colRowHover)),
+					myui.Animate(trRow),
+				).OnClick(func() {
+				m.SelectReaderMessage(msgID)
+			}).Children(func() {
+				myui.Row().Style(s.Align(s.Center), s.Gap(10), s.MinWidth(0), s.Grow(1)).Children(func() {
+					myui.Row().Style(
+						s.Width(34), s.Height(34), s.Radius(17), s.NoShrink(true),
+						centerBoth,
+						s.Background(avBg),
+						s.BorderWidth(1),
+						s.BorderColor(avBorder),
+					).Children(func() {
+						myui.Text(func() string {
+							name, _ := m.ResolveContactDisplay(msg.FromName, msg.FromEmail)
+							return contactAvatarInitial(name, msg.AvatarText)
+						}).Style(
+							s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(avFg),
+						)
+					})
+					myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+						myui.Row().Style(
+							s.Align(s.Center), s.Gap(6), s.Wrap(true), s.MinWidth(0),
+						).Children(func() {
+							myui.Text(func() string {
+								name, _ := m.ResolveContactDisplay(msg.FromName, msg.FromEmail)
+								return name
+							}).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
+							if msg.FromEmail != "" {
+								myui.Text(msg.FromEmail).Style(s.FontSize(12.5), s.TextColor(colTextMuted))
+							}
+						})
+						myui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+							if len(msg.To) > 0 {
+								toCopy := msg.To
+								myui.Text(func() string {
+									return "发至 " + formatShortRecipient(m, toCopy)
+								}).Style(
+									s.FontSize(12),
+									s.TextColor(colTextMuted),
+									s.SingleLine(true),
+								)
+							}
+							myui.Text(func() string {
+								if m.metaExpanded.Get() {
+									return "收起详情"
+								}
+								return "详情"
+							}).Label("切换详情：" + msg.Subject).Style(
+								s.FontSize(12),
+								s.TextColor(colTextSecondary),
+								s.Cursor(s.CursorPointer),
+								s.Hover(s.TextColor(colTextPrimary)),
+							).OnClick(func() {
+								m.metaExpanded.Set(!m.metaExpanded.Peek())
+							})
+						})
+					})
+				})
+
+				myui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
+					myui.Row().Style(
+						s.Width(24), s.Height(24), s.Radius(6), centerBoth,
+						s.Cursor(s.CursorPointer),
+						s.Hover(s.Background(colSubtleBg)), myui.Animate(trTactile),
+					).Tooltip("标星").OnClick(func() {
+						m.ToggleStar(msgID)
+					}).Children(func() {
+						myui.Icon(func() *myui.SVG {
+							if isStarred.Get() {
+								return icoStarFilled
+							}
+							return icoStar
+						}).Style(
+							s.Width(13), s.Height(13),
+							s.TextColor(func() s.Color {
+								if isStarred.Get() {
+									return colAccentAmber
+								}
+								return colTextMuted
+							}),
+						)
+					})
+					myui.Text(timeLabel).Style(s.FontSize(12), s.TextColor(colTextMuted), s.SingleLine(true))
+					myui.Row().
+						Label("收起邮件：" + msg.Subject).
+						Style(
+							s.Width(24), s.Height(24), s.Radius(6), centerBoth,
+							s.Cursor(s.CursorPointer),
+							s.Hover(s.Background(colSubtleBg)), myui.Animate(trTactile),
+						).Tooltip("收起").OnClick(func() {
+						m.SelectReaderMessage(msgID)
+					}).Children(func() {
+						myui.Icon(icoChevronDown).Style(
+							s.Width(13), s.Height(13), s.TextColor(colTextMuted),
+							s.Rotate(180),
+						)
+					})
+				})
+			})
+
+			// 联系人与主题详情卡（与截图灰底详情卡片一致）
+			myui.Show(m.metaExpanded, func() {
+				myui.Column().Style(
+					s.Width(s.Fill),
+					s.Padding(11, 14),
+					s.Radius(10),
+					s.Background(colMetaCardBg),
+					s.BorderWidth(1),
+					s.BorderColor(colBorder),
+					s.Gap(7),
+					s.Enter(s.Opacity(0), s.Y(-4)),
+					s.Exit(s.Opacity(0), s.Y(-4)),
+					myui.Animate(trExpandPanel),
+				).Children(func() {
+					renderMetaContactRow(m, "发件人", []string{msg.FromName + " <" + msg.FromEmail + ">"})
+					if len(msg.To) > 0 {
+						renderMetaContactRow(m, "收件人", msg.To)
+					}
+					if len(msg.Cc) > 0 {
+						renderMetaContactRow(m, "抄送", msg.Cc)
+					}
+					if strings.TrimSpace(msg.Subject) != "" {
+						renderMetaRow("主题", msg.Subject)
+					}
+					renderMetaRow("时间", timeCN)
+				})
+			})
+
+			// AI 智能摘要卡片（若打开）
+			renderAISummaryCard(m, msgID)
+
+			// 本封邮件主题标题
+			if strings.TrimSpace(msg.Subject) != "" {
+				myui.Text(msg.Subject).Style(
+					s.Width(s.Fill),
+					s.FontSize(15),
+					s.FontWeight(s.Semibold),
+					s.LineHeight(1.38),
+					s.TextColor(colTextPrimary),
+				)
+			}
+
+			// 附件卡片区
+			if len(msg.Attachments) > 0 {
+				myui.Column().Style(s.Width(s.Fill), s.Gap(7)).Children(func() {
+					myui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Wrap(true)).Children(func() {
+						for _, att := range msg.Attachments {
+							renderAttachmentCard(m, msg, att)
+						}
+					})
+				})
+			}
+
+			// 演示头图（若存在）
+			if msg.Hero != nil {
+				renderHeroBanner(msg.Hero)
+			}
+
+			// 邮件正文（随补拉完整正文响应式更新）
+			renderEmailBodyContentLive(m, liveMsg)
+		})
+	})
+}
+
+func formatShortRecipient(m *MailModel, to []string) string {
+	if len(to) == 0 {
+		return ""
+	}
+	raw := strings.TrimSpace(to[0])
+	name, email := m.ResolveContactDisplay(extractDisplayName(raw), raw)
+	label := name
+	if label == "" {
+		label = email
+	}
+	if label == "" {
+		label = raw
+	}
+	if len(to) > 1 {
+		return label + " 等 " + strconv.Itoa(len(to)) + " 人"
+	}
+	return label
+}
+
+func renderAISummaryCard(m *MailModel, emailID string) {
+	myui.Show(m.aiSummaryOpen, func() {
+		canRegenerate := myui.NewMemo(func() bool {
+			return m.aiKeyConfigured.Get() && !m.aiSummaryLoading.Get()
+		})
+		cardMode := myui.NewMemo(func() string {
+			_, _, hasReal := m.AISummaryTextFor(emailID)
+			if !m.aiKeyConfigured.Get() && !hasReal {
+				return "unconfigured"
+			}
+			if m.aiSummaryLoading.Get() {
+				return "loading"
+			}
+			if m.aiSummaryErr.Get() != "" {
+				return "error"
+			}
+			return "content"
+		})
+		aiSummaryText := func() string {
+			txt, _, _ := m.AISummaryTextFor(emailID)
+			return txt
+		}
+		aiReplies := myui.NewMemoFunc(func() []indexedText {
+			_, reps, _ := m.AISummaryTextFor(emailID)
+			out := make([]indexedText, len(reps))
+			for i, qr := range reps {
+				out[i] = indexedText{idx: i, text: qr}
+			}
+			return out
+		}, nil)
+		hasReplies := myui.NewMemo(func() bool {
+			return len(aiReplies.Get()) > 0
+		})
+
+		myui.Column().Style(
+			s.Width(s.Fill),
+			s.Padding(14, 16),
+			s.Radius(12),
+			s.Background(colAIBannerBg),
+			s.BorderWidth(1),
+			s.BorderColor(colAIBannerEdge),
+			s.Gap(10),
+			s.Enter(s.Opacity(0), s.Y(-8), s.Scale(0.99)),
+			s.Exit(s.Opacity(0), s.Y(-6), s.Scale(0.99)),
+			myui.Animate(trExpandPanel),
+		).Children(func() {
+			myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+				myui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+					myui.Icon(icoSparkles).Style(s.Width(14), s.Height(14), s.TextColor(colTextPrimary))
+					myui.Text("AI 智能摘要").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
+				})
+				myui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+					myui.Show(canRegenerate, func() {
+						myui.Row().Style(
+							s.Width(22), s.Height(22), s.Radius(6), centerBoth,
+							s.Cursor(s.CursorPointer),
+							s.Hover(s.Background(colSubtleBg)),
+							s.Pressed(s.Scale(0.94)),
+							myui.Animate(trTactile),
+						).Tooltip("重新生成").OnClick(func() {
+							m.RegenerateAISummary()
+						}).Children(func() {
+							myui.Icon(icoRefresh).Style(s.Width(12), s.Height(12), s.TextColor(colTextMuted))
+						})
+					})
+					myui.Row().Style(
+						s.Width(22), s.Height(22), s.Radius(6), centerBoth,
+						s.Cursor(s.CursorPointer),
+						s.Hover(s.Background(colSubtleBg)), myui.Animate(trTactile),
+					).OnClick(func() {
+						m.aiSummaryOpen.Set(false)
+					}).Children(func() {
+						myui.Icon(icoClose).Style(s.Width(12), s.Height(12), s.TextColor(colTextMuted))
+					})
+				})
+			})
+
+			myui.DynamicOn(cardMode.Get, func(mode string) {
+				switch mode {
+				case "unconfigured":
+					myui.Row().Style(
+						s.Width(s.Fill),
+						s.Align(s.Center),
+						s.Justify(s.SpaceBetween),
+						s.Gap(12),
+					).Children(func() {
+						myui.Text("尚未配置 AI 模型，配置后可自动提炼邮件核心要点与回复建议。").Style(
+							s.Grow(1),
+							s.FontSize(12.5),
+							s.LineHeight(1.55),
+							s.TextColor(colTextSecondary),
+						)
+						renderArcActionButton(ArcActionButtonSpec{
+							Variant:   ArcBtnPrimary,
+							Height:    29,
+							PaddingX:  13,
+							FontSize:  12,
+							IdleLabel: "前往配置 AI",
+							OnClick: func() {
+								m.OpenAISettings()
+							},
+						})
+					})
+
+				case "loading":
+					myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+						myui.Text("正在使用 AI 分析邮件内容…").Style(
+							s.FontSize(13),
+							s.TextColor(colTextSecondary),
+						)
+					})
+
+				case "error":
+					myui.Row().Style(
+						s.Width(s.Fill),
+						s.Align(s.Center),
+						s.Justify(s.SpaceBetween),
+						s.Gap(12),
+					).Children(func() {
+						myui.Text(m.aiSummaryErr).Style(
+							s.Grow(1),
+							s.FontSize(12.5),
+							s.LineHeight(1.55),
+							s.TextColor(colAccentRed),
+						)
+						myui.Row().Style(
+							styleSecondaryBtn,
+							s.Height(28),
+							s.Padding(0, 12),
+							s.NoShrink(true),
+							centerBoth,
+						).OnClick(func() {
+							m.RegenerateAISummary()
+						}).Children(func() {
+							myui.Text("重试").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+						})
+					})
+
+				default:
+					m.aiMarkdownOpts.WrapCode = true
+					if m.aiMarkdownOpts.OnLink == nil {
+						m.aiMarkdownOpts.OnLink = func(dest string) {
+							if myui.SafeToOpen(dest) {
+								go func(u string) { _ = mygo.Shell.OpenExternal(u) }(dest)
+							}
+						}
+					}
+					myui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+						markdown.View(aiSummaryText, &m.aiMarkdownOpts)
+
+						myui.Show(hasReplies, func() {
+							myui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Wrap(true), s.Padding(2, 0, 0, 0)).Children(func() {
+								myui.For(aiReplies, func(it indexedText) string {
+									return strconv.Itoa(it.idx) + ":" + it.text
+								}, func(it indexedText) {
+									qr := it.text
+									myui.Row().Style(
+										styleSecondaryBtn,
+										s.Padding(5, 11),
+										s.Radius(999),
+										s.Gap(5),
+										s.Align(s.Center),
+									).OnClick(func() {
+										m.OpenReplyCompose("回复", qr)
+									}).Children(func() {
+										myui.Icon(icoReply).Style(s.Width(11.5), s.Height(11.5), s.TextColor(colTextSecondary))
+										myui.Text(qr).Style(s.FontSize(12), s.TextColor(colTextPrimary))
+									})
+								})
+							})
+						})
+					})
+				}
+			})
+		})
+	})
+}
+
+func renderEmailBodyContent(m *MailModel, email mail.Message) {
+	useHTML := myui.NewMemo(func() bool {
+		return email.HasHTML() && m.htmlView != nil && !m.preferPlainText.Get()
+	})
+	myui.Show(useHTML, func() {
+		myui.Box().Style(
+			s.Width(s.Fill),
+			s.Height(func() s.Length {
+				h := m.htmlBodyHeight.Get()
+				if h < 120 {
+					h = 120
+				}
+				return s.Px(h)
+			}),
+			s.Radius(12),
+			s.Overflow(s.Clip),
+			s.Background(colMainBg),
+		).Children(func() {
+			myui.WebView(m.htmlView).Style(s.Width(s.Fill), s.Height(s.Fill))
+		})
+	}, func() {
+		renderPlainTextBody(email.BodyText)
+	})
+}
+
+func renderEmailBodyContentLive(m *MailModel, liveMsg *myui.Memo[mail.Message]) {
+	useHTML := myui.NewMemo(func() bool {
+		return liveMsg.Get().HasHTML() && m.htmlView != nil && !m.preferPlainText.Get()
+	})
+	plainBody := myui.NewMemo(func() string {
+		return liveMsg.Get().BodyText
+	})
+	myui.Show(useHTML, func() {
+		myui.Box().Style(
+			s.Width(s.Fill),
+			s.Height(func() s.Length {
+				h := m.htmlBodyHeight.Get()
+				if h < 120 {
+					h = 120
+				}
+				return s.Px(h)
+			}),
+			s.Radius(12),
+			s.Overflow(s.Clip),
+			s.Background(colMainBg),
+		).Children(func() {
+			myui.WebView(m.htmlView).Style(s.Width(s.Fill), s.Height(s.Fill))
+		})
+	}, func() {
+		myui.DynamicOn(plainBody.Get, func(body string) {
+			renderPlainTextBody(body)
 		})
 	})
 }

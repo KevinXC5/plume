@@ -118,7 +118,7 @@ type Message struct {
 	Snippet     string       `json:"snippet"`
 	BodyText       string       `json:"bodyText"`
 	BodyHTML       string       `json:"bodyHtml,omitempty"`
-	BodyHTMLRef    string       `json:"bodyHtmlRef,omitempty"`    // 大于 24KB 的 HTML 外置缓存相对路径，阅读时按需懒加载
+	BodyHTMLRef    string       `json:"bodyHtmlRef,omitempty"`    // SQLite message_bodies 外置引用标识（sqlite:<id>#<bytes>），阅读时按需懒加载
 	BodyHTMLBytes  int          `json:"bodyHtmlBytes,omitempty"`  // 外置 HTML 的原始字节数，供存储统计精确估算
 	BodyTruncated  bool         `json:"bodyTruncated,omitempty"`  // 列表同步时被 512 KiB 部分抓取截断，阅读时需按需补拉完整正文
 	BodyFullLoaded bool         `json:"bodyFullLoaded,omitempty"` // 已完整拉取过远端正文，后续同步保留完整正文不回退截断

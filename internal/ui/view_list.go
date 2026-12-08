@@ -499,6 +499,15 @@ func renderEmailRow(m *MailModel, item *myui.Store[mail.Message]) {
 	isUnread := item.Select(func(e *mail.Message) bool { return e.Unread })
 	isStarred := item.Select(func(e *mail.Message) bool { return e.Starred })
 	hasAttach := item.Select(func(e *mail.Message) bool { return e.HasAttach })
+	groupCount := myui.NewMemo(func() int {
+		if g, ok := m.filteredGroupByLead.Get()[id]; ok {
+			return len(g.Messages)
+		}
+		return 1
+	})
+	hasGroupBadge := myui.NewMemo(func() bool {
+		return groupCount.Get() > 1
+	})
 	hasAcctBadge := myui.NewMemo(func() bool {
 		lbl, _ := m.AccountBadgeFor(acctID, fallbackLabel, fallbackColorHex)
 		return lbl != ""
@@ -647,31 +656,55 @@ func renderEmailRow(m *MailModel, item *myui.Store[mail.Message]) {
 						myui.Icon(icoPaperclip).Style(s.Width(12), s.Height(12), s.NoShrink(true), s.TextColor(colTextMuted))
 					})
 				})
-				myui.Show(hasAcctBadge, func() {
-					myui.Row().Style(
-						s.Height(17),
-						s.Padding(0, 6),
-						s.Radius(4),
-						s.NoShrink(true),
-						centerBoth,
-						s.Background(func() s.Color {
-							_, colHex := m.AccountBadgeFor(acctID, fallbackLabel, fallbackColorHex)
-							bg, _ := tagColorsForHex(colHex)
-							return bg
-						}),
-					).Children(func() {
-						myui.Text(func() string {
-							lbl, _ := m.AccountBadgeFor(acctID, fallbackLabel, fallbackColorHex)
-							return lbl
-						}).Style(
-							s.FontSize(10.5),
-							s.FontWeight(s.Medium),
-							s.TextColor(func() s.Color {
+				myui.Row().Style(s.Align(s.Center), s.Gap(5), s.NoShrink(true)).Children(func() {
+					myui.Show(hasGroupBadge, func() {
+						myui.Row().Style(
+							s.Height(17),
+							s.MinWidth(20),
+							s.Padding(0, 5),
+							s.Radius(999),
+							s.NoShrink(true),
+							centerBoth,
+							s.Background(colSubtleBg),
+							s.BorderWidth(1),
+							s.BorderColor(colBorderSubtle),
+						).Tooltip("聚合邮件").Children(func() {
+							myui.Text(func() string {
+								return formatGroupCountBadge(groupCount.Get())
+							}).Style(
+								s.FontSize(10.5),
+								s.FontWeight(s.Semibold),
+								s.TextColor(colTextSecondary),
+								s.SingleLine(true),
+							)
+						})
+					})
+					myui.Show(hasAcctBadge, func() {
+						myui.Row().Style(
+							s.Height(17),
+							s.Padding(0, 6),
+							s.Radius(4),
+							s.NoShrink(true),
+							centerBoth,
+							s.Background(func() s.Color {
 								_, colHex := m.AccountBadgeFor(acctID, fallbackLabel, fallbackColorHex)
-								_, fg := tagColorsForHex(colHex)
-								return fg
+								bg, _ := tagColorsForHex(colHex)
+								return bg
 							}),
-						)
+						).Children(func() {
+							myui.Text(func() string {
+								lbl, _ := m.AccountBadgeFor(acctID, fallbackLabel, fallbackColorHex)
+								return lbl
+							}).Style(
+								s.FontSize(10.5),
+								s.FontWeight(s.Medium),
+								s.TextColor(func() s.Color {
+									_, colHex := m.AccountBadgeFor(acctID, fallbackLabel, fallbackColorHex)
+									_, fg := tagColorsForHex(colHex)
+									return fg
+								}),
+							)
+						})
 					})
 				})
 			})

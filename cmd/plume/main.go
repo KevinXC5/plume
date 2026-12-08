@@ -28,7 +28,7 @@ func main() {
 
 	darkFlag := flag.Bool("dark", false, "以深色模式启动")
 	demoFlag := flag.Bool("demo", false, "强制以脱敏演示模式启动")
-	dataDirFlag := flag.String("data-dir", "", "自定义数据目录（默认 ~/.plume）")
+	dataDirFlag := flag.String("data-dir", "", "自定义数据目录（默认使用平台标准配置与缓存目录）")
 	flag.Parse()
 
 	if err := ui.Run(ui.RunOptions{

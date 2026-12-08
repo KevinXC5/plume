@@ -124,6 +124,27 @@ var (
 	colAccentRed    = s.LightDark(s.Hex("#DC2626"), s.Hex("#F87171"))
 	colAccentGreen  = s.LightDark(s.Hex("#16A34A"), s.Hex("#4ADE80"))
 
+	// 精工折角文档风附件图标包语义令牌（浅/深色自适应，告别刺眼纯色塑料块）
+	colAttachPaperBg     = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#262932"))
+	colAttachPaperFold   = s.LightDark(s.Hex("#ECEDF0"), s.Hex("#333744"))
+	colAttachPaperEdge   = s.LightDark(s.Hex("#DCDDE3"), s.Hex("#3E4352"))
+	colAttachPaperShadow = s.LightDark(s.RGBA(15, 23, 42, 0.08), s.RGBA(0, 0, 0, 0.34))
+
+	colAttachGreenInk  = s.LightDark(s.Hex("#15803D"), s.Hex("#4ADE80"))
+	colAttachGreenPill = s.LightDark(s.Hex("#16A34A"), s.Hex("#15803D"))
+	colAttachBlueInk   = s.LightDark(s.Hex("#1D4ED8"), s.Hex("#60A5FA"))
+	colAttachBluePill  = s.LightDark(s.Hex("#2563EB"), s.Hex("#1D4ED8"))
+	colAttachOrangeInk = s.LightDark(s.Hex("#C2410C"), s.Hex("#FB923C"))
+	colAttachOrangePil = s.LightDark(s.Hex("#EA580C"), s.Hex("#C2410C"))
+	colAttachRedInk    = s.LightDark(s.Hex("#DC2626"), s.Hex("#F87171"))
+	colAttachRedPill   = s.LightDark(s.Hex("#E11D48"), s.Hex("#BE123C"))
+	colAttachCyanInk   = s.LightDark(s.Hex("#0E7490"), s.Hex("#22D3EE"))
+	colAttachPurpleInk = s.LightDark(s.Hex("#6D28D9"), s.Hex("#A78BFA"))
+	colAttachPurplePil = s.LightDark(s.Hex("#7C3AED"), s.Hex("#6D28D9"))
+	colAttachIndigoInk = s.LightDark(s.Hex("#4338CA"), s.Hex("#818CF8"))
+	colAttachPinkInk   = s.LightDark(s.Hex("#BE185D"), s.Hex("#F472B6"))
+	colAttachSlateInk  = s.LightDark(s.Hex("#475569"), s.Hex("#94A3B8"))
+
 	colToastBg     = s.LightDark(s.Hex("#171717"), s.Hex("#262932"))
 	colToastBorder = s.LightDark(s.RGBA(255, 255, 255, 0.10), s.RGBA(255, 255, 255, 0.12))
 	colToastShadow = s.LightDark(s.RGBA(0, 0, 0, 0.22), s.RGBA(0, 0, 0, 0.50))

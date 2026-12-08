@@ -68,6 +68,7 @@ func newTestNotifyEngine(t *testing.T, initial []Message) (*Engine, *stubSyncPro
 	if err != nil {
 		t.Fatalf("NewEngine failed: %v", err)
 	}
+	t.Cleanup(eng.Close)
 	acct := AccountConfig{
 		ID:       "acct-test-1",
 		Provider: ProviderIMAP,
@@ -316,4 +317,74 @@ func TestSearchAccountStreamIncrementalCallbackAndDedupe(t *testing.T) {
 	if len(eng.AllMessages()) < 2 {
 		t.Fatalf("搜索命中的邮件应已写入引擎缓存，实际=%d", len(eng.AllMessages()))
 	}
+}
+
+func TestSyncRoleStreamConcurrentPartialSuccess(t *testing.T) {
+	now := time.Now()
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New failed: %v", err)
+	}
+	fastAcct := AccountConfig{ID: "acct-fast", Provider: ProviderIMAP, Email: "fast@example.com", Label: "中移"}
+	slowAcct := AccountConfig{ID: "acct-slow", Provider: ProviderGmail, Email: "slow@gmail.com", Label: "Gmail"}
+	eng, err := NewEngine(st)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	t.Cleanup(eng.Close)
+
+	fastProv := &stubSyncProvider{
+		emitBat: true,
+		messages: []Message{{
+			ID:        "acct-fast:Trash:1",
+			AccountID: fastAcct.ID,
+			RemoteID:  "Trash\x001",
+			Subject:   "中移已删除邮件",
+			Deleted:   true,
+			FolderIDs: []string{"Trash"},
+			Date:      now,
+		}},
+	}
+	slowProv := &blockingErrorProvider{err: context.DeadlineExceeded}
+
+	eng.mu.Lock()
+	eng.accounts = []AccountConfig{fastAcct, slowAcct}
+	eng.providers[fastAcct.ID] = fastProv
+	eng.providers[slowAcct.ID] = slowProv
+	eng.folders[fastAcct.ID] = []Folder{{ID: "Trash", AccountID: fastAcct.ID, Name: "已删除", Role: RoleTrash}}
+	eng.folders[slowAcct.ID] = []Folder{{ID: "[Gmail]/Trash", AccountID: slowAcct.ID, Name: "已删除", Role: RoleTrash}}
+	eng.mu.Unlock()
+
+	var batchCalls int
+	var mu sync.Mutex
+	n, firstErr := eng.SyncRoleStream(context.Background(), nil, RoleTrash, 30, func() {
+		mu.Lock()
+		batchCalls++
+		mu.Unlock()
+	})
+	if n != 1 {
+		t.Fatalf("快账号应成功同步 1 个，实际 n=%d", n)
+	}
+	if firstErr == nil {
+		t.Fatal("慢账号超时错误应保留返回")
+	}
+	mu.Lock()
+	gotBatches := batchCalls
+	mu.Unlock()
+	if gotBatches == 0 {
+		t.Fatal("快账号首批结果应立即触发流式 onBatch 回调")
+	}
+	if len(eng.AllMessages()) != 1 || eng.AllMessages()[0].Subject != "中移已删除邮件" {
+		t.Fatalf("快账号已删除邮件应已落入缓存可立即显示，实际=%+v", eng.AllMessages())
+	}
+}
+
+type blockingErrorProvider struct {
+	stubSyncProvider
+	err error
+}
+
+func (b *blockingErrorProvider) Sync(_ context.Context, _ SyncOptions) (*SyncResult, error) {
+	time.Sleep(40 * time.Millisecond)
+	return nil, b.err
 }

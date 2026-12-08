@@ -36,9 +36,23 @@ func InspectLocalStorage(dataDir string) LocalStorageStats {
 	if root == "" {
 		return LocalStorageStats{}
 	}
+	return InspectLocalStorageDirs(filepath.Join(root, "cache"), filepath.Join(root, "logs"))
+}
 
-	cacheBytes, cacheFiles := inspectDirUsage(filepath.Join(root, "cache"))
-	logBytes, logFiles := inspectDirUsage(filepath.Join(root, "logs"))
+// InspectLocalStorageDirs 分别统计独立的缓存目录与日志目录占用情况（适配配置/缓存/日志分离的平台标准目录）。
+// 当 logsDir 位于 cacheDir 内部（例如 Windows 的 %LocalAppData%\Plume\logs）时，自动跳过 logsDir 子树避免重复计入缓存。
+func InspectLocalStorageDirs(cacheDir, logsDir string) LocalStorageStats {
+	cacheDir = strings.TrimSpace(cacheDir)
+	logsDir = strings.TrimSpace(logsDir)
+
+	var cacheBytes, logBytes int64
+	var cacheFiles, logFiles int
+	if cacheDir != "" {
+		cacheBytes, cacheFiles = inspectDirUsage(cacheDir, logsDir)
+	}
+	if logsDir != "" {
+		logBytes, logFiles = inspectDirUsage(logsDir, "")
+	}
 	return LocalStorageStats{
 		CacheBytes: cacheBytes,
 		LogBytes:   logBytes,
@@ -48,18 +62,25 @@ func InspectLocalStorage(dataDir string) LocalStorageStats {
 	}
 }
 
-// inspectDirUsage 递归统计指定目录下普通文件的总字节数与文件数。
-func inspectDirUsage(dir string) (bytes int64, files int) {
+// inspectDirUsage 递归统计指定目录下普通文件的总字节数与文件数；skipDir 非空时跳过该子目录。
+func inspectDirUsage(dir, skipDir string) (bytes int64, files int) {
 	info, err := os.Stat(dir)
 	if err != nil || !info.IsDir() {
 		return 0, 0
 	}
+	normSkip := normalizePath(skipDir)
 
-	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, walkErr error) error {
+	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return nil
 		}
-		if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+		if d.IsDir() {
+			if normSkip != "" && isSameLocalPath(path, normSkip) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
 		fi, err := d.Info()
@@ -76,14 +97,22 @@ func inspectDirUsage(dir string) (bytes int64, files int) {
 }
 
 // ClearLocalLogs 清理 dataDir/logs 下的旧日志文件并返回本次释放的字节数。
-// 对于当前正在写入的活跃日志文件会保留文件本身并尝试清零；若文件被占用无法删除或截断，则安全跳过不报错。
 func ClearLocalLogs(dataDir string) (freed int64, err error) {
 	root := strings.TrimSpace(dataDir)
 	if root == "" {
 		return 0, nil
 	}
+	return ClearLocalLogsDir(filepath.Join(root, "logs"))
+}
 
-	logsDir := filepath.Join(root, "logs")
+// ClearLocalLogsDir 清理指定日志目录下的旧日志文件并返回本次释放的字节数。
+// 对于当前正在写入的活跃日志文件会保留文件本身并尝试清零；若文件被占用无法删除或截断，则安全跳过不报错。
+func ClearLocalLogsDir(logsDir string) (freed int64, err error) {
+	logsDir = strings.TrimSpace(logsDir)
+	if logsDir == "" {
+		return 0, nil
+	}
+
 	info, statErr := os.Stat(logsDir)
 	if statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {

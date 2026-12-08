@@ -852,3 +852,205 @@ func TestWindowsTitleBarInsetBrandAndShortcuts(t *testing.T) {
 		t.Fatalf("macOS 键帽应为 [⌘ N]，实际=%v", toks)
 	}
 }
+
+func TestThreadAndSenderAggregationAccordionAndZeroViolations(t *testing.T) {
+	m := NewMailModel(nil, true)
+	m.markReadOnOpen.Set(true)
+	var loadedHTMLs []string
+	m.onLoadHTML = func(rawHTML string, _ bool) {
+		loadedHTMLs = append(loadedHTMLs, rawHTML)
+	}
+
+	now := time.Now()
+	msgs := []mail.Message{
+		{
+			ID:           "a1:ms:3",
+			AccountID:    "acct-163",
+			AccountLabel: "163",
+			FromName:     "Microsoft 帐户团队",
+			FromEmail:    "account-security-noreply@accountprotection.microsoft.com",
+			To:           []string{"c842869737@163.com"},
+			Subject:      "连接到 Microsoft 帐户的新应用",
+			BodyText:     "Violentmonkey 已连接到 Microsoft 帐户",
+			BodyHTML:     "<p>Violentmonkey HTML</p>",
+			Date:         now,
+			Unread:       true,
+			FolderRole:   mail.RoleInbox,
+			FolderIDs:    []string{"INBOX"},
+		},
+		{
+			ID:           "a1:ms:2",
+			AccountID:    "acct-163",
+			AccountLabel: "163",
+			FromName:     "Microsoft 帐户团队",
+			FromEmail:    "account-security-noreply@accountprotection.microsoft.com",
+			To:           []string{"c842869737@163.com"},
+			Subject:      "已添加 Microsoft 帐户安全信息",
+			BodyText:     "已添加新的安全信息",
+			BodyHTML:     "<p>Security Info HTML</p>",
+			Date:         now.Add(-2 * time.Hour),
+			Unread:       true,
+			FolderRole:   mail.RoleInbox,
+			FolderIDs:    []string{"INBOX"},
+		},
+		{
+			ID:           "a1:ms:1",
+			AccountID:    "acct-163",
+			AccountLabel: "163",
+			FromName:     "Microsoft 帐户团队",
+			FromEmail:    "account-security-noreply@accountprotection.microsoft.com",
+			To:           []string{"c842869737@163.com"},
+			Subject:      "你的一次性代码",
+			BodyText:     "你的一次性代码为 123456",
+			Date:         now.Add(-24 * time.Hour),
+			Unread:       false,
+			FolderRole:   mail.RoleInbox,
+			FolderIDs:    []string{"INBOX"},
+		},
+		{
+			ID:           "a1:th:2",
+			AccountID:    "acct-work",
+			AccountLabel: "工作",
+			FromName:     "李明",
+			FromEmail:    "lm@example.com",
+			To:           []string{"me@example.com"},
+			Subject:      "Re: 季度发布计划",
+			BodyText:     "最新补充：周五前冻结代码。",
+			Date:         now.Add(-30 * time.Minute),
+			Unread:       false,
+			FolderRole:   mail.RoleInbox,
+			FolderIDs:    []string{"INBOX"},
+		},
+		{
+			ID:           "a1:th:1",
+			AccountID:    "acct-work",
+			AccountLabel: "工作",
+			FromName:     "王芳",
+			FromEmail:    "wf@example.com",
+			To:           []string{"me@example.com"},
+			Subject:      "季度发布计划",
+			BodyText:     "初版季度发布排期如下。",
+			Date:         now.Add(-4 * time.Hour),
+			Unread:       false,
+			FolderRole:   mail.RoleInbox,
+			FolderIDs:    []string{"INBOX"},
+		},
+	}
+	m.messages.Set(msgs)
+	m.SetGroupByThread(true)
+	m.SelectMessage("a1:th:2")
+
+	tt := myui.NewTester(BuildAppView(m), 1440, 900)
+	tt.Advance(200 * time.Millisecond)
+
+	// 1. 验证按主题会话聚合：同主题 2 封合并为 1 行，默认展开最新一封，下面折叠排列历史封
+	g := m.selectedGroup.Peek()
+	if g == nil || g.Kind != GroupThread || len(g.Messages) != 2 {
+		t.Fatalf("应命中按主题会话聚合组且含 2 封邮件，实际=%+v", g)
+	}
+	if g.Messages[0].ID != "a1:th:2" || g.Messages[1].ID != "a1:th:1" {
+		t.Fatalf("会话组内应按时间降序排列，实际=%s, %s", g.Messages[0].ID, g.Messages[1].ID)
+	}
+	if m.expandedReaderID.Peek() != "a1:th:2" {
+		t.Fatalf("会话聚合默认应展开最新一封 a1:th:2，实际=%q", m.expandedReaderID.Peek())
+	}
+
+	// 手风琴点击下方折叠的历史邮件，应切换展开该封并收起上一封，左侧列表选中行不变
+	if err := tt.Click("展开邮件：季度发布计划"); err != nil {
+		t.Fatalf("点击折叠的历史邮件失败: %v", err)
+	}
+	tt.Advance(150 * time.Millisecond)
+	if m.expandedReaderID.Peek() != "a1:th:1" {
+		t.Fatalf("手风琴点击后应展开 a1:th:1，实际=%q", m.expandedReaderID.Peek())
+	}
+	if m.selectedID.Peek() != "a1:th:2" {
+		t.Fatalf("手风琴切换不应改变左侧聚合代表行选中态，实际=%q", m.selectedID.Peek())
+	}
+	if cur := m.selectedMessage.Peek(); cur == nil || cur.ID != "a1:th:1" {
+		t.Fatalf("当前操作目标 selectedMessage 应切到展开的 a1:th:1，实际=%+v", cur)
+	}
+
+	// 点击展开卡片顶部「收起详情 / 详情」应只切换元数据卡片，不收起整封邮件
+	prevMeta := m.metaExpanded.Peek()
+	if err := tt.Click("切换详情：季度发布计划"); err != nil {
+		t.Fatalf("点击详情切换按钮失败: %v", err)
+	}
+	tt.Advance(100 * time.Millisecond)
+	if m.metaExpanded.Peek() == prevMeta {
+		t.Fatal("点击详情按钮后应切换 metaExpanded 状态")
+	}
+	if m.expandedReaderID.Peek() != "a1:th:1" {
+		t.Fatalf("点击详情按钮不应收起邮件卡片，实际 expandedReaderID=%q", m.expandedReaderID.Peek())
+	}
+
+	// 点击展开卡片顶部空白/头部区域，应直接收起当前卡片，且不会误触打开往来邮件弹窗
+	if err := tt.Click("展开头部：季度发布计划"); err != nil {
+		t.Fatalf("点击展开卡片头部区域失败: %v", err)
+	}
+	tt.Advance(150 * time.Millisecond)
+	if m.expandedReaderID.Peek() != "" {
+		t.Fatalf("点击展开卡片头部区域后应收起卡片，实际=%q", m.expandedReaderID.Peek())
+	}
+	if m.contactDialogOpen.Peek() {
+		t.Fatal("点击展开卡片头部区域不应弹出往来邮件弹窗")
+	}
+
+	// 2. 验证按发件人聚合（不同主题合并成「xxx 的所有邮件」）
+	m.ToggleAggregateSender(msgs[0])
+	tt.Advance(200 * time.Millisecond)
+	m.SelectMessage("a1:ms:3")
+	tt.Advance(200 * time.Millisecond)
+
+	sg := m.selectedGroup.Peek()
+	if sg == nil || sg.Kind != GroupSender || len(sg.Messages) != 3 {
+		t.Fatalf("开启发件人聚合后应合并同发件人不同主题共 3 封邮件，实际=%+v", sg)
+	}
+	if sg.Messages[0].ID != "a1:ms:3" || sg.Messages[1].ID != "a1:ms:2" || sg.Messages[2].ID != "a1:ms:1" {
+		t.Fatalf("发件人聚合组应按时间降序排列，实际=%v", []string{sg.Messages[0].ID, sg.Messages[1].ID, sg.Messages[2].ID})
+	}
+	if m.expandedReaderID.Peek() != "a1:ms:3" {
+		t.Fatalf("发件人聚合默认应展开最新一封 a1:ms:3，实际=%q", m.expandedReaderID.Peek())
+	}
+	// 打开聚合组仅标记展开的第 1 封已读，第 2 封未展开仍保留未读状态
+	if sg.Messages[0].Unread {
+		t.Fatal("默认展开的第 1 封邮件应已标为已读")
+	}
+	if !sg.Messages[1].Unread {
+		t.Fatal("尚未展开的历史邮件 a1:ms:2 应保持未读状态")
+	}
+
+	// 展开第 2 封未读历史邮件：应立即标为已读并触发 HTML 正文加载
+	prevHTMLLoads := len(loadedHTMLs)
+	if err := tt.Click("展开邮件：已添加 Microsoft 帐户安全信息"); err != nil {
+		t.Fatalf("点击展开第 2 封历史邮件失败: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if m.expandedReaderID.Peek() != "a1:ms:2" {
+		t.Fatalf("点击后应展开 a1:ms:2，实际=%q", m.expandedReaderID.Peek())
+	}
+	if sgAfter := m.selectedGroup.Peek(); sgAfter == nil || sgAfter.Messages[1].Unread {
+		t.Fatal("展开未读历史邮件 a1:ms:2 后应立即标为已读")
+	}
+	if len(loadedHTMLs) <= prevHTMLLoads || !strings.Contains(loadedHTMLs[len(loadedHTMLs)-1], "Security Info HTML") {
+		t.Fatalf("切换展开 HTML 历史邮件应刷新单例 WebView，实际加载记录=%v", loadedHTMLs)
+	}
+
+	// 3. 验证设置页「阅读与聚合」列出已聚合发件人且零信号违规
+	m.settingsTab.Set("reading")
+	m.settingsOpen.Set(true)
+	tt.Advance(200 * time.Millisecond)
+	if items := m.AggregatedSenderItems(); len(items) != 1 {
+		t.Fatalf("已聚合发件人列表应有 1 项，实际=%+v", items)
+	}
+	m.settingsOpen.Set(false)
+	tt.Advance(150 * time.Millisecond)
+
+	// 4. 取消发件人聚合后列表恢复为 3 封独立邮件（加上会话组的 1 项共 4 项）
+	m.ToggleAggregateSender(msgs[0])
+	tt.Advance(200 * time.Millisecond)
+	if got := m.filteredMessages.Peek(); len(got) != 4 {
+		t.Fatalf("取消发件人聚合后列表应恢复为 4 项（3 封独立 + 1 个会话组），实际=%d", len(got))
+	}
+
+	assertZeroSignalViolations(t, tt)
+}

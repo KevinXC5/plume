@@ -12,7 +12,7 @@ import (
 const (
 	mailContextMenuWidth     float32 = 216
 	mailContextSubmenuWidth  float32 = 164
-	mailContextMenuEstHeight float32 = 456 // 含多选标题、标为不重要、彻底删除等项
+	mailContextMenuEstHeight float32 = 486 // 含多选标题、发件人聚合、标为不重要、彻底删除等项
 	mailContextMenuEdgePad   float32 = 8
 )
 
@@ -104,8 +104,10 @@ type MailContextMenuActions struct {
 	OnToggleRead      func(msg mail.Message)
 	OnToggleStar      func(msg mail.Message)
 	OnAISummary       func(msg mail.Message)
-	OnContactHistory  func(msg mail.Message)
-	OnCopySubject     func(msg mail.Message)
+	OnContactHistory        func(msg mail.Message)
+	IsSenderAggregated      func(msg mail.Message) bool
+	OnToggleAggregateSender func(msg mail.Message)
+	OnCopySubject           func(msg mail.Message)
 	OnCopySender      func(msg mail.Message)
 	OnArchive         func(msg mail.Message)
 	OnMarkPromotion   func(msg mail.Message)
@@ -217,6 +219,12 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 		isStarred := myui.NewMemo(func() bool {
 			return state.Get().Msg.Starred
 		})
+		isSenderAgg := myui.NewMemo(func() bool {
+			if actions.IsSenderAggregated == nil {
+				return false
+			}
+			return actions.IsSenderAggregated(state.Get().Msg)
+		})
 		targetCount := myui.NewMemo(func() int {
 			return state.Get().TargetCount
 		})
@@ -239,7 +247,7 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 				}
 			}
 			// 对齐主菜单中的「标为不重要」行位置
-			rowOffset := float32(342)
+			rowOffset := float32(372)
 			if targetCount.Get() > 1 {
 				rowOffset += 28
 			}
@@ -352,10 +360,24 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 
 					renderMailContextMenuDivider()
 
-					// 组 3：往来邮件、复制主题、复制发件人邮箱
+					// 组 3：往来邮件、按发件人聚合、复制主题、复制发件人邮箱
 					renderMailContextMenuItem(icoLayers, colTextSecondary, "查看往来邮件", false, closeSubmenu, func() {
 						invoke(actions.OnContactHistory)
 					})
+					renderMailContextMenuDynamicItem(
+						func() *myui.SVG { return icoLayers },
+						nil,
+						func() string {
+							if isSenderAgg.Get() {
+								return "取消聚合该发件人"
+							}
+							return "聚合该发件人邮件"
+						},
+						closeSubmenu,
+						func() {
+							invoke(actions.OnToggleAggregateSender)
+						},
+					)
 					renderMailContextMenuItem(icoCtxCopy, colTextSecondary, "复制邮件主题", false, closeSubmenu, func() {
 						invoke(actions.OnCopySubject)
 					})

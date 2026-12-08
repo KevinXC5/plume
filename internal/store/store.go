@@ -5,12 +5,12 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -18,6 +18,7 @@ import (
 )
 
 const (
+	appDirName        = "Plume"
 	secretServiceName = "com.kevinxc.plume"
 	vaultFileName     = "vault.enc"
 	vaultKeySalt      = "com.kevinxc.plume.vault.v1"
@@ -79,18 +80,28 @@ type OAuthClientFile struct {
 	} `json:"installed,omitempty"`
 }
 
-// Store 负责管理 ~/.plume 下的数据目录、配置原子写入、缓存和本地加密凭据保险箱。
+// Store 负责管理应用配置目录、独立缓存目录、日志目录、配置原子写入和本地加密凭据保险箱。
+// 默认采用平台标准路径（配置与缓存/日志分离）：
+//   - macOS: 配置 ~/Library/Application Support/Plume，缓存 ~/Library/Caches/Plume，日志 ~/Library/Logs/Plume
+//   - Windows: 配置 %AppData%\Plume，缓存 %LocalAppData%\Plume，日志 %LocalAppData%\Plume\logs
+//   - Linux: 配置 ~/.config/Plume，缓存 ~/.cache/Plume，日志 ~/.cache/Plume/logs
+// 若显式指定 rootDir 或环境变量 PLUME_DATA_DIR，则统一收口至该目录下（含 cache/ 与 logs/）。
 type Store struct {
 	mu              sync.Mutex
 	rootDir         string
+	cacheDir        string
+	logsDir         string
 	memSecrets      map[string][]byte
 	keychainChecked map[string]bool
 }
 
-// DefaultDir 返回默认主数据目录（优先 PLUME_DATA_DIR，其次 ~/.plume）。
+// DefaultDir 返回默认配置与凭据目录（优先 PLUME_DATA_DIR，其次平台标准配置目录）。
 func DefaultDir() string {
 	if custom := strings.TrimSpace(os.Getenv("PLUME_DATA_DIR")); custom != "" {
 		return custom
+	}
+	if cfgBase, err := os.UserConfigDir(); err == nil && strings.TrimSpace(cfgBase) != "" {
+		return filepath.Join(cfgBase, appDirName)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
@@ -99,29 +110,88 @@ func DefaultDir() string {
 	return filepath.Join(home, ".plume")
 }
 
+// DefaultCacheDir 返回默认缓存目录（优先 PLUME_DATA_DIR/cache，其次平台标准缓存目录）。
+func DefaultCacheDir() string {
+	if custom := strings.TrimSpace(os.Getenv("PLUME_DATA_DIR")); custom != "" {
+		return filepath.Join(custom, "cache")
+	}
+	if cacheBase, err := os.UserCacheDir(); err == nil && strings.TrimSpace(cacheBase) != "" {
+		return filepath.Join(cacheBase, appDirName)
+	}
+	return filepath.Join(DefaultDir(), "cache")
+}
+
+// DefaultLogsDir 返回默认日志目录（macOS 为 ~/Library/Logs/Plume，其余平台为 <CacheDir>/logs）。
+func DefaultLogsDir() string {
+	if custom := strings.TrimSpace(os.Getenv("PLUME_DATA_DIR")); custom != "" {
+		return filepath.Join(custom, "logs")
+	}
+	if runtime.GOOS == "darwin" {
+		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+			return filepath.Join(home, "Library", "Logs", appDirName)
+		}
+	}
+	return filepath.Join(DefaultCacheDir(), "logs")
+}
+
 // New 创建并初始化 Store 目录结构。
 func New(rootDir string) (*Store, error) {
-	if strings.TrimSpace(rootDir) == "" {
-		rootDir = DefaultDir()
+	var cfgDir, cacheDir, logsDir string
+	if custom := strings.TrimSpace(rootDir); custom != "" {
+		cfgDir = custom
+		cacheDir = filepath.Join(custom, "cache")
+		logsDir = filepath.Join(custom, "logs")
+	} else if envDir := strings.TrimSpace(os.Getenv("PLUME_DATA_DIR")); envDir != "" {
+		cfgDir = envDir
+		cacheDir = filepath.Join(envDir, "cache")
+		logsDir = filepath.Join(envDir, "logs")
+	} else {
+		cfgDir = DefaultDir()
+		cacheDir = DefaultCacheDir()
+		logsDir = DefaultLogsDir()
 	}
-	for _, sub := range []string{"", "cache", "logs"} {
-		dir := filepath.Join(rootDir, sub)
+
+	for _, dir := range []string{cfgDir, cacheDir, logsDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, fmt.Errorf("创建数据目录失败 (%s): %w", dir, err)
 		}
 	}
 	return &Store{
-		rootDir:         rootDir,
+		rootDir:         cfgDir,
+		cacheDir:        cacheDir,
+		logsDir:         logsDir,
 		memSecrets:      map[string][]byte{},
 		keychainChecked: map[string]bool{},
 	}, nil
 }
 
-// RootDir 返回当前数据根目录。
+// RootDir 返回当前配置与凭据根目录。
 func (s *Store) RootDir() string { return s.rootDir }
 
+// CacheDir 返回当前离线缓存根目录（存放 mail.db、内嵌图分桶 parts/ 与附件预览缓存）。
+func (s *Store) CacheDir() string { return s.cacheDir }
+
+// LogsDir 返回当前运行日志目录。
+func (s *Store) LogsDir() string { return s.logsDir }
+
 // LogPath 返回默认程序日志文件路径。
-func (s *Store) LogPath() string { return filepath.Join(s.rootDir, "logs", "plume.log") }
+func (s *Store) LogPath() string { return filepath.Join(s.logsDir, "plume.log") }
+
+// MailDBPath 返回本地 SQLite 邮件缓存数据库文件路径。
+func (s *Store) MailDBPath() string { return filepath.Join(s.cacheDir, "mail.db") }
+
+// PartsDir 返回内嵌图片 256 桶原始二进制缓存目录。
+func (s *Store) PartsDir() string { return filepath.Join(s.cacheDir, "parts") }
+
+// AttachmentsDir 返回本地附件预览/打开缓存目录。
+func (s *Store) AttachmentsDir() string { return filepath.Join(s.cacheDir, "attachments") }
+
+// ClearAttachmentsDir 删除本地附件预览下载缓存目录。
+func (s *Store) ClearAttachmentsDir() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return os.RemoveAll(s.AttachmentsDir())
+}
 
 // LoadJSON 从数据目录相对路径读取 JSON；文件不存在返回 os.ErrNotExist。
 func (s *Store) LoadJSON(relPath string, dst any) error {
@@ -139,53 +209,6 @@ func (s *Store) SaveJSON(relPath string, src any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.saveJSONLocked(relPath, src)
-}
-
-// SaveJSONCompact 以紧凑 JSON（无缩进换行）落盘，用于大体积邮件缓存以降低序列化内存峰值与磁盘占用。
-func (s *Store) SaveJSONCompact(relPath string, src any) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	data, err := json.Marshal(src)
-	if err != nil {
-		return err
-	}
-	return s.writeFileAtomicLocked(relPath, data)
-}
-
-// SaveBodyHTML 将大体积邮件 HTML 正文落盘至 cache/bodies/<hash>.html，避免常驻内存列表与主缓存 JSON 膨胀。
-func (s *Store) SaveBodyHTML(msgID, html string) (string, error) {
-	sum := sha256.Sum256([]byte(msgID))
-	rel := filepath.Join("cache", "bodies", hex.EncodeToString(sum[:12])+".html")
-	full := filepath.Join(s.rootDir, rel)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if fi, err := os.Stat(full); err == nil && fi.Size() == int64(len(html)) {
-		return rel, nil
-	}
-	if err := s.writeFileAtomicLocked(rel, []byte(html)); err != nil {
-		return "", err
-	}
-	return rel, nil
-}
-
-// LoadBodyHTML 按需从本地外置正文缓存读取大体积 HTML。
-func (s *Store) LoadBodyHTML(relRef string) (string, error) {
-	clean := filepath.Clean(strings.TrimSpace(relRef))
-	if clean == "" || strings.HasPrefix(clean, "..") || filepath.IsAbs(clean) {
-		return "", os.ErrNotExist
-	}
-	data, err := os.ReadFile(filepath.Join(s.rootDir, clean))
-	if err != nil {
-		return "", err
-	}
-	return string(data), nil
-}
-
-// ClearBodiesDir 删除全部外置大邮件 HTML 正文缓存。
-func (s *Store) ClearBodiesDir() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return os.RemoveAll(filepath.Join(s.rootDir, "cache", "bodies"))
 }
 
 func (s *Store) saveJSONLocked(relPath string, src any) error {

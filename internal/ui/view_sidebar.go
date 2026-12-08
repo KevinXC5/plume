@@ -108,8 +108,8 @@ func renderSidebar(m *MailModel) {
 		if isDarwinUI() {
 			myui.Row().Style(
 				s.Width(s.Fill),
-				s.Height(49),
-				s.Padding(2, 12, 0, 80),
+				s.Height(51),
+				s.Padding(7, 12, 0, 80),
 				s.Align(s.Center),
 				s.Justify(s.End),
 			).DragWindow().Children(func() {
@@ -119,8 +119,8 @@ func renderSidebar(m *MailModel) {
 		} else {
 			myui.Row().Style(
 				s.Width(s.Fill),
-				s.Height(49),
-				s.Padding(2, 12, 0, 14),
+				s.Height(51),
+				s.Padding(7, 12, 0, 14),
 				s.Gap(8),
 				s.Align(s.Center),
 				s.Justify(s.SpaceBetween),
@@ -138,7 +138,7 @@ func renderSidebar(m *MailModel) {
 			})
 		}
 
-		// 中部可滚动导航区
+		// 中部可滚动导航区（顶部与中栏「搜索邮件」输入框像素级水平齐平）
 		myui.ScrollView().Style(
 			s.Grow(1),
 			s.Width(s.Fill),
@@ -146,16 +146,9 @@ func renderSidebar(m *MailModel) {
 		).Children(func() {
 			myui.Column().Style(
 				s.Width(s.Fill),
-				s.Padding(4, 10, 14, 10),
+				s.Padding(2, 10, 14, 10),
 				s.Gap(2),
 			).Children(func() {
-				myui.Text("快捷视图").Style(
-					s.Padding(4, 8, 6, 8),
-					s.FontSize(11),
-					s.FontWeight(s.Medium),
-					s.TextColor(colTextMuted),
-				)
-
 				renderSidebarQuickItem(m, ViewAllInbox, "所有收件箱", icoInbox, colTextPrimary, m.inboxCount, true)
 				renderSidebarQuickItem(m, ViewAllUnread, "所有未读", icoMail, colTextSecondary, m.unreadCount, false)
 				renderSidebarQuickItem(m, ViewFlagged, "红旗邮件", icoFlag, colTextSecondary, m.flaggedCount, false)
@@ -306,8 +299,8 @@ func renderSidebarQuickItem(
 
 	myui.Box().Style(
 		s.Width(s.Fill),
-		s.Height(31),
-		s.Radius(8),
+		s.Height(33),
+		s.Radius(9),
 		s.Cursor(s.CursorPointer),
 		s.Hover(s.Background(colNavHover)),
 		s.Pressed(s.Scale(0.985)),

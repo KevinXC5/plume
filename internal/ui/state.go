@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -80,6 +81,7 @@ type MailModel struct {
 	remoteSearchQuery *myui.Signal[string]
 	remoteSearchHits  *myui.Signal[map[string]bool]
 	selectedID        *myui.Signal[string]
+	activeReaderID    *myui.Signal[string]
 	selectedIDs       *myui.Signal[map[string]bool]
 	selectionAnchorID string
 	readerScroll      *myui.ScrollState
@@ -97,6 +99,8 @@ type MailModel struct {
 	// 同步状态（有界事件触发，无任何轮询空转）
 	syncing      *myui.Signal[bool]
 	syncStatus   *myui.Signal[string]
+	syncOpCount  atomic.Int32
+	refreshing   atomic.Bool
 	refreshAngle *myui.Signal[float32]
 
 	// 三栏宽度与侧栏账号展开映射
@@ -304,15 +308,54 @@ type MailModel struct {
 	winMaxed    bool
 
 	// 派生 Memo
-	filteredMessages *myui.Memo[[]mail.Message]
-	knownContacts    *myui.Memo[[]ContactEntry]
-	contactNameMap   *myui.Memo[map[string]string]
-	inboxCount       *myui.Memo[int]
-	unreadCount      *myui.Memo[int]
-	flaggedCount     *myui.Memo[int]
-	draftsCount      *myui.Memo[int]
-	selectedMessage  *myui.Memo[*mail.Message]
-	activeFilterN    *myui.Memo[int]
+	filteredGroups      *myui.Memo[[]MessageGroup]
+	filteredGroupByLead *myui.Memo[map[string]MessageGroup]
+	filteredMessages    *myui.Memo[[]mail.Message]
+	knownContacts       *myui.Memo[[]ContactEntry]
+	contactNameMap      *myui.Memo[map[string]string]
+	inboxCount          *myui.Memo[int]
+	unreadCount         *myui.Memo[int]
+	flaggedCount        *myui.Memo[int]
+	draftsCount         *myui.Memo[int]
+	selectedGroup       *myui.Memo[*MessageGroup]
+	expandedReaderID    *myui.Memo[string]
+	selectedMessage     *myui.Memo[*mail.Message]
+	activeFilterN       *myui.Memo[int]
+}
+
+// readerCollapsedSentinel 标记用户在聚合阅读区主动收起全部邮件卡片的状态。
+const readerCollapsedSentinel = "__plume_reader_collapsed__"
+
+// MessageGroupKind 表示列表项对应的聚合维度。
+type MessageGroupKind int
+
+const (
+	GroupNone   MessageGroupKind = iota // 单封邮件
+	GroupThread                         // 按主题会话聚合
+	GroupSender                         // 按发件人聚合
+)
+
+// MessageGroup 表示聚合后的一组邮件，组内按时间降序排列（Messages[0] 为最新一封）。
+type MessageGroup struct {
+	Key             string
+	Kind            MessageGroupKind
+	LeadID          string
+	Lead            mail.Message
+	Title           string
+	AccountID       string
+	AccountLabel    string
+	AccountColorHex string
+	SenderKey       string
+	SenderName      string
+	SenderEmail     string
+	Messages        []mail.Message
+}
+
+// AggregatedSenderItem 用于设置页展示已开启按发件人聚合的条目。
+type AggregatedSenderItem struct {
+	Key   string
+	Name  string
+	Email string
 }
 
 // ContactEntry 表示从历史往来邮件自动提取的高频联系人（用于自动补全与往来邮件查看）。
@@ -388,8 +431,9 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		initAIStyle = "concise"
 	}
 	var initStorage mail.LocalStorageStats
-	if engine != nil {
-		initStorage = mail.InspectLocalStorage(engine.Store().RootDir())
+	if engine != nil && engine.Store() != nil {
+		st := engine.Store()
+		initStorage = mail.InspectLocalStorageDirs(st.CacheDir(), st.LogsDir())
 	}
 
 	initAIProvider := strings.TrimSpace(prefs.AIProvider)
@@ -490,6 +534,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		remoteSearchQuery:      myui.NewSignal(""),
 		remoteSearchHits:       myui.NewSignalFunc(map[string]bool{}, nil),
 		selectedID:             myui.NewSignal(initSelected),
+		activeReaderID:         myui.NewSignal(initSelected),
 		selectedIDs:            myui.NewSignalFunc(map[string]bool{}, nil),
 		selectionAnchorID:      initSelected,
 		readerScroll:           myui.NewScrollState(),
@@ -725,7 +770,7 @@ func (m *MailModel) initMemos() {
 		return n
 	})
 
-	m.filteredMessages = myui.NewMemoFunc(func() []mail.Message {
+	m.filteredGroups = myui.NewMemoFunc(func() []MessageGroup {
 		scope := m.activeScope.Get()
 		view := m.activeView.Get()
 		acctID := m.activeAccountID.Get()
@@ -738,6 +783,7 @@ func (m *MailModel) initMemos() {
 		onlyStar := m.filterOnlyStar.Get()
 		sortMode := m.sortMode.Get()
 		groupThread := m.groupByThread.Get()
+		aggSenders := m.aggregatedSenders.Get()
 
 		list := m.messages.Get()
 		out := make([]mail.Message, 0, len(list))
@@ -782,77 +828,224 @@ func (m *MailModel) initMemos() {
 			out = append(out, e)
 		}
 
-		// 开启会话聚合时，按账号与规范化主题合并往来会话，保留最新一封并聚合未读/标星/附件状态
-		if groupThread && len(out) > 1 {
-			grouped := make([]mail.Message, 0, len(out))
-			threadIdx := make(map[string]int, len(out))
-			for _, e := range out {
-				norm := normalizeThreadSubject(e.Subject)
-				key := e.AccountID + "\x00" + norm
-				if norm == "" {
-					key = e.ID
-				}
-				if idx, ok := threadIdx[key]; ok {
-					prev := grouped[idx]
-					anyUnread := prev.Unread || e.Unread
-					anyAttach := prev.HasAttach || e.HasAttach
-					anyStar := prev.Starred || e.Starred
-					if e.Date.After(prev.Date) {
-						next := e
-						next.Unread = anyUnread
-						next.HasAttach = anyAttach
-						next.Starred = anyStar
-						grouped[idx] = next
-					} else {
-						prev.Unread = anyUnread
-						prev.HasAttach = anyAttach
-						prev.Starred = anyStar
-						grouped[idx] = prev
-					}
-				} else {
-					threadIdx[key] = len(grouped)
-					grouped = append(grouped, e)
+		// 按发件人聚合优先于按主题会话聚合；组内统一按时间降序排列（最新一封置顶）
+		groups := make([]MessageGroup, 0, len(out))
+		groupIdx := make(map[string]int, len(out))
+		for _, e := range out {
+			sKey := senderAggregateKey(e.FromName, e.FromEmail)
+			kind := GroupNone
+			key := "single\x00" + e.ID
+			if len(aggSenders) > 0 && isSenderAggregated(aggSenders, e) && sKey != "" {
+				kind = GroupSender
+				key = "sender\x00" + e.AccountID + "\x00" + sKey
+			} else if groupThread {
+				if norm := normalizeThreadSubject(e.Subject); norm != "" {
+					kind = GroupThread
+					key = "thread\x00" + e.AccountID + "\x00" + norm
 				}
 			}
-			out = grouped
+
+			if idx, ok := groupIdx[key]; ok {
+				groups[idx].Messages = append(groups[idx].Messages, e)
+			} else {
+				groupIdx[key] = len(groups)
+				groups = append(groups, MessageGroup{
+					Key:       key,
+					Kind:      kind,
+					SenderKey: sKey,
+					Messages:  []mail.Message{e},
+				})
+			}
 		}
+
+		for i := range groups {
+			g := &groups[i]
+			if len(g.Messages) > 1 {
+				slices.SortFunc(g.Messages, func(a, b mail.Message) int {
+					if a.Date.After(b.Date) {
+						return -1
+					}
+					if b.Date.After(a.Date) {
+						return 1
+					}
+					return strings.Compare(b.ID, a.ID)
+				})
+			} else {
+				g.Kind = GroupNone
+			}
+			lead := g.Messages[0]
+			anyUnread := false
+			anyAttach := false
+			anyStar := false
+			for _, msg := range g.Messages {
+				if msg.Unread {
+					anyUnread = true
+				}
+				if msg.HasAttach {
+					anyAttach = true
+				}
+				if msg.Starred {
+					anyStar = true
+				}
+			}
+			lead.Unread = anyUnread
+			lead.HasAttach = anyAttach
+			lead.Starred = anyStar
+
+			g.Lead = lead
+			g.LeadID = lead.ID
+			g.AccountID = lead.AccountID
+			g.AccountLabel = lead.AccountLabel
+			g.AccountColorHex = lead.AccountColorHex
+			g.SenderName = lead.FromName
+			g.SenderEmail = lead.FromEmail
+			switch g.Kind {
+			case GroupSender:
+				name := strings.TrimSpace(lead.FromName)
+				if name == "" {
+					name = strings.TrimSpace(lead.FromEmail)
+				}
+				g.Title = name + " 的所有邮件"
+			case GroupThread:
+				g.Title = displayThreadSubject(lead.Subject)
+			default:
+				g.Title = lead.Subject
+			}
+		}
+
+		// 组间按最新一封时间降序，保证聚合后整体时间线与单封列表完全一致
+		slices.SortFunc(groups, func(a, b MessageGroup) int {
+			if a.Lead.Date.After(b.Lead.Date) {
+				return -1
+			}
+			if b.Lead.Date.After(a.Lead.Date) {
+				return 1
+			}
+			return strings.Compare(b.LeadID, a.LeadID)
+		})
 
 		switch sortMode {
 		case "oldest":
-			for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-				out[i], out[j] = out[j], out[i]
+			for i, j := 0, len(groups)-1; i < j; i, j = i+1, j-1 {
+				groups[i], groups[j] = groups[j], groups[i]
 			}
 		case "unread":
-			ordered := make([]mail.Message, 0, len(out))
-			for _, e := range out {
-				if e.Unread {
-					ordered = append(ordered, e)
+			ordered := make([]MessageGroup, 0, len(groups))
+			for _, g := range groups {
+				if g.Lead.Unread {
+					ordered = append(ordered, g)
 				}
 			}
-			for _, e := range out {
-				if !e.Unread {
-					ordered = append(ordered, e)
+			for _, g := range groups {
+				if !g.Lead.Unread {
+					ordered = append(ordered, g)
 				}
 			}
-			out = ordered
+			groups = ordered
+		}
+		return groups
+	}, nil)
+
+	m.filteredGroupByLead = myui.NewMemoFunc(func() map[string]MessageGroup {
+		groups := m.filteredGroups.Get()
+		idx := make(map[string]MessageGroup, len(groups))
+		for _, g := range groups {
+			idx[g.LeadID] = g
+		}
+		return idx
+	}, nil)
+
+	m.filteredMessages = myui.NewMemoFunc(func() []mail.Message {
+		groups := m.filteredGroups.Get()
+		out := make([]mail.Message, len(groups))
+		for i, g := range groups {
+			out[i] = g.Lead
 		}
 		return out
 	}, nil)
 
-	m.selectedMessage = myui.NewMemo(func() *mail.Message {
+	m.selectedGroup = myui.NewMemoFunc(func() *MessageGroup {
 		id := m.selectedID.Get()
-		for _, e := range m.messages.Get() {
-			if e.ID == id {
-				cp := e
-				return &cp
+		groups := m.filteredGroups.Get()
+		if id != "" {
+			for i := range groups {
+				if groups[i].LeadID == id {
+					cp := groups[i]
+					return &cp
+				}
+			}
+			for i := range groups {
+				for _, msg := range groups[i].Messages {
+					if msg.ID == id {
+						cp := groups[i]
+						return &cp
+					}
+				}
+			}
+			for _, e := range m.messages.Get() {
+				if e.ID == id {
+					g := MessageGroup{
+						Key:             "single\x00" + e.ID,
+						Kind:            GroupNone,
+						LeadID:          e.ID,
+						Lead:            e,
+						Title:           e.Subject,
+						AccountID:       e.AccountID,
+						AccountLabel:    e.AccountLabel,
+						AccountColorHex: e.AccountColorHex,
+						SenderKey:       senderAggregateKey(e.FromName, e.FromEmail),
+						SenderName:      e.FromName,
+						SenderEmail:     e.FromEmail,
+						Messages:        []mail.Message{e},
+					}
+					return &g
+				}
 			}
 		}
-		filtered := m.filteredMessages.Get()
-		if len(filtered) > 0 {
-			cp := filtered[0]
+		if len(groups) > 0 {
+			cp := groups[0]
 			return &cp
 		}
 		return nil
+	}, nil)
+
+	m.expandedReaderID = myui.NewMemo(func() string {
+		g := m.selectedGroup.Get()
+		if g == nil || len(g.Messages) == 0 {
+			return ""
+		}
+		if len(g.Messages) == 1 {
+			return g.Messages[0].ID
+		}
+		active := m.activeReaderID.Get()
+		if active == readerCollapsedSentinel {
+			return ""
+		}
+		if active != "" {
+			for _, msg := range g.Messages {
+				if msg.ID == active {
+					return active
+				}
+			}
+		}
+		return g.Messages[0].ID
+	})
+
+	m.selectedMessage = myui.NewMemo(func() *mail.Message {
+		g := m.selectedGroup.Get()
+		if g == nil || len(g.Messages) == 0 {
+			return nil
+		}
+		if expID := m.expandedReaderID.Get(); expID != "" {
+			for i := range g.Messages {
+				if g.Messages[i].ID == expID {
+					cp := g.Messages[i]
+					return &cp
+				}
+			}
+		}
+		cp := g.Messages[0]
+		return &cp
 	})
 
 	// 自动从全部历史邮件与已连接账号中聚合高频联系人库（优先择优中文姓名，供收件人/发件人智能显示与自动补全）
@@ -924,8 +1117,8 @@ func (m *MailModel) initMemos() {
 	}, nil)
 }
 
-// normalizeThreadSubject 剥离中英文回复与转发前缀，用于按主题聚合往来会话。
-func normalizeThreadSubject(sub string) string {
+// stripThreadSubjectPrefixes 剥离中英文回复与转发前缀，保留原始大小写用于阅读区标题展示。
+func stripThreadSubjectPrefixes(sub string) string {
 	txt := strings.TrimSpace(sub)
 	prefixes := []string{"re:", "re：", "fwd:", "fwd：", "fw:", "fw：", "回复:", "回复：", "转发:", "转发：", "答复:", "答复："}
 	for {
@@ -942,7 +1135,62 @@ func normalizeThreadSubject(sub string) string {
 			break
 		}
 	}
-	return strings.ToLower(txt)
+	return txt
+}
+
+// displayThreadSubject 返回剥离回复前缀后的可读会话标题，空主题时回退原文。
+func displayThreadSubject(sub string) string {
+	if clean := stripThreadSubjectPrefixes(sub); clean != "" {
+		return clean
+	}
+	return strings.TrimSpace(sub)
+}
+
+// normalizeThreadSubject 剥离中英文回复与转发前缀并转小写，用于按主题聚合往来会话。
+func normalizeThreadSubject(sub string) string {
+	return strings.ToLower(stripThreadSubjectPrefixes(sub))
+}
+
+// senderAggregateKey 生成稳定的发件人聚合键（优先规范小写邮箱，无邮箱时回退发件人显示名）。
+func senderAggregateKey(fromName, fromEmail string) string {
+	email := strings.ToLower(strings.TrimSpace(extractEmailAddr(fromEmail)))
+	if email != "" && strings.Contains(email, "@") {
+		return email
+	}
+	return strings.ToLower(strings.TrimSpace(fromName))
+}
+
+// isSenderAggregated 判断指定邮件的发件人是否处于聚合列表（兼容早期仅存显示名的配置）。
+func isSenderAggregated(agg map[string]bool, msg mail.Message) bool {
+	if len(agg) == 0 {
+		return false
+	}
+	if key := senderAggregateKey(msg.FromName, msg.FromEmail); key != "" && agg[key] {
+		return true
+	}
+	rawName := strings.TrimSpace(msg.FromName)
+	if rawName != "" {
+		if agg[rawName] || agg[strings.ToLower(rawName)] {
+			return true
+		}
+	}
+	return false
+}
+
+// formatGroupCountBadge 将聚合封数格式化为紧凑角标（超过 99 封显示 99+）。
+func formatGroupCountBadge(n int) string {
+	if n > 99 {
+		return "99+"
+	}
+	return strconv.Itoa(n)
+}
+
+// formatGroupMessageTime 将邮件时间格式化为阅读区折叠行使用的统一时间戳（YYYY/MM/DD HH:MM）。
+func formatGroupMessageTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.Local().Format("2006/01/02 15:04")
 }
 
 func markUniqueMsg(seen map[string]bool, e mail.Message) bool {
@@ -1163,6 +1411,7 @@ func (m *MailModel) SetAutoSyncMinutes(mins int) {
 func (m *MailModel) SetGroupByThread(enabled bool) {
 	m.groupByThread.Set(enabled)
 	m.SavePrefs()
+	m.realignSelectionAfterGrouping(m.activeReaderID.Peek())
 }
 
 // SetMarkReadOnOpen 切换阅读时自动标为已读并持久化。
@@ -1827,7 +2076,25 @@ func isKnownAIPresetModel(raw string) bool {
 }
 
 func (m *MailModel) SelectMessage(id string) {
-	changed := m.selectedID.Peek() != id
+	leadID := id
+	for _, g := range m.filteredGroups.Peek() {
+		if g.LeadID == id {
+			break
+		}
+		matched := false
+		for _, msg := range g.Messages {
+			if msg.ID == id {
+				leadID = g.LeadID
+				matched = true
+				break
+			}
+		}
+		if matched {
+			break
+		}
+	}
+
+	changed := m.selectedID.Peek() != leadID || m.activeReaderID.Peek() != id
 	if changed {
 		// 切换邮件立即重置正文滚动条到顶部并重置占位高度，防止停留在上一封长邮件的底部空白区
 		m.readerScroll.ScrollTo(0, 0)
@@ -1835,27 +2102,15 @@ func (m *MailModel) SelectMessage(id string) {
 		m.aiSummaryErr.Set("")
 	}
 	m.ClearMultiSelection()
-	m.selectionAnchorID = id
-	m.selectedID.Set(id)
+	m.selectionAnchorID = leadID
+	m.selectedID.Set(leadID)
+	m.activeReaderID.Set(id)
 
-	// 先完成本地与引擎缓存的乐观已读标记（包含同会话聚合成员与跨目录同 MessageID 副本），
+	// 先完成本地与引擎缓存的乐观已读标记（会话聚合含同会话未读成员，发件人聚合仅标记当前展开邮件与跨目录副本），
 	// 再触发按需完整正文补拉，彻底避免补拉返回时把未读圆点回滚。
 	if m.markReadOnOpen.Peek() {
 		readTargets := m.markMessageAndPeersRead(id)
-		if len(readTargets) > 0 && m.engine != nil {
-			go func(items []mail.Message) {
-				for _, it := range items {
-					if it.Provider == mail.ProviderDemo {
-						continue
-					}
-					ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-					if err := m.engine.SetRead(ctx, it.AccountID, it.RemoteID, true); err != nil {
-						log.Printf("[mail] 远端标记已读失败: %v", err)
-					}
-					cancel()
-				}
-			}(readTargets)
-		}
+		m.syncReadTargetsRemote(readTargets)
 	}
 
 	m.ensureFullBodyForID(id)
@@ -1872,7 +2127,54 @@ func (m *MailModel) SelectMessage(id string) {
 	}
 }
 
-// markMessageAndPeersRead 立即把目标邮件及其跨目录同 MessageID 副本（开启会话聚合时含同会话未读邮件）
+// SelectReaderMessage 在聚合阅读区用手风琴方式展开或收起单封历史邮件。
+func (m *MailModel) SelectReaderMessage(id string) {
+	if id == "" {
+		return
+	}
+	g := m.selectedGroup.Peek()
+	if g != nil && len(g.Messages) > 1 && m.expandedReaderID.Peek() == id {
+		m.activeReaderID.Set(readerCollapsedSentinel)
+		return
+	}
+
+	m.htmlBodyHeight.Set(540)
+	m.aiSummaryErr.Set("")
+	m.activeReaderID.Set(id)
+
+	if m.markReadOnOpen.Peek() {
+		readTargets := m.markSingleMessageAndCopiesRead(id)
+		m.syncReadTargetsRemote(readTargets)
+	}
+
+	m.ensureFullBodyForID(id)
+
+	if m.aiKeyConfigured.Peek() && m.aiSummaryOpen.Peek() {
+		if _, ok := m.aiSummaries.Peek()[id]; !ok {
+			m.fetchAISummaryForSelected(false)
+		}
+	}
+}
+
+func (m *MailModel) syncReadTargetsRemote(readTargets []mail.Message) {
+	if len(readTargets) == 0 || m.engine == nil {
+		return
+	}
+	go func(items []mail.Message) {
+		for _, it := range items {
+			if it.Provider == mail.ProviderDemo {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			if err := m.engine.SetRead(ctx, it.AccountID, it.RemoteID, true); err != nil {
+				log.Printf("[mail] 远端标记已读失败: %v", err)
+			}
+			cancel()
+		}
+	}(readTargets)
+}
+
+// markMessageAndPeersRead 立即把目标邮件及其跨目录同 MessageID 副本（开启会话聚合且非发件人聚合时含同会话未读邮件）
 // 标记为已读，并同步落入引擎本地缓存，确保列表未读圆点与侧边栏未读数零延迟消除且不被后台刷新回滚。
 func (m *MailModel) markMessageAndPeersRead(id string) []mail.Message {
 	cur := m.messages.Peek()
@@ -1888,7 +2190,9 @@ func (m *MailModel) markMessageAndPeersRead(id string) []mail.Message {
 		return nil
 	}
 
-	groupThread := m.groupByThread.Peek()
+	// 按发件人聚合时，默认仅标记当前展开的那一封邮件，避免误标同发件人其余未阅读的历史通知
+	senderGrouped := isSenderAggregated(m.aggregatedSenders.Peek(), *primary)
+	groupThread := m.groupByThread.Peek() && !senderGrouped
 	primaryMsgID := strings.TrimSpace(primary.MessageID)
 	primaryNormSub := ""
 	if groupThread {
@@ -1922,6 +2226,52 @@ func (m *MailModel) markMessageAndPeersRead(id string) []mail.Message {
 		return nil
 	}
 
+	m.messages.Set(next)
+	if m.engine != nil {
+		for _, t := range changedTargets {
+			if t.Provider != mail.ProviderDemo {
+				m.engine.SetReadLocal(t.AccountID, t.RemoteID, true)
+			}
+		}
+	}
+	return changedTargets
+}
+
+// markSingleMessageAndCopiesRead 仅将单封邮件及其跨目录同 MessageID 副本标为已读（用于手风琴逐封展开阅读）。
+func (m *MailModel) markSingleMessageAndCopiesRead(id string) []mail.Message {
+	cur := m.messages.Peek()
+	var primary *mail.Message
+	for i := range cur {
+		if cur[i].ID == id {
+			cp := cur[i]
+			primary = &cp
+			break
+		}
+	}
+	if primary == nil {
+		return nil
+	}
+	primaryMsgID := strings.TrimSpace(primary.MessageID)
+	next := make([]mail.Message, len(cur))
+	copy(next, cur)
+	var changedTargets []mail.Message
+	for i := range next {
+		e := &next[i]
+		if !e.Unread {
+			continue
+		}
+		match := e.ID == id
+		if !match && primaryMsgID != "" && e.AccountID == primary.AccountID && strings.TrimSpace(e.MessageID) == primaryMsgID {
+			match = true
+		}
+		if match {
+			e.Unread = false
+			changedTargets = append(changedTargets, *e)
+		}
+	}
+	if len(changedTargets) == 0 {
+		return nil
+	}
 	m.messages.Set(next)
 	if m.engine != nil {
 		for _, t := range changedTargets {
@@ -2146,7 +2496,52 @@ func (m *MailModel) SelectAdjacentMessage(delta int) {
 	m.SelectMessage(list[next].ID)
 }
 
-// SelectQuickView 点击顶部「快捷视图」：查看全部邮箱汇总，独立于下方具体邮箱文件夹。
+func quickViewFolderRole(v QuickViewID) mail.FolderRole {
+	switch v {
+	case ViewSent:
+		return mail.RoleSent
+	case ViewDrafts:
+		return mail.RoleDrafts
+	case ViewFlagged:
+		return mail.RoleStarred
+	case ViewArchive:
+		return mail.RoleArchive
+	case ViewTrash:
+		return mail.RoleTrash
+	default:
+		return ""
+	}
+}
+
+func (m *MailModel) beginSyncOp() {
+	if m.syncOpCount.Add(1) == 1 {
+		m.dispatch(func() {
+			m.syncing.Set(true)
+			m.syncStatus.Set("同步中…")
+		})
+	}
+}
+
+func (m *MailModel) endSyncOp(success bool) {
+	if m.syncOpCount.Add(-1) <= 0 {
+		m.syncOpCount.Store(0)
+		m.dispatch(func() {
+			m.syncing.Set(false)
+			m.syncCurrentFolderPageState()
+			if success {
+				m.syncStatus.Set(time.Now().Format("15:04"))
+			} else {
+				m.syncStatus.Set("")
+			}
+		})
+	} else {
+		m.dispatch(func() {
+			m.syncCurrentFolderPageState()
+		})
+	}
+}
+
+// SelectQuickView 点击顶部「快捷视图」：查看全部邮箱汇总，独立于下方具体邮箱文件夹，并按需并发流式同步对应远端目录。
 func (m *MailModel) SelectQuickView(v QuickViewID) {
 	m.ClearMultiSelection()
 	m.activeScope.Set(ScopeQuick)
@@ -2154,7 +2549,13 @@ func (m *MailModel) SelectQuickView(v QuickViewID) {
 	m.activeAccountID.Set("")
 	m.activeFolderID.Set("")
 	m.activeFolderTxt.Set("")
+	m.listScroll.ScrollTo(0, 0)
+	m.syncCurrentFolderPageState()
 	m.ensureSelectionVisible()
+
+	if role := quickViewFolderRole(v); role != "" && m.engine != nil && !m.isDemoMode.Peek() {
+		go m.syncQuickViewRole(role, "")
+	}
 }
 
 // SelectAccount 切换中栏顶部账号分段过滤器（保持当前快捷视图）。
@@ -2166,7 +2567,40 @@ func (m *MailModel) SelectAccount(acctID string) {
 		m.activeFolderID.Set("")
 		m.activeFolderTxt.Set("")
 	}
+	m.syncCurrentFolderPageState()
 	m.ensureSelectionVisible()
+
+	if m.activeScope.Peek() == ScopeQuick && m.engine != nil && !m.isDemoMode.Peek() {
+		if role := quickViewFolderRole(m.activeView.Peek()); role != "" {
+			go m.syncQuickViewRole(role, acctID)
+		}
+	}
+}
+
+// syncQuickViewRole 并发流式拉取指定快捷角色视图（如已删除/归档/已发送/草稿箱/红旗）的各账号远端目录，
+// 每个账号独立超时，谁先回来一批立刻上屏，避免个别慢账号卡死整个文件夹列表。
+func (m *MailModel) syncQuickViewRole(role mail.FolderRole, onlyAccountID string) {
+	if m.engine == nil || role == "" {
+		return
+	}
+	var acctIDs []string
+	if strings.TrimSpace(onlyAccountID) != "" {
+		acctIDs = []string{strings.TrimSpace(onlyAccountID)}
+	}
+	m.beginSyncOp()
+	limit := m.syncLimit.Peek()
+	if limit <= 0 {
+		limit = 50
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 26*time.Second)
+	defer cancel()
+	n, err := m.engine.SyncRoleStream(ctx, acctIDs, role, limit, func() {
+		m.reloadFromEngine()
+	})
+	if n > 0 {
+		m.reloadFromEngine()
+	}
+	m.endSyncOp(n > 0 || err == nil)
 }
 
 // SelectAccountFolder 点击左侧具体某个邮箱下的文件夹：与上方「快捷视图」彻底分开，不联动高亮上方。
@@ -2216,15 +2650,12 @@ func (m *MailModel) syncCurrentFolderPageState() {
 }
 
 func (m *MailModel) syncSpecificFolder(acctID, folderID string) {
-	m.dispatch(func() {
-		m.syncing.Set(true)
-		m.syncStatus.Set("同步中…")
-	})
+	m.beginSyncOp()
 	limit := m.syncLimit.Peek()
 	if limit <= 0 {
 		limit = 50
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	_, err := m.engine.SyncAccount(ctx, acctID, mail.SyncOptions{
 		FolderID:   folderID,
@@ -2234,15 +2665,7 @@ func (m *MailModel) syncSpecificFolder(acctID, folderID string) {
 		},
 	})
 	m.reloadFromEngine()
-	m.dispatch(func() {
-		m.syncing.Set(false)
-		m.syncCurrentFolderPageState()
-		if err != nil {
-			m.syncStatus.Set("")
-			return
-		}
-		m.syncStatus.Set(time.Now().Format("15:04"))
-	})
+	m.endSyncOp(err == nil)
 }
 
 // LoadMoreCurrentFolder 滚动接近分类文件夹（或单账号收件箱）底部时自动按页拉取更早的历史邮件。
@@ -2302,6 +2725,7 @@ func (m *MailModel) ensureSelectionVisible() {
 	list := m.filteredMessages.Peek()
 	if len(list) == 0 {
 		m.selectedID.Set("")
+		m.activeReaderID.Set("")
 		return
 	}
 	cur := m.selectedID.Peek()
@@ -2313,6 +2737,7 @@ func (m *MailModel) ensureSelectionVisible() {
 	m.readerScroll.ScrollTo(0, 0)
 	m.htmlBodyHeight.Set(220)
 	m.selectedID.Set(list[0].ID)
+	m.activeReaderID.Set(list[0].ID)
 }
 
 func (m *MailModel) mutateMessage(id string, fn func(e *mail.Message)) bool {
@@ -2439,26 +2864,160 @@ func (m *MailModel) DeleteMessage(id string) {
 	})
 }
 
+// IsSenderAggregated 响应式判断指定发件人是否已开启按发件人聚合。
+func (m *MailModel) IsSenderAggregated(fromName, fromEmail string) bool {
+	return isSenderAggregated(m.aggregatedSenders.Get(), mail.Message{
+		FromName:  fromName,
+		FromEmail: fromEmail,
+	})
+}
+
+// IsSenderAggregatedPeek 非订阅方式判断指定发件人是否已开启按发件人聚合。
+func (m *MailModel) IsSenderAggregatedPeek(fromName, fromEmail string) bool {
+	return isSenderAggregated(m.aggregatedSenders.Peek(), mail.Message{
+		FromName:  fromName,
+		FromEmail: fromEmail,
+	})
+}
+
 func (m *MailModel) AggregateSender(sender string) {
+	m.AggregateSenderByMsg(mail.Message{FromName: sender})
+}
+
+// AggregateSenderByMsg 为指定邮件的发件人开启按发件人聚合，并将选中态对齐到新聚合组。
+func (m *MailModel) AggregateSenderByMsg(msg mail.Message) {
+	key := senderAggregateKey(msg.FromName, msg.FromEmail)
+	if key == "" {
+		return
+	}
+	displayName, _ := m.ResolveContactDisplayPeek(msg.FromName, msg.FromEmail)
+	if strings.TrimSpace(displayName) == "" {
+		displayName = key
+	}
+
 	old := m.aggregatedSenders.Peek()
 	next := make(map[string]bool, len(old)+1)
 	for k, v := range old {
 		next[k] = v
 	}
-	next[sender] = true
+	next[key] = true
 	m.aggregatedSenders.Set(next)
 	m.SavePrefs()
-	m.NotifyWithAction(fmt.Sprintf("已为「%s」开启自动聚合", sender), "撤销", func() {
-		cur := m.aggregatedSenders.Peek()
-		cp := make(map[string]bool, len(cur))
-		for k, v := range cur {
-			if k != sender {
-				cp[k] = v
+	m.realignSelectionAfterGrouping(msg.ID)
+
+	m.NotifyWithAction(fmt.Sprintf("已聚合「%s」的所有邮件", displayName), "撤销", func() {
+		m.UnaggregateSenderKey(key)
+	})
+}
+
+// UnaggregateSenderByMsg 取消指定邮件发件人的按发件人聚合（同时清理历史兼容键）。
+func (m *MailModel) UnaggregateSenderByMsg(msg mail.Message) {
+	key := senderAggregateKey(msg.FromName, msg.FromEmail)
+	rawName := strings.TrimSpace(msg.FromName)
+	lowerName := strings.ToLower(rawName)
+	displayName, _ := m.ResolveContactDisplayPeek(msg.FromName, msg.FromEmail)
+	if strings.TrimSpace(displayName) == "" {
+		displayName = key
+	}
+
+	old := m.aggregatedSenders.Peek()
+	next := make(map[string]bool, len(old))
+	removed := false
+	for k, v := range old {
+		if k == key || (rawName != "" && (k == rawName || k == lowerName)) {
+			removed = true
+			continue
+		}
+		next[k] = v
+	}
+	if !removed {
+		return
+	}
+	m.aggregatedSenders.Set(next)
+	m.SavePrefs()
+	m.realignSelectionAfterGrouping(msg.ID)
+
+	m.NotifyWithAction(fmt.Sprintf("已取消「%s」的发件人聚合", displayName), "撤销", func() {
+		m.AggregateSenderByMsg(msg)
+	})
+}
+
+// UnaggregateSenderKey 按存储键移除单个已聚合发件人（供设置页与撤销动作使用）。
+func (m *MailModel) UnaggregateSenderKey(key string) {
+	cur := m.aggregatedSenders.Peek()
+	if !cur[key] {
+		return
+	}
+	cp := make(map[string]bool, len(cur))
+	for k, v := range cur {
+		if k != key {
+			cp[k] = v
+		}
+	}
+	m.aggregatedSenders.Set(cp)
+	m.SavePrefs()
+	m.ensureSelectionVisible()
+}
+
+// ToggleAggregateSender 切换指定邮件发件人的聚合状态。
+func (m *MailModel) ToggleAggregateSender(msg mail.Message) {
+	if m.IsSenderAggregatedPeek(msg.FromName, msg.FromEmail) {
+		m.UnaggregateSenderByMsg(msg)
+	} else {
+		m.AggregateSenderByMsg(msg)
+	}
+}
+
+// realignSelectionAfterGrouping 在开关聚合后把列表选中与展开邮件平滑对齐到包含 focusID 的组。
+func (m *MailModel) realignSelectionAfterGrouping(focusID string) {
+	if focusID == "" {
+		m.ensureSelectionVisible()
+		return
+	}
+	for _, g := range m.filteredGroups.Peek() {
+		for _, msg := range g.Messages {
+			if msg.ID == focusID {
+				m.selectedID.Set(g.LeadID)
+				m.activeReaderID.Set(g.LeadID)
+				return
 			}
 		}
-		m.aggregatedSenders.Set(cp)
-		m.SavePrefs()
+	}
+	m.ensureSelectionVisible()
+}
+
+// AggregatedSenderItems 返回当前已开启按发件人聚合的有序展示列表（用于设置页管理）。
+func (m *MailModel) AggregatedSenderItems() []AggregatedSenderItem {
+	agg := m.aggregatedSenders.Get()
+	if len(agg) == 0 {
+		return nil
+	}
+	nameMap := m.contactNameMap.Get()
+	out := make([]AggregatedSenderItem, 0, len(agg))
+	for k, enabled := range agg {
+		if !enabled || strings.TrimSpace(k) == "" {
+			continue
+		}
+		item := AggregatedSenderItem{Key: k}
+		if strings.Contains(k, "@") {
+			item.Email = k
+			if name := nameMap[strings.ToLower(k)]; name != "" {
+				item.Name = name
+			} else {
+				item.Name = k
+			}
+		} else {
+			item.Name = k
+		}
+		out = append(out, item)
+	}
+	slices.SortFunc(out, func(a, b AggregatedSenderItem) int {
+		if a.Name != b.Name {
+			return strings.Compare(a.Name, b.Name)
+		}
+		return strings.Compare(a.Key, b.Key)
 	})
+	return out
 }
 
 // RefreshInbox 触发一次顺滑 360° 图标旋转并复用长连接同步当前视图及常用文件夹。
@@ -2472,42 +3031,84 @@ func (m *MailModel) RefreshInbox() {
 		m.Notify("尚未添加邮箱账号，点击「+ 添加邮箱」接入真实邮箱")
 		return
 	}
-	if m.syncing.Peek() {
+	if !m.refreshing.CompareAndSwap(false, true) {
 		return
 	}
-	m.syncing.Set(true)
-	m.syncStatus.Set("同步中…")
+	m.beginSyncOp()
+	scopeSnap := m.activeScope.Peek()
+	viewSnap := m.activeView.Peek()
+	acctSnap := m.activeAccountID.Peek()
+	folderSnap := m.activeFolderID.Peek()
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer m.refreshing.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		n, err := m.engine.SyncAllStream(ctx, func() {
-			m.reloadFromEngine()
-		})
-		// 若当前正停留在具体某个子文件夹，一并流式刷新它
-		if m.activeScope.Peek() == ScopeAccountFolder {
-			if acctID, folderID := m.activeAccountID.Peek(), m.activeFolderID.Peek(); acctID != "" && folderID != "" && folderID != "INBOX" {
-				_, _ = m.engine.SyncAccount(ctx, acctID, mail.SyncOptions{
-					FolderID:   folderID,
+
+		var (
+			wg        sync.WaitGroup
+			n         int
+			syncErr   error
+			extraDone int
+		)
+		// 1. 并发流式同步所有账号收件箱（每账号独立超时，互不阻塞）
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			n, syncErr = m.engine.SyncAllStream(ctx, func() {
+				m.reloadFromEngine()
+			})
+		}()
+
+		// 2. 若当前正停留在子文件夹或快捷角色视图（如已删除/已发送/归档），同步发起并发流式拉取，绝不等慢账号超时
+		if scopeSnap == ScopeAccountFolder && acctSnap != "" && folderSnap != "" && folderSnap != "INBOX" {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				fCtx, fCancel := context.WithTimeout(ctx, 22*time.Second)
+				defer fCancel()
+				if _, ferr := m.engine.SyncAccount(fCtx, acctSnap, mail.SyncOptions{
+					FolderID:   folderSnap,
 					MaxResults: m.syncLimit.Peek(),
 					OnBatch:    func(_ []mail.Message) { m.reloadFromEngine() },
-				})
+				}); ferr == nil {
+					extraDone = 1
+				}
+			}()
+		} else if scopeSnap == ScopeQuick {
+			if role := quickViewFolderRole(viewSnap); role != "" {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					var acctIDs []string
+					if acctSnap != "" {
+						acctIDs = []string{acctSnap}
+					}
+					if rn, _ := m.engine.SyncRoleStream(ctx, acctIDs, role, m.syncLimit.Peek(), func() {
+						m.reloadFromEngine()
+					}); rn > 0 {
+						extraDone = rn
+					}
+				}()
 			}
 		}
+
+		wg.Wait()
 		m.reloadFromEngine()
+		m.endSyncOp(n > 0 || extraDone > 0 || syncErr == nil)
 		m.dispatch(func() {
-			m.syncing.Set(false)
-			m.syncCurrentFolderPageState()
-			if err != nil {
-				m.syncStatus.Set("")
-				m.Notify("同步失败：" + err.Error())
+			if n == 0 && extraDone == 0 && syncErr != nil {
+				m.Notify("同步失败：" + syncErr.Error())
 				return
 			}
-			m.syncStatus.Set(time.Now().Format("15:04"))
-			m.Notify(fmt.Sprintf("已完成 %d 个邮箱同步", n))
+			if syncErr != nil && n > 0 {
+				m.Notify(fmt.Sprintf("已完成 %d 个邮箱同步，部分邮箱超时", n))
+				return
+			}
+			m.Notify(fmt.Sprintf("已完成 %d 个邮箱同步", max(n, extraDone)))
 		})
 
-		// 复用同一条已认证 IMAP 长连接，后台静默预热常用文件夹（不阻塞首屏、不弹出打扰）
-		if err == nil {
+		// 只要有账号成功连接，即并发后台预热常用文件夹，绝不因单个慢邮箱超时而放弃其他正常邮箱
+		if n > 0 {
 			go m.presyncAllAccounts()
 		}
 	}()
@@ -2528,7 +3129,7 @@ func (m *MailModel) presyncAllAccounts() {
 	if m.engine == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	go func() {
 		select {
@@ -2537,14 +3138,21 @@ func (m *MailModel) presyncAllAccounts() {
 		case <-ctx.Done():
 		}
 	}()
+	var wg sync.WaitGroup
 	for _, a := range m.engine.Accounts() {
-		if ctx.Err() != nil {
-			return
-		}
-		m.engine.PresyncCommonFolders(ctx, a.ID, func() {
-			m.reloadFromEngine()
-		})
+		acctID := a.ID
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if ctx.Err() != nil {
+				return
+			}
+			m.engine.PresyncCommonFolders(ctx, acctID, func() {
+				m.reloadFromEngine()
+			})
+		}()
 	}
+	wg.Wait()
 	// 后台预同步结束后立即触发一次 GC 并归还空闲物理页给操作系统，保持轻量化常驻水位
 	runtime.GC()
 	debug.FreeOSMemory()
@@ -3169,22 +3777,20 @@ func (m *MailModel) SubmitIMAPAccount() {
 			m.imapPendingHint.Set("")
 			m.imapSuccess.Set("已添加 " + acct.Email + "，正在后台同步，可继续添加其他邮箱")
 			m.flashActionState(m.imapAddState, ActionSuccess, 1800*time.Millisecond)
-			m.syncing.Set(true)
-			m.syncStatus.Set("同步中…")
 			m.Notify("已添加邮箱 " + acct.Email + "，正在后台同步")
 		})
-		syncCtx, syncCancel := context.WithTimeout(context.Background(), 45*time.Second)
+		m.beginSyncOp()
+		syncCtx, syncCancel := context.WithTimeout(context.Background(), 35*time.Second)
 		defer syncCancel()
-		_, syncErr := m.engine.SyncAccount(syncCtx, acct.ID, mail.SyncOptions{FolderID: "INBOX", MaxResults: 28})
-		m.reloadFromEngine()
-		m.dispatch(func() {
-			m.syncing.Set(false)
-			if syncErr == nil {
-				m.syncStatus.Set(time.Now().Format("15:04"))
-			} else {
-				m.syncStatus.Set("")
-			}
+		_, syncErr := m.engine.SyncAccount(syncCtx, acct.ID, mail.SyncOptions{
+			FolderID:   "INBOX",
+			MaxResults: 28,
+			OnBatch: func(_ []mail.Message) {
+				m.reloadFromEngine()
+			},
 		})
+		m.reloadFromEngine()
+		m.endSyncOp(syncErr == nil)
 		go m.presyncAllAccounts()
 	}()
 }
@@ -3564,8 +4170,10 @@ func (m *MailModel) OpenReplyCompose(mode, presetBody string) {
 
 	_, _, timeCN := mail.FormatMessageTimes(cur.Date)
 	rawBody := strings.TrimSpace(cur.BodyText)
-	if rawBody == "" && cur.BodyHTML != "" {
-		rawBody = mail.HTMLToPlainText(cur.BodyHTML)
+	if rawBody == "" && cur.HasHTML() {
+		if rawHTML := m.ResolveMessageHTML(*cur); rawHTML != "" {
+			rawBody = mail.HTMLToPlainText(rawHTML)
+		}
 	}
 	if runes := []rune(rawBody); len(runes) > 1600 {
 		rawBody = string(runes[:1600]) + "\n…"
@@ -4416,7 +5024,7 @@ func (m *MailModel) attachmentCacheDir(msg mail.Message, att mail.Attachment) st
 	hash := hex.EncodeToString(sum[:8])
 	base := ""
 	if m.engine != nil && m.engine.Store() != nil {
-		base = filepath.Join(m.engine.Store().RootDir(), "attachments", hash)
+		base = filepath.Join(m.engine.Store().AttachmentsDir(), hash)
 	} else {
 		base = filepath.Join(os.TempDir(), "plume-attachments", hash)
 	}
@@ -5274,10 +5882,11 @@ func (m *MailModel) MarkMessagesPromotion(primary mail.Message) {
 
 // RefreshLocalStorageStats 刷新本机缓存与日志磁盘占用统计。
 func (m *MailModel) RefreshLocalStorageStats() {
-	if m.engine == nil {
+	if m.engine == nil || m.engine.Store() == nil {
 		return
 	}
-	m.storageStats.Set(mail.InspectLocalStorage(m.engine.Store().RootDir()))
+	st := m.engine.Store()
+	m.storageStats.Set(mail.InspectLocalStorageDirs(st.CacheDir(), st.LogsDir()))
 }
 
 // ClearLocalCacheNow 清除本地离线邮件缓存（保留账号与凭据），释放磁盘空间。
@@ -5295,10 +5904,10 @@ func (m *MailModel) ClearLocalCacheNow() {
 
 // ClearLocalLogsNow 清理本地历史运行日志释放磁盘空间。
 func (m *MailModel) ClearLocalLogsNow() {
-	if m.engine == nil {
+	if m.engine == nil || m.engine.Store() == nil {
 		return
 	}
-	freed, err := mail.ClearLocalLogs(m.engine.Store().RootDir())
+	freed, err := mail.ClearLocalLogsDir(m.engine.Store().LogsDir())
 	m.RefreshLocalStorageStats()
 	if err != nil {
 		m.flashActionState(m.logClearState, ActionError, 2000*time.Millisecond)

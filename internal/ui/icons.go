@@ -265,11 +265,37 @@ var (
 	icoMdDivider       = lucideSVG(`<path d="M4 12h16"/>`)
 )
 
-// attachmentBadgeSpec 描述不同常见附件格式的视觉图标与色标。
+// 精工折角文档风附件图标包（36×36 矢量纸张 + 右上折页 + 专属内容微插画，浅/深色自适应）
+func attachSheetSVG(inner string) *myui.SVG {
+	return myui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36">` + inner + `</svg>`))
+}
+
+var (
+	icoAttachPaperFill   = attachSheetSVG(`<path d="M8.5 2.5H22.5L31 11V30A3.5 3.5 0 0 1 27.5 33.5H8.5A3.5 3.5 0 0 1 5 30V6A3.5 3.5 0 0 1 8.5 2.5Z" fill="currentColor"/>`)
+	icoAttachPaperFold   = attachSheetSVG(`<path d="M22.5 2.5V8.5A2.5 2.5 0 0 0 25 11H31L22.5 2.5Z" fill="currentColor"/>`)
+	icoAttachPaperStroke = attachSheetSVG(`<path d="M8.5 2.5H22.5L31 11V30A3.5 3.5 0 0 1 27.5 33.5H8.5A3.5 3.5 0 0 1 5 30V6A3.5 3.5 0 0 1 8.5 2.5Z" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/><path d="M22.5 2.5V8.5A2.5 2.5 0 0 0 25 11H31" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/>`)
+
+	icoGlyphSheet   = attachSheetSVG(`<rect x="10.2" y="9.8" width="11.6" height="8.4" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M10.2 13H21.8M15 9.8V18.2" stroke="currentColor" stroke-width="1.25"/>`)
+	icoGlyphDoc     = attachSheetSVG(`<path d="M10.2 10.6H19.4M10.2 13.9H22.4M10.2 17.2H17.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>`)
+	icoGlyphSlide   = attachSheetSVG(`<path d="M11.4 17.6V14.8M15 17.6V12M18.6 17.6V10.2M9.6 18.1H20.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>`)
+	icoGlyphPDF     = attachSheetSVG(`<path d="M10.6 17.2C12.6 13.8 14.6 10.2 16.2 10.2C17.8 10.2 18 14.2 21.4 15.8M10.6 16C13.8 15.2 18 14.8 21.4 15.8" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>`)
+	icoGlyphZip     = attachSheetSVG(`<path d="M17 8.8V16.8" stroke="currentColor" stroke-width="1.4" stroke-dasharray="1.7 1.7" stroke-linecap="round"/><rect x="15" y="13.8" width="4" height="4.2" rx="1.1" fill="none" stroke="currentColor" stroke-width="1.3"/>`)
+	icoGlyphImage   = attachSheetSVG(`<rect x="10" y="13.6" width="16" height="13.2" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="14.5" cy="17.8" r="1.45" fill="currentColor"/><path d="M10.8 24.8L15.4 20.5L18.4 23.3L21.4 20.7L25.2 24.8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>`)
+	icoGlyphVideo   = attachSheetSVG(`<circle cx="18" cy="20.2" r="6.4" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M16.4 17.4L21.2 20.2L16.4 23Z" fill="currentColor" stroke="currentColor" stroke-width="0.7" stroke-linejoin="round"/>`)
+	icoGlyphAudio   = attachSheetSVG(`<path d="M11.6 20.4V18.4M14.8 23.4V15.4M18 25.4V13.4M21.2 22.8V16M24.4 20.8V18" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>`)
+	icoGlyphCode    = attachSheetSVG(`<path d="M14.2 17.2L10.8 20.2L14.2 23.2M21.8 17.2L25.2 20.2L21.8 23.2M19.2 16L16.8 24.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>`)
+	icoGlyphGeneric = attachSheetSVG(`<path d="M21.6 18.6L16.7 23.5A3 3 0 0 1 12.5 19.3L17.9 13.9A2 2 0 1 1 20.7 16.7L15.3 22.1A1 1 0 0 1 13.9 20.7L18.6 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>`)
+)
+
+// attachmentBadgeSpec 描述不同常见附件格式的精工折角文档图标、主题语义色与微色签。
 type attachmentBadgeSpec struct {
-	bgHex string
-	icon  *myui.SVG
-	tag   string // 简短文字徽标（如 PDF / PPT / XLS / DOC），空则仅渲染图标
+	bgHex     string
+	icon      *myui.SVG
+	tag       string // 兼容识别标签（如 PDF / PPT / XLS / DOC）
+	glyph     *myui.SVG
+	inkColor  s.Color
+	pillBg    s.Color
+	pillLabel string // 底部精致微色签（如 PDF / XLS / DOC / PPT / ZIP），空则居中展示纸面微插画
 }
 
 func attachmentBadgeFor(filename, contentType string) attachmentBadgeSpec {
@@ -278,49 +304,119 @@ func attachmentBadgeFor(filename, contentType string) attachmentBadgeSpec {
 
 	switch {
 	case ext == "xls" || ext == "xlsx" || ext == "xlsm" || ext == "csv" || strings.Contains(ct, "spreadsheet") || strings.Contains(ct, "excel"):
-		return attachmentBadgeSpec{bgHex: "#16A34A", icon: icoFileSheet, tag: "XLS"}
+		pill := "XLS"
+		if ext == "csv" {
+			pill = "CSV"
+		}
+		return attachmentBadgeSpec{
+			bgHex: "#16A34A", icon: icoFileSheet, tag: "XLS",
+			glyph: icoGlyphSheet, inkColor: colAttachGreenInk, pillBg: colAttachGreenPill, pillLabel: pill,
+		}
 	case ext == "doc" || ext == "docx" || ext == "rtf" || strings.Contains(ct, "wordprocessing") || strings.Contains(ct, "msword"):
-		return attachmentBadgeSpec{bgHex: "#2563EB", icon: icoFileDoc, tag: "DOC"}
+		return attachmentBadgeSpec{
+			bgHex: "#2563EB", icon: icoFileDoc, tag: "DOC",
+			glyph: icoGlyphDoc, inkColor: colAttachBlueInk, pillBg: colAttachBluePill, pillLabel: "DOC",
+		}
 	case ext == "ppt" || ext == "pptx" || ext == "key" || strings.Contains(ct, "presentation") || strings.Contains(ct, "powerpoint"):
-		return attachmentBadgeSpec{bgHex: "#EA580C", icon: icoLayers, tag: "PPT"}
+		return attachmentBadgeSpec{
+			bgHex: "#EA580C", icon: icoLayers, tag: "PPT",
+			glyph: icoGlyphSlide, inkColor: colAttachOrangeInk, pillBg: colAttachOrangePil, pillLabel: "PPT",
+		}
 	case ext == "pdf" || ct == "application/pdf":
-		return attachmentBadgeSpec{bgHex: "#DC2626", icon: icoFileDoc, tag: "PDF"}
+		return attachmentBadgeSpec{
+			bgHex: "#DC2626", icon: icoFileDoc, tag: "PDF",
+			glyph: icoGlyphPDF, inkColor: colAttachRedInk, pillBg: colAttachRedPill, pillLabel: "PDF",
+		}
 	case ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "gif" || ext == "webp" || ext == "svg" || ext == "bmp" || ext == "heic" || strings.HasPrefix(ct, "image/"):
-		return attachmentBadgeSpec{bgHex: "#0891B2", icon: icoFileImage}
+		return attachmentBadgeSpec{
+			bgHex: "#0891B2", icon: icoFileImage,
+			glyph: icoGlyphImage, inkColor: colAttachCyanInk,
+		}
 	case ext == "zip" || ext == "rar" || ext == "7z" || ext == "tar" || ext == "gz" || ext == "tgz" || ext == "bz2" || ext == "xz" || strings.Contains(ct, "zip") || strings.Contains(ct, "compressed"):
-		return attachmentBadgeSpec{bgHex: "#7C3AED", icon: icoFileArchive}
+		return attachmentBadgeSpec{
+			bgHex: "#7C3AED", icon: icoFileArchive,
+			glyph: icoGlyphZip, inkColor: colAttachPurpleInk, pillBg: colAttachPurplePil, pillLabel: "ZIP",
+		}
 	case ext == "mp4" || ext == "mov" || ext == "mkv" || ext == "avi" || ext == "webm" || strings.HasPrefix(ct, "video/"):
-		return attachmentBadgeSpec{bgHex: "#4F46E5", icon: icoFileVideo}
+		return attachmentBadgeSpec{
+			bgHex: "#4F46E5", icon: icoFileVideo,
+			glyph: icoGlyphVideo, inkColor: colAttachIndigoInk,
+		}
 	case ext == "mp3" || ext == "wav" || ext == "m4a" || ext == "flac" || ext == "aac" || strings.HasPrefix(ct, "audio/"):
-		return attachmentBadgeSpec{bgHex: "#DB2777", icon: icoFileAudio}
+		return attachmentBadgeSpec{
+			bgHex: "#DB2777", icon: icoFileAudio,
+			glyph: icoGlyphAudio, inkColor: colAttachPinkInk,
+		}
 	case ext == "go" || ext == "py" || ext == "js" || ext == "ts" || ext == "json" || ext == "yaml" || ext == "yml" || ext == "xml" || ext == "html" || ext == "css" || ext == "md" || ext == "txt" || ext == "log" || strings.HasPrefix(ct, "text/"):
-		return attachmentBadgeSpec{bgHex: "#475569", icon: icoFileDoc}
+		return attachmentBadgeSpec{
+			bgHex: "#475569", icon: icoFileDoc,
+			glyph: icoGlyphCode, inkColor: colAttachSlateInk,
+		}
 	default:
-		return attachmentBadgeSpec{bgHex: "#64748B", icon: icoPaperclip}
+		return attachmentBadgeSpec{
+			bgHex: "#64748B", icon: icoPaperclip,
+			glyph: icoGlyphGeneric, inkColor: colAttachSlateInk,
+		}
 	}
 }
 
-// renderAttachmentTypeIcon 渲染带常见文件格式识别色与图标的附件角标（Excel/Word/PPT/PDF/图片/压缩包/音视频等）。
+// renderAttachmentTypeIcon 渲染贴合 Plume 浅/深主题的 macOS 折角文档风附件图标（矢量纸张 + 右上折页 + 专属内容微插画 + 精致底部色签）。
 func renderAttachmentTypeIcon(filename, contentType string) {
 	spec := attachmentBadgeFor(filename, contentType)
-	myui.Column().Style(
-		s.Width(32),
-		s.Height(32),
-		s.Radius(8),
+	myui.Box().Style(
+		s.Width(36),
+		s.Height(36),
 		s.NoShrink(true),
-		centerBoth,
-		s.Background(s.Hex(spec.bgHex)),
-		s.Gap(1),
 	).Children(func() {
-		if spec.tag != "" {
-			myui.Text(spec.tag).Style(
-				s.FontSize(9.5),
-				s.FontWeight(s.Bold),
-				s.TextColor(s.Hex("#FFFFFF")),
-				s.SingleLine(true),
+		// 1. 折角文档纸张底面（带柔和浅/深色自适应质感）
+		myui.Icon(icoAttachPaperFill).Style(
+			s.Position(s.Absolute),
+			s.Top(0), s.Left(0),
+			s.Width(36), s.Height(36),
+			s.TextColor(colAttachPaperBg),
+		)
+		// 2. 右上角折页阴影三角
+		myui.Icon(icoAttachPaperFold).Style(
+			s.Position(s.Absolute),
+			s.Top(0), s.Left(0),
+			s.Width(36), s.Height(36),
+			s.TextColor(colAttachPaperFold),
+		)
+		// 3. 细腻 1.2px 纸张外轮廓与折痕线
+		myui.Icon(icoAttachPaperStroke).Style(
+			s.Position(s.Absolute),
+			s.Top(0), s.Left(0),
+			s.Width(36), s.Height(36),
+			s.TextColor(colAttachPaperEdge),
+		)
+		// 4. 纸面专属语义微插画（表格格线 / 文档行纹 / 演示柱图 / PDF 笔锋 / 山峦 / 拉链 / 播放 / 声波 / 代码）
+		if spec.glyph != nil {
+			myui.Icon(spec.glyph).Style(
+				s.Position(s.Absolute),
+				s.Top(0), s.Left(0),
+				s.Width(36), s.Height(36),
+				s.TextColor(spec.inkColor),
 			)
-		} else {
-			myui.Icon(spec.icon).Style(s.Width(16), s.Height(16), s.TextColor(s.Hex("#FFFFFF")))
+		}
+		// 5. 常见文档格式在纸张下沿叠加精致小巧语义微色签（克制不刺眼、2x 锐利清晰）
+		if spec.pillLabel != "" {
+			myui.Row().Style(
+				s.Position(s.Absolute),
+				s.Bottom(3),
+				s.Left(5.5),
+				s.Width(25),
+				s.Height(12.5),
+				s.Radius(3.5),
+				centerBoth,
+				s.Background(spec.pillBg),
+			).Children(func() {
+				myui.Text(spec.pillLabel).Style(
+					s.FontSize(7.8),
+					s.FontWeight(s.Bold),
+					s.TextColor(s.Hex("#FFFFFF")),
+					s.SingleLine(true),
+				)
+			})
 		}
 	})
 }

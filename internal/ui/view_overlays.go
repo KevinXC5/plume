@@ -132,6 +132,12 @@ func renderOverlays(m *MailModel) {
 		OnContactHistory: func(msg mail.Message) {
 			m.OpenContactHistory(msg.FromName, msg.FromEmail)
 		},
+		IsSenderAggregated: func(msg mail.Message) bool {
+			return m.IsSenderAggregated(msg.FromName, msg.FromEmail)
+		},
+		OnToggleAggregateSender: func(msg mail.Message) {
+			m.ToggleAggregateSender(msg)
+		},
 		OnCopySubject: func(msg mail.Message) {
 			m.CopyToClipboard(msg.Subject, "邮件主题")
 		},
@@ -2077,14 +2083,70 @@ func renderSettingsGeneralTab(m *MailModel) {
 }
 
 func renderSettingsReadingTab(m *MailModel) {
+	aggItems := myui.NewMemoFunc(func() []AggregatedSenderItem {
+		return m.AggregatedSenderItems()
+	}, nil)
+	hasAggSenders := myui.NewMemo(func() bool {
+		return len(aggItems.Get()) > 0
+	})
+
 	myui.Column().Style(s.Width(s.Fill), s.Padding(22, 24), s.Gap(16)).Children(func() {
 		renderSettingsCard(func() {
-			renderSettingsRow("会话聚合", "按主题聚合往来邮件，仅保留最新一封", func() {
+			renderSettingsRow("会话聚合", "按主题合并往来邮件，默认展开最新一封并按序折叠其余邮件", func() {
 				renderSettingsToggle(m.groupByThread, func(v bool) { m.SetGroupByThread(v) })
 			})
 			renderSettingsDivider()
 			renderSettingsRow("阅读时自动标为已读", "打开未读邮件后立即更新已读状态", func() {
 				renderSettingsToggle(m.markReadOnOpen, func(v bool) { m.SetMarkReadOnOpen(v) })
+			})
+		})
+
+		renderSettingsCard(func() {
+			myui.Column().Style(s.Width(s.Fill), s.Padding(12, 16), s.Gap(10)).Children(func() {
+				myui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+					myui.Text("已聚合发件人").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+					myui.Text("同一发件人的全部邮件将归为一组，右键邮件即可随时加入或取消").Style(s.FontSize(12), s.TextColor(colTextMuted))
+				})
+				myui.Show(hasAggSenders, func() {
+					myui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+						myui.For(aggItems, func(it AggregatedSenderItem) string {
+							return it.Key
+						}, func(it AggregatedSenderItem) {
+							key := it.Key
+							myui.Row().Style(
+								s.Width(s.Fill),
+								s.Padding(8, 10),
+								s.Radius(8),
+								s.Background(colSubtleBg),
+								s.BorderWidth(1),
+								s.BorderColor(colBorderSubtle),
+								s.Align(s.Center),
+								s.Justify(s.SpaceBetween),
+								s.Gap(10),
+							).Children(func() {
+								myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+									myui.Text(it.Name).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colTextPrimary), s.SingleLine(true))
+									if it.Email != "" && it.Email != it.Name {
+										myui.Text(it.Email).Style(s.FontSize(11.5), s.TextColor(colTextMuted), s.SingleLine(true))
+									}
+								})
+								myui.Row().Style(
+									styleSecondaryBtn,
+									s.Height(25),
+									s.Padding(0, 10),
+									s.NoShrink(true),
+									centerBoth,
+								).OnClick(func() {
+									m.UnaggregateSenderKey(key)
+								}).Children(func() {
+									myui.Text("取消聚合").Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+								})
+							})
+						})
+					})
+				}, func() {
+					myui.Text("暂无已聚合的发件人").Style(s.FontSize(12), s.TextColor(colTextSubtle))
+				})
 			})
 		})
 

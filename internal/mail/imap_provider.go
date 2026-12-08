@@ -598,14 +598,23 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 					start = end - uint32(maxResults) + 1
 				}
 
-				// 从新到旧按每批 8 封分段 Fetch，每批解析完毕立即通过 OnBatch 流式回传给上层渲染
-				const batchSize uint32 = 8
+				// 首批仅拉取最新 4 封确保首屏毫秒级出内容，后续按每批 8 封分段 Fetch 并通过 OnBatch 流式回传渲染
+				const (
+					firstBatchSize uint32 = 4
+					nextBatchSize  uint32 = 8
+				)
 				messages = make([]Message, 0, end-start+1)
 				curEnd := end
+				batchIdx := 0
 				for curEnd >= start {
 					if err := ctx.Err(); err != nil {
 						return err
 					}
+					batchSize := nextBatchSize
+					if batchIdx == 0 {
+						batchSize = firstBatchSize
+					}
+					batchIdx++
 					curStart := start
 					if curEnd-start >= batchSize {
 						curStart = curEnd - batchSize + 1
@@ -614,7 +623,7 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 					batchSet.AddRange(curStart, curEnd)
 
 					// 每批单独续期连接超时，避免大批量同步被单次默认超时误杀
-					applyConnDeadline(ctx, p.pooledConn, 25*time.Second)
+					applyConnDeadline(ctx, p.pooledConn, 20*time.Second)
 					fetched, err := c.Fetch(batchSet, fetchOpts).Collect()
 					if err != nil {
 						return fmt.Errorf("拉取邮件内容失败: %w", err)
