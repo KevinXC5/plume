@@ -8,6 +8,7 @@ var (
 	Commit     = "none"
 	BuildDate  = "unknown"
 	GithubRepo = "KevinXC5/plume"
+	WebsiteURL = "https://kevinxc5.github.io/plume-site/"
 )
 
 // Full 返回带提交哈希与构建时间的可读版本字符串。

@@ -283,6 +283,10 @@ func renderUpdateSettingsSection(m *MailModel) {
 	if repo == "" {
 		repo = "KevinXC5/plume"
 	}
+	websiteURL := strings.TrimSpace(version.WebsiteURL)
+	if websiteURL == "" {
+		websiteURL = "https://kevinxc5.github.io/plume-site/"
+	}
 	repoURL := "https://github.com/" + repo
 	releasesURL := repoURL + "/releases"
 	issuesURL := repoURL + "/issues"
@@ -720,7 +724,7 @@ func renderUpdateSettingsSection(m *MailModel) {
 			})
 		})
 
-		// 4. 分类：项目与官网（GitHub 官网 / Releases / 问题反馈 / 日志与诊断）
+		// 4. 分类：项目与官网（官方网站 / GitHub 仓库 / Releases / 问题反馈 / 日志与诊断）
 		myui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 			renderAboutGroupHeader("项目与官网", "")
 			myui.Column().Style(
@@ -731,7 +735,10 @@ func renderUpdateSettingsSection(m *MailModel) {
 				s.BorderColor(colBorder),
 				s.Overflow(s.Clip),
 			).Children(func() {
-				renderAboutLinkRow(icoGlobe, "GitHub 官网", "github.com/"+repo+" · 项目主页与源代码", "打开", true, false, func() {
+				renderAboutLinkRow(icoGlobe, "官方网站", "kevinxc5.github.io/plume-site · 产品介绍与多平台下载", "打开", true, false, func() {
+					go func() { _ = mygo.Shell.OpenExternal(websiteURL) }()
+				})
+				renderAboutLinkRow(icoCode, "GitHub 仓库", "github.com/"+repo+" · 项目源代码与开源协议", "打开", true, true, func() {
 					go func() { _ = mygo.Shell.OpenExternal(repoURL) }()
 				})
 				renderAboutLinkRow(icoTag, "版本历史（Releases）", "查看全部历史发行版与完整更新记录", "打开", true, true, func() {
