@@ -315,19 +315,41 @@ func renderComposeDialog(m *MailModel) {
 			myui.Row().Style(s.Width(s.Fill), s.Height(33), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
 				myui.Row().Style(s.Align(s.Center), s.Gap(10), s.MinWidth(0), s.Grow(1)).Children(func() {
 					myui.Text("发件人：").Style(s.Width(52), s.NoShrink(true), s.FontSize(12.5), s.TextColor(colTextMuted))
+					fromHovered := myui.NewSignal(false)
+					fromHighlighted := myui.NewMemo(func() bool {
+						return fromHovered.Get() || m.composeFromMenuOpen.Get()
+					})
 					fromTrigger := myui.Row().Style(
-						s.Padding(2, 6), s.Radius(6), s.Align(s.Center), s.Gap(5),
+						s.Height(26), s.Padding(0, 8), s.Radius(999), s.Align(s.Center), s.Gap(5),
 						s.Cursor(s.CursorPointer),
 						s.Background(func() s.Color {
 							if m.composeFromMenuOpen.Get() {
-								return colSubtleBg
+								return colExpandPillBg
+							}
+							if fromHovered.Get() {
+								return colExpandTrackBg
 							}
 							return s.Transparent
 						}),
-						s.Hover(s.Background(colSubtleBg)),
-						s.Pressed(s.Scale(0.98)),
-						myui.Animate(trTactile),
-					).Tooltip("选择发件邮箱").OnClick(func() {
+						s.BorderWidth(1),
+						s.BorderColor(func() s.Color {
+							if fromHighlighted.Get() {
+								return colExpandPillBorder
+							}
+							return s.Transparent
+						}),
+						s.Shadow(func() s.BoxShadow {
+							if fromHighlighted.Get() {
+								return s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}
+							}
+							return s.BoxShadow{}
+						}),
+						s.Hover(s.Scale(1.015)),
+						s.Pressed(s.Scale(0.95)),
+						myui.Animate(trExpandBtn),
+					).OnHover(func(in bool) {
+						fromHovered.Set(in)
+					}).OnClick(func() {
 						if len(m.accounts.Peek()) <= 1 {
 							return
 						}
@@ -347,7 +369,22 @@ func renderComposeDialog(m *MailModel) {
 							return "未连接邮箱"
 						}).Style(s.FontSize(13), s.TextColor(colTextPrimary), s.SingleLine(true))
 						myui.Show(func() bool { return len(m.accounts.Get()) > 1 }, func() {
-							myui.Icon(icoChevronDown).Style(s.Width(11.5), s.Height(11.5), s.TextColor(colTextMuted))
+							myui.Icon(icoChevronDown).Style(
+								s.Width(11.5), s.Height(11.5),
+								s.TextColor(func() s.Color {
+									if fromHighlighted.Get() {
+										return colTextPrimary
+									}
+									return colTextMuted
+								}),
+								s.Rotate(func() float32 {
+									if m.composeFromMenuOpen.Get() {
+										return 180
+									}
+									return 0
+								}),
+								myui.Animate(trExpandBtn),
+							)
 						})
 					})
 
@@ -445,7 +482,7 @@ func renderComposeDialog(m *MailModel) {
 				myui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
 					myui.Text("签名：").Style(s.FontSize(12), s.TextColor(colTextMuted))
 					myui.Row().Style(
-						s.Height(23), s.Padding(0, 9), s.Radius(6), s.Gap(5), centerBoth,
+						s.Height(23), s.Padding(0, 10), s.Radius(999), s.Gap(5), centerBoth,
 						s.Cursor(s.CursorPointer),
 						s.Background(func() s.Color {
 							if sigActive.Get() {
@@ -460,9 +497,14 @@ func renderComposeDialog(m *MailModel) {
 							}
 							return colBorder
 						}),
-						s.Hover(s.Background(colNavHover)),
-						s.Pressed(s.Scale(0.96)),
-						myui.Animate(trTactile),
+						s.Hover(
+							s.Background(colExpandPillBg),
+							s.BorderColor(colExpandPillBorder),
+							s.Y(-0.5),
+							s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}),
+						),
+						s.Pressed(s.Scale(0.94), s.Y(0.5)),
+						myui.Animate(trExpandBtn),
 					).Tooltip("切换当前邮件签名，未配置时可直达设置").OnClick(func() {
 						m.ToggleComposeSignatureInline()
 					}).Children(func() {
@@ -721,13 +763,20 @@ func renderComposeMarkdownToolbar(m *MailModel, hasQuote, hasAttachments *myui.M
 					myui.Row().Style(
 						s.Width(28),
 						s.Height(26),
-						s.Radius(6),
+						s.Radius(999),
 						centerBoth,
 						s.Cursor(s.CursorPointer),
 						s.Background(s.Transparent),
-						s.Hover(s.Background(colNavHover)),
-						s.Pressed(s.Scale(0.93)),
-						myui.Animate(trTactile),
+						s.BorderWidth(1),
+						s.BorderColor(s.Transparent),
+						s.Hover(
+							s.Background(colExpandPillBg),
+							s.BorderColor(colExpandPillBorder),
+							s.Scale(1.06),
+							s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}),
+						),
+						s.Pressed(s.Scale(0.92)),
+						myui.Animate(trExpandBtn),
 					).Tooltip(tool.tip).OnClick(func() {
 						m.InsertComposeFormat(tool.snippet)
 					}).Children(func() {
@@ -741,8 +790,8 @@ func renderComposeMarkdownToolbar(m *MailModel, hasQuote, hasAttachments *myui.M
 			// 添加附件按钮（内置于工具栏中，有附件时展示圆角计数徽标）
 			myui.Row().Style(
 				s.Height(26),
-				s.Padding(0, 8),
-				s.Radius(6),
+				s.Padding(0, 9),
+				s.Radius(999),
 				s.Gap(5),
 				s.Align(s.Center),
 				s.Cursor(s.CursorPointer),
@@ -752,10 +801,22 @@ func renderComposeMarkdownToolbar(m *MailModel, hasQuote, hasAttachments *myui.M
 					}
 					return s.Transparent
 				}),
-				s.Hover(s.Background(colNavHover)),
-				s.Pressed(s.Scale(0.95)),
-				myui.Animate(trTactile),
-			).Tooltip("添加附件").OnClick(func() {
+				s.BorderWidth(1),
+				s.BorderColor(func() s.Color {
+					if hasAttachments.Get() {
+						return colSelBorder
+					}
+					return s.Transparent
+				}),
+				s.Hover(
+					s.Background(colExpandPillBg),
+					s.BorderColor(colExpandPillBorder),
+					s.Y(-0.5),
+					s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}),
+				),
+				s.Pressed(s.Scale(0.94), s.Y(0.5)),
+				myui.Animate(trExpandBtn),
+			).OnClick(func() {
 				m.PickComposeAttachments()
 			}).Children(func() {
 				myui.Icon(icoPaperclip).Style(
@@ -799,8 +860,8 @@ func renderComposeMarkdownToolbar(m *MailModel, hasQuote, hasAttachments *myui.M
 		myui.Show(hasQuote, func() {
 			myui.Row().Style(
 				s.Height(24),
-				s.Padding(0, 9),
-				s.Radius(6),
+				s.Padding(0, 10),
+				s.Radius(999),
 				s.Gap(5),
 				centerBoth,
 				s.NoShrink(true),
@@ -818,10 +879,15 @@ func renderComposeMarkdownToolbar(m *MailModel, hasQuote, hasAttachments *myui.M
 					}
 					return colBorder
 				}),
-				s.Hover(s.Background(colNavHover)),
-				s.Pressed(s.Scale(0.96)),
-				myui.Animate(trTactile),
-			).Tooltip("切换是否在正文下方附带原邮件内容").OnClick(func() {
+				s.Hover(
+					s.Background(colExpandPillBg),
+					s.BorderColor(colExpandPillBorder),
+					s.Y(-0.5),
+					s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}),
+				),
+				s.Pressed(s.Scale(0.94), s.Y(0.5)),
+				myui.Animate(trExpandBtn),
+			).OnClick(func() {
 				m.composeIncludeQuote.Set(!m.composeIncludeQuote.Peek())
 			}).Children(func() {
 				myui.Text(func() string {
@@ -1232,7 +1298,7 @@ func renderManageAccountsDialog(m *MailModel) {
 					})
 				})
 
-				// 底部标准 macOS `+` / `-` 工具栏
+				// 底部可展开胶囊 `+` / `-` 工具栏
 				myui.Row().Style(
 					s.Width(s.Fill),
 					s.Height(44),
@@ -1240,35 +1306,31 @@ func renderManageAccountsDialog(m *MailModel) {
 					s.BorderWidth(1, 0, 0, 0),
 					s.BorderColor(colBorderSubtle),
 					s.Align(s.Center),
-					s.Gap(6),
 				).Children(func() {
-					myui.Row().Style(
-						styleSecondaryBtn,
-						s.Width(30), s.Height(28), s.Radius(7), centerBoth, s.Cursor(s.CursorPointer),
-					).Tooltip("添加邮箱").OnClick(func() {
-						m.StartAddAccount(mail.ProviderGmail)
-					}).Children(func() {
-						myui.Icon(icoPlus).Style(s.Width(14), s.Height(14), s.TextColor(colTextPrimary))
-					})
-
 					canDelete := myui.NewMemo(func() bool {
 						return !m.isDemoMode.Get() && m.manageSelectedID.Get() != ""
 					})
-					myui.Row().Style(
-						styleSecondaryBtn,
-						s.Width(30), s.Height(28), s.Radius(7), centerBoth, s.Cursor(s.CursorPointer),
-						s.Opacity(func() float32 {
-							if canDelete.Get() {
-								return 1
-							}
-							return 0.45
-						}),
-					).Tooltip("移除选中邮箱").OnClick(func() {
-						if id := m.manageSelectedID.Peek(); id != "" && !m.isDemoMode.Peek() {
-							m.RemoveAccount(id)
-						}
-					}).Children(func() {
-						myui.Icon(icoMinus).Style(s.Width(14), s.Height(14), s.TextColor(colTextPrimary))
+					renderArcExpandingButtonGroup(nil, nil, []ArcExpandingAction{
+						{
+							ID:    "acct-add",
+							Icon:  icoPlus,
+							Label: "添加邮箱",
+							OnClick: func() {
+								m.StartAddAccount(mail.ProviderGmail)
+							},
+						},
+						{
+							ID:         "acct-remove",
+							Icon:       icoMinus,
+							Label:      "移除",
+							Danger:     true,
+							DisabledFn: func() bool { return !canDelete.Get() },
+							OnClick: func() {
+								if id := m.manageSelectedID.Peek(); id != "" && !m.isDemoMode.Peek() {
+									m.RemoveAccount(id)
+								}
+							},
+						},
 					})
 				})
 			})

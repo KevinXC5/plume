@@ -332,50 +332,79 @@ func buildTrayPopoverView(state *myui.Signal[trayPopoverSnapshot], actions trayP
 
 				// 右侧快捷工具组：同步 + 写邮件
 				myui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
-					myui.Row().Style(
-						s.Width(28),
-						s.Height(28),
-						s.Radius(7),
-						centerBoth,
-						s.Cursor(s.CursorPointer),
-						s.Background(colTrayPopBtnBg),
-						s.BorderWidth(1),
-						s.BorderColor(colTrayPopBtnBorder),
-						s.Hover(s.Background(colTrayPopBtnHover)),
-						s.Pressed(s.Scale(0.93)),
-						s.Opacity(func() float32 {
+					traySyncAngle := myui.NewSignal(float32(0))
+					renderArcStandaloneExpandingPill(ArcExpandingAction{
+						ID:    "tray-sync",
+						Icon:  icoRefresh,
+						Label: "同步",
+						IconColorFn: func() s.Color {
 							if syncing.Get() {
-								return 0.52
+								return colAccentIndigo
 							}
-							return 1
-						}),
-						myui.Animate(trTactile),
-					).Tooltip("立即同步").OnClick(func() {
-						if syncing.Peek() || actions.OnSyncNow == nil {
-							return
-						}
-						actions.OnSyncNow()
-					}).Children(func() {
-						myui.Icon(icoRefresh).Style(s.Width(13), s.Height(13), s.TextColor(colTextSecondary))
-					})
+							return colTextSecondary
+						},
+						IconRotateFn: traySyncAngle.Get,
+						DisabledFn:   syncing.Get,
+						OnClick: func() {
+							if syncing.Peek() || actions.OnSyncNow == nil {
+								return
+							}
+							traySyncAngle.Set(traySyncAngle.Peek() + 360)
+							actions.OnSyncNow()
+						},
+					}, 28, true)
 
-					myui.Row().Style(
+					trayComposeHovered := myui.NewSignal(false)
+					myui.Row().Label("写邮件").Style(
 						s.Height(28),
 						s.Padding(0, 10, 0, 9),
-						s.Radius(7),
+						s.Radius(999),
 						s.Gap(5),
 						centerBoth,
+						s.NoShrink(true),
 						s.Cursor(s.CursorPointer),
-						s.Background(colArcPrimaryBg),
-						s.Hover(s.Background(colArcPrimaryHover)),
-						s.Pressed(s.Scale(0.95)),
-						myui.Animate(trTactile),
-					).Tooltip("写邮件").OnClick(func() {
+						s.Background(func() s.Color {
+							if trayComposeHovered.Get() {
+								return colArcPrimaryHover
+							}
+							return colArcPrimaryBg
+						}),
+						s.BorderWidth(1),
+						s.BorderColor(colArcPrimaryBorder),
+						s.Shadow(func() s.BoxShadow {
+							if trayComposeHovered.Get() {
+								return s.BoxShadow{X: 0, Y: 3, Blur: 10, Color: colPopShadow}
+							}
+							return s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}
+						}),
+						s.Hover(s.Scale(1.035), s.Y(-0.5)),
+						s.Pressed(s.Scale(0.93), s.Y(0.5)),
+						myui.Animate(trExpandBtn),
+					).OnHover(func(in bool) {
+						trayComposeHovered.Set(in)
+					}).OnClick(func() {
 						if actions.OnOpenCompose != nil {
 							actions.OnOpenCompose()
 						}
 					}).Children(func() {
-						myui.Icon(icoCompose).Style(s.Width(12.5), s.Height(12.5), s.TextColor(colArcPrimaryFg))
+						myui.Icon(icoCompose).Style(
+							s.Width(12.5),
+							s.Height(12.5),
+							s.TextColor(colArcPrimaryFg),
+							s.Rotate(func() float32 {
+								if trayComposeHovered.Get() {
+									return -8
+								}
+								return 0
+							}),
+							s.Scale(func() float32 {
+								if trayComposeHovered.Get() {
+									return 1.08
+								}
+								return 1
+							}),
+							myui.Animate(trExpandBtn),
+						)
 						myui.Text("写邮件").Style(
 							s.FontSize(12),
 							s.FontWeight(s.Medium),
@@ -653,24 +682,16 @@ func renderTrayPreviewRow(item trayUnreadPreview, actions trayPopoverActions) {
 			})
 		})
 
-		// 右侧独立一键标已读按钮，与主体互为兄弟节点避免点击冒泡
-		myui.Row().Style(
-			s.Width(24),
-			s.Height(24),
-			s.Radius(6),
-			s.NoShrink(true),
-			centerBoth,
-			s.Cursor(s.CursorPointer),
-			s.Background(s.Transparent),
-			s.Hover(s.Background(colTrayPopBtnHover)),
-			s.Pressed(s.Scale(0.90)),
-			myui.Animate(trTactile),
-		).Tooltip("标为已读").OnClick(func() {
-			if actions.OnMarkRead != nil {
-				actions.OnMarkRead(msgID)
-			}
-		}).Children(func() {
-			myui.Icon(icoCheck).Style(s.Width(13), s.Height(13), s.TextColor(colTextMuted))
-		})
+		// 右侧独立一键标已读可展开胶囊按钮，与主体互为兄弟节点避免点击冒泡
+		renderArcStandaloneExpandingPill(ArcExpandingAction{
+			ID:    "tray-read-" + msgID,
+			Icon:  icoCheck,
+			Label: "已读",
+			OnClick: func() {
+				if actions.OnMarkRead != nil {
+					actions.OnMarkRead(msgID)
+				}
+			},
+		}, 24, false)
 	})
 }

@@ -319,38 +319,32 @@ func renderSidebar(m *MailModel) {
 				renderSidebarQuickItem(m, ViewArchive, "归档", icoArchive, colTextSecondary, nil, false)
 				renderSidebarQuickItem(m, ViewTrash, "已删除", icoTrash, colTextSecondary, nil, false)
 
-				// 邮箱分组标题 + 极简纯图标操作（+ 添加邮箱 / 滑块 管理账号）
+				// 邮箱分组标题 + 紧凑可展开胶囊操作（+ 添加 / 滑块 管理）
 				myui.Row().Style(
 					s.Width(s.Fill),
-					s.Padding(14, 6, 6, 8),
+					s.Padding(14, 4, 6, 8),
 					s.Align(s.Center),
 					s.Justify(s.SpaceBetween),
 				).Children(func() {
 					myui.Text("邮箱").Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(colTextMuted))
-					myui.Row().Style(s.Align(s.Center), s.Gap(2)).Children(func() {
-						myui.Row().Style(
-							s.Width(22), s.Height(22), s.Radius(6), centerBoth,
-							s.Cursor(s.CursorPointer),
-							s.Hover(s.Background(colNavHover)),
-							s.Pressed(s.Scale(0.92)),
-							myui.Animate(trTactile),
-						).Tooltip("添加邮箱账号").OnClick(func() {
-							m.StartAddAccount(mail.ProviderGmail)
-							m.manageAccountsOpen.Set(true)
-						}).Children(func() {
-							myui.Icon(icoPlus).Style(s.Width(12.5), s.Height(12.5), s.TextColor(colTextSecondary))
-						})
-						myui.Row().Style(
-							s.Width(22), s.Height(22), s.Radius(6), centerBoth,
-							s.Cursor(s.CursorPointer),
-							s.Hover(s.Background(colNavHover)),
-							s.Pressed(s.Scale(0.92)),
-							myui.Animate(trTactile),
-						).Tooltip("管理邮箱账号").OnClick(func() {
-							m.OpenManageAccounts()
-						}).Children(func() {
-							myui.Icon(icoSliders).Style(s.Width(12), s.Height(12), s.TextColor(colTextSecondary))
-						})
+					renderArcCompactExpandingButtonGroup(nil, nil, []ArcExpandingAction{
+						{
+							ID:    "add-account",
+							Icon:  icoPlus,
+							Label: "添加",
+							OnClick: func() {
+								m.StartAddAccount(mail.ProviderGmail)
+								m.manageAccountsOpen.Set(true)
+							},
+						},
+						{
+							ID:    "manage-account",
+							Icon:  icoSliders,
+							Label: "管理",
+							OnClick: func() {
+								m.OpenManageAccounts()
+							},
+						},
 					})
 				})
 
@@ -399,10 +393,11 @@ func renderSidebar(m *MailModel) {
 			})
 		})
 
-		// 左栏底部极简「设置」入口（有新版本可用或已就绪时右侧点亮克制提示圆点）
+		// 左栏底部极简「设置」胶囊入口（悬停浮雕胶囊+齿轮微旋 45°，有新版本可用或已就绪时右侧点亮克制提示圆点）
 		hasUpdateBadge := myui.NewMemo(func() bool {
 			return m.updateInstalledSig.Get() || m.updateDownloadingSig.Get() || m.updateAvailableSig.Get() != ""
 		})
+		settingsHovered := myui.NewSignal(false)
 		myui.Row().Style(
 			s.Width(s.Fill),
 			s.Height(42),
@@ -413,22 +408,68 @@ func renderSidebar(m *MailModel) {
 			s.Justify(s.SpaceBetween),
 		).Children(func() {
 			myui.Row().Style(
-				s.Padding(6, 8),
-				s.Radius(8),
+				s.Height(28),
+				s.Padding(0, 10),
+				s.Radius(999),
 				s.Gap(6),
 				s.Align(s.Center),
 				s.Cursor(s.CursorPointer),
-				s.Hover(s.Background(colNavHover)),
-				s.Pressed(s.Scale(0.96)),
-				myui.Animate(trTactile),
-			).OnClick(func() {
+				s.Background(func() s.Color {
+					if settingsHovered.Get() {
+						return colExpandPillBg
+					}
+					return s.Transparent
+				}),
+				s.BorderWidth(1),
+				s.BorderColor(func() s.Color {
+					if settingsHovered.Get() {
+						return colExpandPillBorder
+					}
+					return s.Transparent
+				}),
+				s.Shadow(func() s.BoxShadow {
+					if settingsHovered.Get() {
+						return s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}
+					}
+					return s.BoxShadow{}
+				}),
+				s.Hover(s.Scale(1.02)),
+				s.Pressed(s.Scale(0.94)),
+				myui.Animate(trExpandBtn),
+			).OnHover(func(in bool) {
+				settingsHovered.Set(in)
+			}).OnClick(func() {
 				if hasUpdateBadge.Peek() {
 					m.settingsTab.Set("about")
 				}
 				m.settingsOpen.Set(true)
 			}).Children(func() {
-				myui.Icon(icoSettings).Style(s.Width(14), s.Height(14), s.TextColor(colTextSecondary))
-				myui.Text("设置").Style(s.FontSize(12.5), s.TextColor(colTextSecondary))
+				myui.Icon(icoSettings).Style(
+					s.Width(14),
+					s.Height(14),
+					s.TextColor(func() s.Color {
+						if settingsHovered.Get() {
+							return colTextPrimary
+						}
+						return colTextSecondary
+					}),
+					s.Rotate(func() float32 {
+						if settingsHovered.Get() {
+							return 45
+						}
+						return 0
+					}),
+					myui.Animate(trExpandBtn),
+				)
+				myui.Text("设置").Style(
+					s.FontSize(12.5),
+					s.TextColor(func() s.Color {
+						if settingsHovered.Get() {
+							return colTextPrimary
+						}
+						return colTextSecondary
+					}),
+				)
 				myui.Show(hasUpdateBadge, func() {
 					myui.Box().Style(
 						s.Width(7), s.Height(7), s.Radius(4),

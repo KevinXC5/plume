@@ -73,19 +73,41 @@ func renderReaderPane(m *MailModel) {
 									myui.Text("欢迎使用 Plume").Style(s.FontSize(20), s.FontWeight(s.Bold), s.TextColor(colTextPrimary))
 									myui.Text("轻盈如羽，信达瞬息 · 添加你的邮箱账号立即开始收发邮件").Style(s.FontSize(13), s.TextColor(colTextMuted))
 								})
+								welcomeAddHovered := myui.NewSignal(false)
 								myui.Row().Style(
 									s.Height(36), s.Padding(0, 20), s.Radius(999), centerBoth, s.Gap(7),
 									s.Cursor(s.CursorPointer),
-									s.Background(colArcPrimaryBg),
+									s.Background(func() s.Color {
+										if welcomeAddHovered.Get() {
+											return colArcPrimaryHover
+										}
+										return colArcPrimaryBg
+									}),
 									s.BorderWidth(1), s.BorderColor(colArcPrimaryBorder),
-									s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 8, Color: colSecBtnShadow}),
-									s.Hover(s.Background(colArcPrimaryHover)),
-									s.Pressed(s.Scale(0.97)),
-									myui.Animate(trTactile),
-								).OnClick(func() {
+									s.Shadow(func() s.BoxShadow {
+										if welcomeAddHovered.Get() {
+											return s.BoxShadow{X: 0, Y: 4, Blur: 12, Color: colPopShadow}
+										}
+										return s.BoxShadow{X: 0, Y: 2, Blur: 8, Color: colSecBtnShadow}
+									}),
+									s.Hover(s.Scale(1.035), s.Y(-0.5)),
+									s.Pressed(s.Scale(0.93), s.Y(0.5)),
+									myui.Animate(trExpandBtn),
+								).OnHover(func(in bool) {
+									welcomeAddHovered.Set(in)
+								}).OnClick(func() {
 									m.OpenManageAccounts()
 								}).Children(func() {
-									myui.Icon(icoPlus).Style(s.Width(14), s.Height(14), s.TextColor(colArcPrimaryFg))
+									myui.Icon(icoPlus).Style(
+										s.Width(14), s.Height(14), s.TextColor(colArcPrimaryFg),
+										s.Rotate(func() float32 {
+											if welcomeAddHovered.Get() {
+												return 90
+											}
+											return 0
+										}),
+										myui.Animate(trExpandBtn),
+									)
 									myui.Text("添加第一个邮箱").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colArcPrimaryFg))
 								})
 							})
@@ -437,24 +459,26 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 
 			myui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 				myui.Text(timeFull).Style(s.FontSize(12), s.TextColor(colTextMuted))
-				myui.Row().Style(
-					s.Width(24), s.Height(24), s.Radius(6), centerBoth,
-					s.Cursor(s.CursorPointer),
-					s.Hover(s.Background(colSubtleBg)), myui.Animate(trTactile),
-				).OnClick(func() {
-					m.metaExpanded.Set(!m.metaExpanded.Peek())
-				}).Children(func() {
-					myui.Icon(icoChevronDown).Style(
-						s.Width(13), s.Height(13), s.TextColor(colTextMuted),
-						s.Rotate(func() float32 {
-							if m.metaExpanded.Get() {
-								return 0
-							}
-							return -90
-						}),
-						myui.Animate(trTactile),
-					)
-				})
+				renderArcStandaloneExpandingPill(ArcExpandingAction{
+					ID:    "meta-toggle",
+					Icon:  icoChevronDown,
+					Label: "详情",
+					LabelFn: func() string {
+						if m.metaExpanded.Get() {
+							return "收起"
+						}
+						return "详情"
+					},
+					IconRotateFn: func() float32 {
+						if m.metaExpanded.Get() {
+							return 0
+						}
+						return -90
+					},
+					OnClick: func() {
+						m.metaExpanded.Set(!m.metaExpanded.Peek())
+					},
+				}, 24, false)
 			})
 		})
 
@@ -811,43 +835,42 @@ func renderGroupedAccordionItem(m *MailModel, initial mail.Message) {
 				})
 
 				myui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
-					myui.Row().Style(
-						s.Width(24), s.Height(24), s.Radius(6), centerBoth,
-						s.Cursor(s.CursorPointer),
-						s.Hover(s.Background(colSubtleBg)), myui.Animate(trTactile),
-					).Tooltip("标星").OnClick(func() {
-						m.ToggleStar(msgID)
-					}).Children(func() {
-						myui.Icon(func() *myui.SVG {
+					renderArcStandaloneExpandingPill(ArcExpandingAction{
+						ID:    "group-star-" + msgID,
+						Label: "标星",
+						LabelFn: func() string {
+							if isStarred.Get() {
+								return "取消红旗"
+							}
+							return "标星"
+						},
+						IconFn: func() *myui.SVG {
 							if isStarred.Get() {
 								return icoStarFilled
 							}
 							return icoStar
-						}).Style(
-							s.Width(13), s.Height(13),
-							s.TextColor(func() s.Color {
-								if isStarred.Get() {
-									return colAccentAmber
-								}
-								return colTextMuted
-							}),
-						)
-					})
+						},
+						IconColorFn: func() s.Color {
+							if isStarred.Get() {
+								return colAccentAmber
+							}
+							return colTextMuted
+						},
+						OnClick: func() {
+							m.ToggleStar(msgID)
+						},
+					}, 24, false)
 					myui.Text(timeLabel).Style(s.FontSize(12), s.TextColor(colTextMuted), s.SingleLine(true))
-					myui.Row().
-						Label("收起邮件：" + msg.Subject).
-						Style(
-							s.Width(24), s.Height(24), s.Radius(6), centerBoth,
-							s.Cursor(s.CursorPointer),
-							s.Hover(s.Background(colSubtleBg)), myui.Animate(trTactile),
-						).Tooltip("收起").OnClick(func() {
-						m.SelectReaderMessage(msgID)
-					}).Children(func() {
-						myui.Icon(icoChevronDown).Style(
-							s.Width(13), s.Height(13), s.TextColor(colTextMuted),
-							s.Rotate(180),
-						)
-					})
+					renderArcStandaloneExpandingPill(ArcExpandingAction{
+						ID:           "group-collapse-" + msgID,
+						ElementLabel: "收起邮件：" + msg.Subject,
+						Icon:         icoChevronDown,
+						Label:        "收起",
+						IconRotateFn: func() float32 { return 180 },
+						OnClick: func() {
+							m.SelectReaderMessage(msgID)
+						},
+					}, 24, false)
 				})
 			})
 
@@ -985,29 +1008,24 @@ func renderAISummaryCard(m *MailModel, emailID string) {
 					myui.Icon(icoSparkles).Style(s.Width(14), s.Height(14), s.TextColor(colTextPrimary))
 					myui.Text("AI 智能摘要").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
 				})
-				myui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
-					myui.Show(canRegenerate, func() {
-						myui.Row().Style(
-							s.Width(22), s.Height(22), s.Radius(6), centerBoth,
-							s.Cursor(s.CursorPointer),
-							s.Hover(s.Background(colSubtleBg)),
-							s.Pressed(s.Scale(0.94)),
-							myui.Animate(trTactile),
-						).Tooltip("重新生成").OnClick(func() {
+				renderArcCompactExpandingButtonGroup(nil, nil, []ArcExpandingAction{
+					{
+						ID:        "ai-regen",
+						Icon:      icoRefresh,
+						Label:     "重新生成",
+						VisibleFn: canRegenerate.Get,
+						OnClick: func() {
 							m.RegenerateAISummary()
-						}).Children(func() {
-							myui.Icon(icoRefresh).Style(s.Width(12), s.Height(12), s.TextColor(colTextMuted))
-						})
-					})
-					myui.Row().Style(
-						s.Width(22), s.Height(22), s.Radius(6), centerBoth,
-						s.Cursor(s.CursorPointer),
-						s.Hover(s.Background(colSubtleBg)), myui.Animate(trTactile),
-					).OnClick(func() {
-						m.aiSummaryOpen.Set(false)
-					}).Children(func() {
-						myui.Icon(icoClose).Style(s.Width(12), s.Height(12), s.TextColor(colTextMuted))
-					})
+						},
+					},
+					{
+						ID:    "ai-close",
+						Icon:  icoClose,
+						Label: "收起",
+						OnClick: func() {
+							m.aiSummaryOpen.Set(false)
+						},
+					},
 				})
 			})
 
@@ -1222,14 +1240,22 @@ func renderAttachmentCard(m *MailModel, email mail.Message, att mail.Attachment)
 				myui.Show(showActions, func() {
 					myui.Row().Style(s.Align(s.Center), s.Gap(3), s.NoShrink(true)).Children(func() {
 						myui.Row().Style(
-							s.Height(18),
-							s.Padding(0, 5),
-							s.Radius(4),
+							s.Height(19),
+							s.Padding(0, 6),
+							s.Radius(999),
 							centerBoth,
 							s.Cursor(s.CursorPointer),
 							s.Background(s.Transparent),
-							s.Hover(s.Background(colNavHover)),
-						).Tooltip("复制文件").OnClick(func() {
+							s.BorderWidth(1),
+							s.BorderColor(s.Transparent),
+							s.Hover(
+								s.Background(colExpandPillBg),
+								s.BorderColor(colExpandPillBorder),
+								s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}),
+							),
+							s.Pressed(s.Scale(0.92)),
+							myui.Animate(trExpandBtn),
+						).OnClick(func() {
 							m.CopyAttachment(email, att)
 						}).Children(func() {
 							myui.Text("复制").Style(
@@ -1240,14 +1266,22 @@ func renderAttachmentCard(m *MailModel, email mail.Message, att mail.Attachment)
 							)
 						})
 						myui.Row().Style(
-							s.Height(18),
-							s.Padding(0, 5),
-							s.Radius(4),
+							s.Height(19),
+							s.Padding(0, 6),
+							s.Radius(999),
 							centerBoth,
 							s.Cursor(s.CursorPointer),
 							s.Background(s.Transparent),
-							s.Hover(s.Background(colNavHover)),
-						).Tooltip("选择位置保存").OnClick(func() {
+							s.BorderWidth(1),
+							s.BorderColor(s.Transparent),
+							s.Hover(
+								s.Background(colExpandPillBg),
+								s.BorderColor(colExpandPillBorder),
+								s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}),
+							),
+							s.Pressed(s.Scale(0.92)),
+							myui.Animate(trExpandBtn),
+						).OnClick(func() {
 							m.SaveAttachmentAs(email, att)
 						}).Children(func() {
 							myui.Text("保存").Style(
@@ -1258,19 +1292,32 @@ func renderAttachmentCard(m *MailModel, email mail.Message, att mail.Attachment)
 							)
 						})
 						myui.Row().Style(
-							s.Width(18),
-							s.Height(18),
-							s.Radius(4),
+							s.Width(19),
+							s.Height(19),
+							s.Radius(999),
 							centerBoth,
 							s.Cursor(s.CursorPointer),
 							s.Background(func() s.Color {
 								if menuActive.Get() {
-									return colNavHover
+									return colExpandPillBg
 								}
 								return s.Transparent
 							}),
-							s.Hover(s.Background(colNavHover)),
-						).Tooltip("更多操作").OnPointer(func(ev myui.PointerEvent) {
+							s.BorderWidth(1),
+							s.BorderColor(func() s.Color {
+								if menuActive.Get() {
+									return colExpandPillBorder
+								}
+								return s.Transparent
+							}),
+							s.Hover(
+								s.Background(colExpandPillBg),
+								s.BorderColor(colExpandPillBorder),
+								s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}),
+							),
+							s.Pressed(s.Scale(0.92)),
+							myui.Animate(trExpandBtn),
+						).OnPointer(func(ev myui.PointerEvent) {
 							if ev.Kind == myui.PointerPress && ev.Button == 0 {
 								openAttachmentContextMenu(m.attachContextMenu, ev.Window.X, ev.Window.Y+12, email, att)
 							}

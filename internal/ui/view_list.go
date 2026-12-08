@@ -360,40 +360,44 @@ func renderEmailListPane(m *MailModel) {
 							return "已选 " + strconv.Itoa(total) + " 封"
 						}).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary), s.NoShrink(true))
 
-						myui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
-							renderMultiSelIconBtn := func(icon *myui.SVG, tip string, danger bool, onClick func()) {
-								icColor := colTextSecondary
-								hoverBg := colNavHover
-								if danger {
-									icColor = colAccentRed
-									hoverBg = colDangerSoft
-								}
-								myui.Row().Style(
-									s.Width(26), s.Height(26), s.Radius(6), centerBoth,
-									s.Cursor(s.CursorPointer),
-									s.Hover(s.Background(hoverBg)),
-									s.Pressed(s.Scale(0.94)),
-									myui.Animate(trTactile),
-								).Tooltip(tip).OnClick(onClick).Children(func() {
-									myui.Icon(icon).Style(s.Width(13.5), s.Height(13.5), s.TextColor(icColor))
-								})
-							}
-							renderMultiSelIconBtn(icoCheckDouble, "标为已读", false, func() {
-								m.SetMessagesRead(m.SelectedBatchMessages(), true)
-							})
-							renderMultiSelIconBtn(icoArchive, "归档所选", false, func() {
-								if batch := m.SelectedBatchMessages(); len(batch) > 0 {
-									m.ArchiveMessages(batch[0])
-								}
-							})
-							renderMultiSelIconBtn(icoTrash, "移至废纸篓", true, func() {
-								if batch := m.SelectedBatchMessages(); len(batch) > 0 {
-									m.DeleteMessages(batch[0])
-								}
-							})
-							renderMultiSelIconBtn(icoClose, "取消多选", false, func() {
-								m.ClearMultiSelection()
-							})
+						renderArcCompactExpandingButtonGroup(nil, nil, []ArcExpandingAction{
+							{
+								ID:    "batch-read",
+								Icon:  icoCheckDouble,
+								Label: "已读",
+								OnClick: func() {
+									m.SetMessagesRead(m.SelectedBatchMessages(), true)
+								},
+							},
+							{
+								ID:    "batch-archive",
+								Icon:  icoArchive,
+								Label: "归档",
+								OnClick: func() {
+									if batch := m.SelectedBatchMessages(); len(batch) > 0 {
+										m.ArchiveMessages(batch[0])
+									}
+								},
+							},
+							{
+								ID:     "batch-delete",
+								Icon:   icoTrash,
+								Label:  "删除",
+								Danger: true,
+								OnClick: func() {
+									if batch := m.SelectedBatchMessages(); len(batch) > 0 {
+										m.DeleteMessages(batch[0])
+									}
+								},
+							},
+							{
+								ID:    "batch-cancel",
+								Icon:  icoClose,
+								Label: "取消",
+								OnClick: func() {
+									m.ClearMultiSelection()
+								},
+							},
 						})
 					})
 				})
