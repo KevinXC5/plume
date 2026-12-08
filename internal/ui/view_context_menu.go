@@ -334,12 +334,7 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 							}
 							return icoFlag
 						},
-						func() s.Color {
-							if isStarred.Get() {
-								return colAccentAmber
-							}
-							return colTextSecondary
-						},
+						nil,
 						func() string {
 							if isStarred.Get() {
 								return "取消红旗"
@@ -351,7 +346,7 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 							invoke(actions.OnToggleStar)
 						},
 					)
-					renderMailContextMenuItem(icoSparkles, colAccentIndigo, "AI 智能摘要", false, closeSubmenu, func() {
+					renderMailContextMenuItem(icoSparkles, colTextSecondary, "AI 智能摘要", false, closeSubmenu, func() {
 						invoke(actions.OnAISummary)
 					})
 
@@ -439,7 +434,7 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 						renderMailContextMenuItem(icoTag, colTextSecondary, "推广邮件", false, nil, func() {
 							invoke(actions.OnMarkPromotion)
 						})
-						renderMailContextMenuItem(icoBug, colAccentAmber, "垃圾邮件", false, nil, func() {
+						renderMailContextMenuItem(icoBug, colTextSecondary, "垃圾邮件", false, nil, func() {
 							invoke(actions.OnMarkSpam)
 						})
 					})
