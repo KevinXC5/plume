@@ -38,7 +38,23 @@ const (
 	defaultSyncLimitValue = 50
 	minSyncLimitValue     = 10
 	maxSyncLimitValue     = 500
+	pendingReadMaxRetries = 5
+	pendingReadRetryTTL   = 15 * time.Minute
 )
+
+// pendingReadOp 记录本地已乐观提交但远端尚未确认（或刚确认）的已读/未读状态，
+// 用于防止并发后台同步用旧快照回滚未读圆点，并在远端标记失败时于下次同步前自动补发。
+type pendingReadOp struct {
+	accountID string
+	remoteID  string
+	read      bool
+	seq       uint64
+	updatedAt time.Time
+	syncedAt  time.Time
+	inFlight  bool
+	failed    bool
+	retries   int
+}
 
 // FolderPageState 记录单个账号某文件夹的远端邮件总数与历史分页游标状态。
 type FolderPageState struct {
@@ -75,6 +91,8 @@ type Engine struct {
 	fullBodyInFlight map[string]bool            // messageID -> 正在补拉完整正文去重
 	defaultSyncLimit int                        // 默认单次同步封数（10~500，默认 50）
 	folderPages      map[string]FolderPageState // "accountID\x00folderID" -> 远端历史分页状态
+	pendingRead      map[string]pendingReadOp   // "accountID\x00remoteID" -> 待同步/刚同步的已读状态保护
+	pendingReadSeq   uint64                     // 已读状态操作单调递增序号，防止旧请求覆盖新操作
 
 	// 独立推送管理锁（绝不与 mu 嵌套加锁，杜绝死锁并支持动态增删账号启停 IDLE）
 	pushMu            sync.Mutex
@@ -108,6 +126,7 @@ func NewEngine(st *store.Store) (*Engine, error) {
 		fullBodyInFlight:  map[string]bool{},
 		defaultSyncLimit:  syncLimit,
 		folderPages:       map[string]FolderPageState{},
+		pendingRead:       map[string]pendingReadOp{},
 		pushWatchers:      map[string]pushWatcherEntry{},
 		notifiedRemoteIDs: map[string]map[string]struct{}{},
 	}
@@ -587,6 +606,11 @@ func (e *Engine) RemoveAccount(accountID string) error {
 			delete(e.folderPages, k)
 		}
 	}
+	for k := range e.pendingRead {
+		if strings.HasPrefix(k, prefix) {
+			delete(e.pendingRead, k)
+		}
+	}
 	oldProv := e.providers[accountID]
 	delete(e.providers, accountID)
 	err := e.saveAccountsLocked()
@@ -833,6 +857,12 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 		return nil, err
 	}
 
+	// 常规同步拉取远端列表前，先补发该账号之前失败待重试的已读/未读标记，避免远端旧状态回滚本地蓝点
+	if opts.Query == "" {
+		e.flushFailedPendingReads(ctx, accountID, prov)
+	}
+	syncStartedAt := time.Now()
+
 	// 仅针对收件箱常规最新同步检测新到达未读邮件，且必须在流式 OnBatch 写入缓存前抓取基线快照，
 	// 避免定时同步/手动刷新提前把新邮件写入本地缓存后吞掉提醒。
 	trackNewMail := opts.Query == "" && opts.BeforeSeq == 0 && strings.EqualFold(targetBox, "INBOX")
@@ -857,6 +887,7 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 			if len(batch) > 0 {
 				e.mu.Lock()
 				resolved = e.preserveExistingFullBodiesLocked(accountID, batch)
+				e.applyPendingReadOverridesLocked(accountID, syncStartedAt, resolved, false)
 				e.mu.Unlock()
 				if e.db != nil {
 					if err := e.db.UpsertMessages(resolved); err != nil {
@@ -864,6 +895,7 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 					}
 				}
 				e.mu.Lock()
+				e.applyPendingReadOverridesLocked(accountID, syncStartedAt, resolved, false)
 				e.messages[accountID] = mergeFolderMessages(e.messages[accountID], resolved)
 				e.mu.Unlock()
 			}
@@ -881,9 +913,11 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 		e.recordAccountError(accountID, err.Error())
 		return nil, err
 	}
+	folderUnreadDelta := map[string]int{}
 	if syncOpts.Query == "" && len(res.Messages) > 0 {
 		e.mu.Lock()
 		resolvedRes := e.preserveExistingFullBodiesLocked(accountID, res.Messages)
+		mergeFolderUnreadDelta(folderUnreadDelta, e.applyPendingReadOverridesLocked(accountID, syncStartedAt, resolvedRes, false))
 		e.mu.Unlock()
 		if e.db != nil {
 			if err := e.db.UpsertMessages(resolvedRes); err != nil {
@@ -899,9 +933,18 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 		deleteIDs     []string
 	)
 	e.mu.Lock()
+	if syncOpts.Query == "" && len(res.Messages) > 0 {
+		prunePending := syncOpts.BeforeSeq == 0
+		mergeFolderUnreadDelta(folderUnreadDelta, e.applyPendingReadOverridesLocked(accountID, syncStartedAt, res.Messages, prunePending))
+	} else if syncOpts.Query == "" && syncOpts.BeforeSeq == 0 {
+		e.pruneCompletedPendingReadsLocked(accountID, syncStartedAt)
+	}
 	if len(res.Folders) > 0 {
-		e.folders[accountID] = res.Folders
-		foldersToSave = append([]Folder(nil), res.Folders...)
+		adjustedFolders := append([]Folder(nil), res.Folders...)
+		applyFolderUnreadDelta(adjustedFolders, folderUnreadDelta)
+		res.Folders = adjustedFolders
+		e.folders[accountID] = adjustedFolders
+		foldersToSave = append([]Folder(nil), adjustedFolders...)
 		updateFolders = true
 	}
 	if syncOpts.Query == "" {
@@ -1326,13 +1369,193 @@ func mergeMessages(existing, incoming []Message) []Message {
 	return mergeFolderMessages(existing, incoming)
 }
 
-// SetReadLocal 立即同步更新引擎内存与本地缓存中的已读状态及对应目录未读计数，
-// 防止在远端 IMAP 标记完成前被补拉正文或后台同步回滚为未读。
-func (e *Engine) SetReadLocal(accountID, remoteID string, read bool) {
-	if accountID == "" || remoteID == "" {
+func pendingReadKey(accountID, remoteID string) string {
+	return accountID + "\x00" + remoteID
+}
+
+func mergeFolderUnreadDelta(dst, src map[string]int) {
+	for folderID, delta := range src {
+		if delta == 0 {
+			continue
+		}
+		dst[folderID] += delta
+	}
+}
+
+func applyFolderUnreadDelta(folders []Folder, deltas map[string]int) {
+	if len(deltas) == 0 {
 		return
 	}
+	for i := range folders {
+		if d := deltas[folders[i].ID]; d != 0 {
+			folders[i].Unread += d
+			if folders[i].Unread < 0 {
+				folders[i].Unread = 0
+			}
+		}
+	}
+}
+
+// applyPendingReadOverridesLocked 在后台同步快照落库前，保护尚未完成、待重试或晚于本次同步开始才落盘的已读状态，
+// 防止正在进行的后台同步用拉取开始前的旧 Flags 回滚蓝点，并返回各目录未读计数修正差值。
+func (e *Engine) applyPendingReadOverridesLocked(accountID string, syncStartedAt time.Time, msgs []Message, prune bool) map[string]int {
+	if len(e.pendingRead) == 0 {
+		return nil
+	}
+	var deltas map[string]int
+	now := time.Now()
+	for i := range msgs {
+		key := pendingReadKey(accountID, msgs[i].RemoteID)
+		op, ok := e.pendingRead[key]
+		if !ok {
+			continue
+		}
+		if now.Sub(op.updatedAt) > pendingReadRetryTTL {
+			if prune {
+				delete(e.pendingRead, key)
+			}
+			continue
+		}
+		// 仅当操作在途、失败待重试，或本次同步是在远端确认完成之前发起的，才强制保留本地状态
+		shouldProtect := op.inFlight || op.failed || op.syncedAt.IsZero() || !syncStartedAt.After(op.syncedAt)
+		if shouldProtect {
+			wantUnread := !op.read
+			if msgs[i].Unread != wantUnread {
+				delta := -1
+				if wantUnread {
+					delta = 1
+				}
+				msgs[i].Unread = wantUnread
+				if deltas == nil {
+					deltas = make(map[string]int)
+				}
+				for _, fid := range msgs[i].FolderIDs {
+					deltas[fid] += delta
+				}
+			}
+		} else if prune {
+			delete(e.pendingRead, key)
+		}
+	}
+	if prune {
+		e.pruneCompletedPendingReadsLocked(accountID, syncStartedAt)
+	}
+	return deltas
+}
+
+func (e *Engine) pruneCompletedPendingReadsLocked(accountID string, syncStartedAt time.Time) {
+	now := time.Now()
+	for key, op := range e.pendingRead {
+		if op.accountID != accountID {
+			continue
+		}
+		if now.Sub(op.updatedAt) > pendingReadRetryTTL {
+			delete(e.pendingRead, key)
+			continue
+		}
+		if !op.inFlight && !op.failed && !op.syncedAt.IsZero() && syncStartedAt.After(op.syncedAt) {
+			delete(e.pendingRead, key)
+		}
+	}
+}
+
+func (e *Engine) finishPendingRead(accountID, remoteID string, seq uint64, succeeded bool) {
+	key := pendingReadKey(accountID, remoteID)
 	e.mu.Lock()
+	defer e.mu.Unlock()
+	cur, ok := e.pendingRead[key]
+	if !ok || cur.seq != seq {
+		return
+	}
+	cur.inFlight = false
+	if succeeded {
+		cur.failed = false
+		cur.syncedAt = time.Now()
+		e.pendingRead[key] = cur
+		return
+	}
+	cur.retries++
+	if cur.retries >= pendingReadMaxRetries {
+		delete(e.pendingRead, key)
+		return
+	}
+	cur.failed = true
+	e.pendingRead[key] = cur
+}
+
+func (e *Engine) flushFailedPendingReads(ctx context.Context, accountID string, prov Provider) {
+	now := time.Now()
+	var ops []pendingReadOp
+	e.mu.Lock()
+	for key, op := range e.pendingRead {
+		if op.accountID != accountID || !op.failed || op.inFlight {
+			continue
+		}
+		if now.Sub(op.updatedAt) > pendingReadRetryTTL || op.retries >= pendingReadMaxRetries {
+			delete(e.pendingRead, key)
+			continue
+		}
+		op.inFlight = true
+		op.failed = false
+		e.pendingRead[key] = op
+		ops = append(ops, op)
+	}
+	e.mu.Unlock()
+
+	if len(ops) == 0 {
+		return
+	}
+
+	for idx, op := range ops {
+		if ctx.Err() != nil {
+			// 外层同步已取消时，将剩余未补发的条目放回待重试队列且不消耗重试次数
+			e.mu.Lock()
+			for _, rem := range ops[idx:] {
+				key := pendingReadKey(rem.accountID, rem.remoteID)
+				if cur, ok := e.pendingRead[key]; ok && cur.seq == rem.seq {
+					cur.inFlight = false
+					cur.failed = true
+					e.pendingRead[key] = cur
+				}
+			}
+			e.mu.Unlock()
+			return
+		}
+		opCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err := prov.SetRead(opCtx, op.remoteID, op.read)
+		cancel()
+		if err != nil {
+			log.Printf("[mail] 同步前自动补发远端已读状态失败: %v", err)
+			e.finishPendingRead(op.accountID, op.remoteID, op.seq, false)
+			continue
+		}
+		e.finishPendingRead(op.accountID, op.remoteID, op.seq, true)
+	}
+}
+
+// SetReadLocal 立即同步更新引擎内存与本地缓存中的已读状态及对应目录未读计数，
+// 并登记待同步保护，防止在远端 IMAP 标记完成前被补拉正文或后台同步回滚为未读。
+func (e *Engine) SetReadLocal(accountID, remoteID string, read bool) {
+	e.setReadLocal(accountID, remoteID, read)
+}
+
+func (e *Engine) setReadLocal(accountID, remoteID string, read bool) uint64 {
+	if accountID == "" || remoteID == "" {
+		return 0
+	}
+	e.mu.Lock()
+	e.pendingReadSeq++
+	opSeq := e.pendingReadSeq
+	key := pendingReadKey(accountID, remoteID)
+	e.pendingRead[key] = pendingReadOp{
+		accountID: accountID,
+		remoteID:  remoteID,
+		read:      read,
+		seq:       opSeq,
+		updatedAt: time.Now(),
+		inFlight:  true,
+	}
+
 	list := e.messages[accountID]
 	changed := false
 	var affectedFolders []string
@@ -1356,7 +1579,7 @@ func (e *Engine) SetReadLocal(accountID, remoteID string, read bool) {
 	}
 	if !changed {
 		e.mu.Unlock()
-		return
+		return opSeq
 	}
 	e.messages[accountID] = next
 	var updatedFolders []Folder
@@ -1377,18 +1600,22 @@ func (e *Engine) SetReadLocal(accountID, remoteID string, read bool) {
 	if e.db != nil {
 		_ = e.db.UpdateReadState(accountID, remoteID, !read, updatedFolders)
 	}
+	return opSeq
 }
 
 func (e *Engine) SetRead(ctx context.Context, accountID, remoteID string, read bool) error {
-	// 先乐观落入引擎缓存，避免与并发补拉正文或后台同步产生竞态回滚
-	e.SetReadLocal(accountID, remoteID, read)
+	// 先乐观落入引擎缓存并登记在途保护，避免与并发补拉正文或后台同步产生竞态回滚
+	opSeq := e.setReadLocal(accountID, remoteID, read)
 	prov, _, err := e.providerFor(accountID)
 	if err != nil {
+		e.finishPendingRead(accountID, remoteID, opSeq, false)
 		return err
 	}
 	if err := prov.SetRead(ctx, remoteID, read); err != nil {
+		e.finishPendingRead(accountID, remoteID, opSeq, false)
 		return err
 	}
+	e.finishPendingRead(accountID, remoteID, opSeq, true)
 	return nil
 }
 
@@ -2049,6 +2276,7 @@ func (e *Engine) ClearLocalCache() {
 	}
 	e.lastFolderSync = map[string]time.Time{}
 	e.folderPages = map[string]FolderPageState{}
+	e.pendingRead = map[string]pendingReadOp{}
 	e.mu.Unlock()
 	if e.db != nil {
 		_ = e.db.ClearAll()

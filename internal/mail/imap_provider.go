@@ -42,11 +42,13 @@ type IMAPProvider struct {
 	account AccountConfig
 	secrets AccountSecrets
 
-	// 关闭控制与在途连接打断句柄（独立轻量锁，确保 Close() 永不等待 poolMu 阻塞主线程）
+	// 关闭控制与在途连接打断句柄（独立轻量锁，确保 Close() 永不等待 poolMu / quickMu 阻塞主线程）
 	closeMu      sync.Mutex
 	closed       bool
 	activeCancel context.CancelFunc
 	activeConn   deadlineCloser
+	quickCancel  context.CancelFunc
+	quickConn    deadlineCloser
 
 	// 账号级 IMAP 长连接复用池（受互斥锁保护，自动保活、断线重连与空闲回收）
 	poolMu         sync.Mutex
@@ -55,6 +57,9 @@ type IMAPProvider struct {
 	pooledLastUsed time.Time
 	cachedFolders  []Folder
 	foldersAt      time.Time
+
+	// 轻量优先写操作串行锁：当 poolMu 被长耗时同步占用时，允许标已读/红旗走独立短连接立即落远端，避免等锁超时
+	quickMu sync.Mutex
 }
 
 func NewIMAPProvider(account AccountConfig, secrets AccountSecrets) *IMAPProvider {
@@ -88,8 +93,12 @@ func (p *IMAPProvider) Close() {
 	p.closed = true
 	cancel := p.activeCancel
 	conn := p.activeConn
+	qCancel := p.quickCancel
+	qConn := p.quickConn
 	p.activeCancel = nil
 	p.activeConn = nil
+	p.quickCancel = nil
+	p.quickConn = nil
 	p.closeMu.Unlock()
 
 	if cancel != nil {
@@ -98,6 +107,13 @@ func (p *IMAPProvider) Close() {
 	if conn != nil {
 		_ = conn.SetDeadline(time.Unix(1, 0))
 		_ = conn.Close()
+	}
+	if qCancel != nil {
+		qCancel()
+	}
+	if qConn != nil {
+		_ = qConn.SetDeadline(time.Unix(1, 0))
+		_ = qConn.Close()
 	}
 	if p.poolMu.TryLock() {
 		p.resetConnLocked()
@@ -127,6 +143,25 @@ func (p *IMAPProvider) clearActiveConn(conn deadlineCloser) {
 	p.closeMu.Lock()
 	if p.activeConn == conn {
 		p.activeConn = nil
+	}
+	p.closeMu.Unlock()
+}
+
+func (p *IMAPProvider) registerQuickConn(conn deadlineCloser) bool {
+	p.closeMu.Lock()
+	if p.closed {
+		p.closeMu.Unlock()
+		return false
+	}
+	p.quickConn = conn
+	p.closeMu.Unlock()
+	return true
+}
+
+func (p *IMAPProvider) clearQuickConn(conn deadlineCloser) {
+	p.closeMu.Lock()
+	if p.quickConn == conn {
+		p.quickConn = nil
 	}
 	p.closeMu.Unlock()
 }
@@ -262,6 +297,9 @@ func (p *IMAPProvider) withPooledClient(ctx context.Context, fn func(c *imapclie
 	if p.isClosed() {
 		return context.Canceled
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	p.poolMu.Lock()
 	defer func() {
 		if p.isClosed() {
@@ -269,7 +307,97 @@ func (p *IMAPProvider) withPooledClient(ctx context.Context, fn func(c *imapclie
 		}
 		p.poolMu.Unlock()
 	}()
+	return p.runInPoolLocked(ctx, fn)
+}
 
+// withPriorityClient 供标记已读/红旗等高优先级轻量写操作使用：
+// - 连接池空闲时直接复用已有长连接（零额外连接开销）；
+// - 若连接池正被长达十余秒的后台同步占用，则通过独立串行短连接立即提交远端，彻底避免等锁耗尽超时。
+func (p *IMAPProvider) withPriorityClient(ctx context.Context, fn func(c *imapclient.Client) error) error {
+	if p.isClosed() {
+		return context.Canceled
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if p.poolMu.TryLock() {
+		defer func() {
+			if p.isClosed() {
+				p.resetConnLocked()
+			}
+			p.poolMu.Unlock()
+		}()
+		return p.runInPoolLocked(ctx, fn)
+	}
+
+	p.quickMu.Lock()
+	defer p.quickMu.Unlock()
+	if p.isClosed() {
+		return context.Canceled
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// 等候 quickMu 期间若后台同步已释放连接池，优先复用长连接
+	if p.poolMu.TryLock() {
+		defer func() {
+			if p.isClosed() {
+				p.resetConnLocked()
+			}
+			p.poolMu.Unlock()
+		}()
+		return p.runInPoolLocked(ctx, fn)
+	}
+
+	opCtx, opCancel := context.WithCancel(ctx)
+	p.closeMu.Lock()
+	if p.closed {
+		p.closeMu.Unlock()
+		opCancel()
+		return context.Canceled
+	}
+	p.quickCancel = opCancel
+	p.closeMu.Unlock()
+	defer func() {
+		p.closeMu.Lock()
+		p.quickCancel = nil
+		p.closeMu.Unlock()
+		opCancel()
+	}()
+
+	c, dc, err := p.dialFresh(opCtx)
+	if err != nil {
+		return err
+	}
+	if !p.registerQuickConn(dc) {
+		_ = c.Close()
+		return context.Canceled
+	}
+	defer func() {
+		p.clearQuickConn(dc)
+		_ = c.Close()
+	}()
+
+	applyConnDeadline(opCtx, dc, 20*time.Second)
+	stopAbort := context.AfterFunc(opCtx, func() {
+		if dc != nil {
+			_ = dc.SetDeadline(time.Unix(1, 0))
+			_ = dc.Close()
+		}
+	})
+	err = fn(c)
+	stopAbort()
+	if dc != nil && !p.isClosed() {
+		_ = dc.SetDeadline(time.Time{})
+	}
+	return err
+}
+
+func (p *IMAPProvider) runInPoolLocked(ctx context.Context, fn func(c *imapclient.Client) error) error {
+	// 等锁期间若调用方 ctx 已超时/取消，直接返回，避免用过期 deadline 破坏健康的复用长连接
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	opCtx, opCancel := context.WithCancel(ctx)
 	p.closeMu.Lock()
 	if p.closed {
@@ -1019,7 +1147,7 @@ func (p *IMAPProvider) storeFlag(ctx context.Context, remoteID string, flag imap
 	if err != nil {
 		return err
 	}
-	return p.withPooledClient(ctx, func(c *imapclient.Client) error {
+	return p.withPriorityClient(ctx, func(c *imapclient.Client) error {
 		if _, err := c.Select(box, nil).Wait(); err != nil {
 			return err
 		}

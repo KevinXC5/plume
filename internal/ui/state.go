@@ -2166,7 +2166,7 @@ func (m *MailModel) syncReadTargetsRemote(readTargets []mail.Message) {
 			if it.Provider == mail.ProviderDemo {
 				continue
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 			if err := m.engine.SetRead(ctx, it.AccountID, it.RemoteID, true); err != nil {
 				log.Printf("[mail] 远端标记已读失败: %v", err)
 			}
@@ -2842,10 +2842,13 @@ func (m *MailModel) MarkUnread(id string) {
 	}
 	m.Notify("已标记为未读")
 	if target != nil && m.engine != nil && target.Provider != mail.ProviderDemo {
+		m.engine.SetReadLocal(target.AccountID, target.RemoteID, false)
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 			defer cancel()
-			_ = m.engine.SetRead(ctx, target.AccountID, target.RemoteID, false)
+			if err := m.engine.SetRead(ctx, target.AccountID, target.RemoteID, false); err != nil {
+				log.Printf("[mail] 远端标记未读失败: %v", err)
+			}
 		}()
 	}
 }
@@ -2864,10 +2867,13 @@ func (m *MailModel) MarkRead(id string) {
 		return
 	}
 	if target != nil && m.engine != nil && target.Provider != mail.ProviderDemo {
+		m.engine.SetReadLocal(target.AccountID, target.RemoteID, true)
 		go func(acctID, remoteID string) {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 			defer cancel()
-			_ = m.engine.SetRead(ctx, acctID, remoteID, true)
+			if err := m.engine.SetRead(ctx, acctID, remoteID, true); err != nil {
+				log.Printf("[mail] 远端标记已读失败: %v", err)
+			}
 		}(target.AccountID, target.RemoteID)
 	}
 }
@@ -3929,10 +3935,13 @@ func (m *MailModel) MarkNewMailReadFromPopup(msg mail.Message) {
 		e.Unread = false
 	})
 	if m.engine != nil && msg.Provider != mail.ProviderDemo {
+		m.engine.SetReadLocal(msg.AccountID, msg.RemoteID, true)
 		go func(acctID, remoteID string) {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 			defer cancel()
-			_ = m.engine.SetRead(ctx, acctID, remoteID, true)
+			if err := m.engine.SetRead(ctx, acctID, remoteID, true); err != nil {
+				log.Printf("[mail] 远端标记已读失败: %v", err)
+			}
 		}(msg.AccountID, msg.RemoteID)
 	}
 }
@@ -4190,8 +4199,10 @@ func (m *MailModel) MarkAllCurrentRead() {
 				if it.Provider == mail.ProviderDemo {
 					continue
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				_ = m.engine.SetRead(ctx, it.AccountID, it.RemoteID, true)
+				ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+				if err := m.engine.SetRead(ctx, it.AccountID, it.RemoteID, true); err != nil {
+					log.Printf("[mail] 远端批量标记已读失败: %v", err)
+				}
 				cancel()
 			}
 		}(targets)
@@ -5683,8 +5694,10 @@ func (m *MailModel) SetMessagesRead(targets []mail.Message, read bool) {
 				if t.Provider == mail.ProviderDemo {
 					continue
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				_ = m.engine.SetRead(ctx, t.AccountID, t.RemoteID, read)
+				ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+				if err := m.engine.SetRead(ctx, t.AccountID, t.RemoteID, read); err != nil {
+					log.Printf("[mail] 远端切换已读状态失败: %v", err)
+				}
 				cancel()
 			}
 		}()
