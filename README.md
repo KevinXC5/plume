@@ -44,6 +44,10 @@ Plume 是一款基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建的原
 
 ![Plume AI 摘要](docs/screenshots/plume-light-ai-reply.png)
 
+### AI 助手与模型配置
+
+![Plume AI 助手与模型配置](docs/screenshots/plume-ai-settings.png)
+
 ### 多邮箱管理
 
 ![Plume 邮箱账号管理](docs/screenshots/plume-accounts-dialog.png)
@@ -52,7 +56,7 @@ Plume 是一款基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建的原
 
 ## 核心特性
 
-- **原生轻量**：纯 Go 零 CGO 原生渲染，macOS（Apple Silicon）安装包仅 `7.1 MB`、Windows 安装包仅 `7.8 MB`，多账号静置 CPU 占用 `0.0%`；原生适配 macOS 浅色 / 深色双形态图标与 Windows 11 隐藏标题栏布局。
+- **原生轻量**：纯 Go 零 CGO 原生渲染，macOS（Apple Silicon）安装包仅 `7.3 MB`、Windows 安装包仅 `7.8 MB`，多账号静置 CPU 占用 `0.0%`；原生适配 macOS 浅色 / 深色双形态图标与 Windows 11 隐藏标题栏布局。
 - **多邮箱统一收发**：支持 Gmail、QQ、163、iCloud 及任意自定义 IMAP/SMTP 邮箱，提供品牌 Logo 卡片快速接入、统一收件箱、分账号筛选、多账号独立邮件签名、UID 轻量增量同步与全文件夹后台预同步、自定义文件夹未读角标、侧栏邮箱拖动排序及废纸篓原目录还原。
 - **实时推送与桌面常驻**：内置 IMAP IDLE 实时推送，关闭窗口自动隐藏至后台常驻，支持系统桌面与应用内新邮件通知，以及 macOS 菜单栏未读角标与原生毛玻璃快捷弹窗卡片、Dock 菜单和 Windows 系统托盘实时未读展示。
 - **专注的阅读与撰写**：支持会话与发件人聚合、阅读区折叠手风琴卡片、安全 HTML 邮件阅读、内嵌图片直显、宽表格横向滚动、纯文本切换、中文多编码兼容、折角文档风附件卡片（支持悬停快捷复制、另存为与右键定位）、往来联系人记录查看、顶栏一键多选与 `⌘A` 全选及右键批量操作、撰写窗口发件人下拉选择、独立水平分割线签名、回复/转发无损保留原 HTML 表格排版与 Markdown 工具栏、`@` 联系人补全、云端流式搜索与本地 FTS5 毫秒级全文检索、全局命令面板（`⌘K` / `Ctrl+K`）。
@@ -68,7 +72,7 @@ Plume 是一款基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建的原
 
 | 指标 | 实测数据 | 说明 |
 | --- | --- | --- |
-| **安装包体积** | **`7.1 MB`** | macOS Apple Silicon DMG（Intel DMG `8.2 MB`，Windows 安装包 `7.8 MB`） |
+| **安装包体积** | **`7.3 MB`** | macOS Apple Silicon DMG（Intel DMG `8.2 MB`，Windows 安装包 `7.8 MB`） |
 | **静置 CPU 占用** | **`0.0%`** | 无后台高频轮询与常驻循环动画，静置时自动休眠 |
 | **物理内存占用** | **`169 MB`** | 包含 Retina 窗口显存表面与原生 HTML 视图，Go 堆软上限控制为 `160 MB` |
 | **正文与缓存管理** | **SQLite 按需加载** | 纯 Go SQLite（WAL + FTS5）存储，HTML 正文 zlib 压缩按需读取，内嵌图 256 桶去重存储 |

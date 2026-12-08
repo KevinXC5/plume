@@ -245,6 +245,22 @@ func TestGenerateDemoScreenshots(t *testing.T) {
 	mAcct.StartAddAccount(mail.ProviderGmail)
 	mAcct.manageAccountsOpen.Set(true)
 	saveShot(ttAcct, "plume-accounts-dialog.png", true)
+
+	// 6. AI 助手设置页（9 大供应商预设、内嵌眼睛密钥框与可搜索单选模型列表）
+	mAISet, ttAISet := newShowcaseModel(false)
+	mAISet.aiProvider.Set("deepseek")
+	mAISet.aiBaseURL.Set("https://api.deepseek.com/v1")
+	mAISet.aiModel.Set("deepseek-chat")
+	mAISet.aiKeyConfigured.Set(true)
+	mAISet.aiAvailableModels.Set([]string{
+		"deepseek-chat",
+		"deepseek-reasoner",
+		"deepseek-v3.2",
+		"deepseek-r1-0528",
+	})
+	mAISet.settingsTab.Set("ai")
+	mAISet.settingsOpen.Set(true)
+	saveShot(ttAISet, "plume-ai-settings.png", false)
 }
 
 // frameAsMacOSWindow 为离屏窗口内容套上 macOS 原生连续曲率（Squircle）大圆角、
