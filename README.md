@@ -22,7 +22,11 @@ Plume 是一款基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建的原
 
 ![Plume 浅色主界面](docs/screenshots/plume-light-home.png)
 
-### 深色外观
+### 会话聚合与附件卡片
+
+![Plume 会话聚合与精工附件卡片](docs/screenshots/plume-light-aggregate-attachments.png)
+
+### 深色外观与发件人聚合
 
 ![Plume 深色主界面](docs/screenshots/plume-dark-home.png)
 
@@ -38,38 +42,42 @@ Plume 是一款基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建的原
 
 ## 核心特性
 
-- **原生轻量**：纯 Go 原生渲染，macOS 安装包仅 `5.8 MB`，多账号静置 CPU 占用 `0.0%`，长时间浏览图文邮件内存保持平稳。
-- **多邮箱统一收发**：支持 Gmail、QQ、163、iCloud 及任意自定义 IMAP/SMTP 邮箱；提供统一收件箱、分账号筛选、自定义文件夹同步与未读角标、侧栏邮箱拖动排序。
-- **专注的阅读与撰写**：支持安全 HTML 邮件阅读、宽表格横向滚动、纯文本切换、中文多编码兼容、本地附件收发与一键下载、往来联系人记录查看、右键菜单及全局命令面板（`⌘K`）。
-- **AI 助手**：支持 DeepSeek、OpenAI、通义千问、智谱 GLM、OpenRouter、Ollama 本地模型及自定义 OpenAI 兼容接口；支持拉取远端模型列表与延迟测速，可按语言与风格生成自然段落摘要与回复建议。
-- **邮箱空间清理**：支持按大文件、含附件、全部邮件、废纸篓与时间范围筛选清理远端邮件，内置红旗邮件保护及本地缓存、日志清理。
-- **隐私安全与在线更新**：邮箱授权码与 API Key 存入系统钥匙串（macOS Keychain / Windows Credential Manager）；支持后台定时检查与 Ed25519 签名增量更新，可自由选择自动下载或仅检测提醒。
+- **原生轻量**：纯 Go 零 CGO 原生渲染，macOS（Apple Silicon）安装包仅 `7.1 MB`、Windows 安装包仅 `7.8 MB`，多账号静置 CPU 占用 `0.0%`；原生适配 macOS 浅色 / 深色双形态图标与 Windows 11 隐藏标题栏布局。
+- **多邮箱统一收发**：支持 Gmail、QQ、163、iCloud 及任意自定义 IMAP/SMTP 邮箱，提供品牌 Logo 卡片快速接入、统一收件箱、分账号筛选、多账号独立邮件签名、自定义文件夹同步与未读角标、侧栏邮箱拖动排序。
+- **实时推送与桌面常驻**：内置 IMAP IDLE 实时推送，关闭窗口自动隐藏至后台常驻，支持系统桌面与应用内新邮件通知，以及 macOS 菜单栏、Dock 菜单与 Windows 系统托盘实时未读数展示。
+- **专注的阅读与撰写**：支持会话与发件人聚合、阅读区折叠手风琴卡片、安全 HTML 邮件阅读、内嵌图片直显、宽表格横向滚动、纯文本切换、中文多编码兼容、折角文档风附件卡片（支持悬停快捷复制、另存为与右键定位）、往来联系人记录查看、多选与右键批量操作、Markdown 撰写工具栏、`@` 联系人补全、云端流式搜索与本地 FTS5 毫秒级全文检索、全局命令面板（`⌘K` / `Ctrl+K`）。
+- **AI 助手**：内置 DeepSeek、OpenAI、通义千问、智谱 GLM、硅基流动、Moonshot Kimi、OpenRouter、Ollama 本地模型及自定义 OpenAI 兼容接口；设置页分为「模型供应商」与「通用设置」双标签，支持拉取远端模型列表与延迟测速，可按语言、风格、自动展开与自定义补充指令生成自然段落摘要与回复建议。
+- **SQLite 本地缓存与空间清理**：基于纯 Go SQLite（WAL + FTS5）持久化邮件缓存与全文索引，HTML 正文经 zlib 压缩按需读取，内嵌图片按 256 桶去重落盘，配置、缓存与日志按平台标准目录分离；空间清理中心支持按大文件、含附件、全部邮件、废纸篓与时间范围筛选清理远端邮件，内置红旗邮件保护及本地缓存、日志清理。
+- **隐私安全与在线更新**：邮箱授权码与 API Key 存入系统钥匙串（macOS Keychain / Windows Credential Manager）并支持本地加密保险箱回退；支持启动与每 5 分钟后台定时检测及 Ed25519 签名二进制增量更新，可在「设置 → 关于」中自由选择自动静默下载、仅检测提醒或手动检查。
 
 ---
 
 ## 性能实测
 
-以下数据采样自 Apple Silicon Mac（2560 Retina 窗口），同时接入 4 个真实 IMAP 邮箱（350+ 封邮件，含 112 封带内嵌图片的大体积 HTML 邮件）并保持实时推送连接，使用系统原生 `vmmap` 与 `ps` 测得：
+以下数据采样自 Apple Silicon Mac（2560 Retina 窗口），同时接入 4 个真实 IMAP 邮箱（350+ 封邮件，含 112 封带内嵌图片的大体积 HTML 邮件）并保持实时推送连接，使用系统原生 `vmmap` 与 `ps` 测得（安装包体积对应最新正式发布包）：
 
 | 指标 | 实测数据 | 说明 |
 | --- | --- | --- |
-| **安装包体积** | **`5.8 MB`** | macOS DMG 体积（解压后 `.app` 约 `18.1 MB`） |
+| **安装包体积** | **`7.1 MB`** | macOS Apple Silicon DMG（Intel DMG `8.2 MB`，Windows 安装包 `7.8 MB`） |
 | **静置 CPU 占用** | **`0.0%`** | 无后台高频轮询与常驻循环动画，静置时自动休眠 |
-| **物理内存占用** | **`169 MB`** | 包含 Retina 窗口显存表面与原生 HTML 视图 |
-| **正文内存管理** | **按需加载** | 超过 `24 KB` 的 HTML 正文独立缓存，切换邮件后即时释放内存 |
+| **物理内存占用** | **`169 MB`** | 包含 Retina 窗口显存表面与原生 HTML 视图，Go 堆软上限控制为 `160 MB` |
+| **正文与缓存管理** | **SQLite 按需加载** | 纯 Go SQLite（WAL + FTS5）存储，HTML 正文 zlib 压缩按需读取，内嵌图 256 桶去重存储 |
 
 ---
 
 ## 快捷键
 
-| 快捷键 | 功能 |
-| --- | --- |
-| `⌘ K` | 打开命令面板 |
-| `⌘ N` | 撰写新邮件 |
-| `⌘ R` | 同步所有邮箱 |
-| `⌘ ⇧ D` | 切换浅色 / 深色外观 |
-| `⌘ ,` | 打开设置 |
-| `⌘ Enter` | 发送邮件 |
+| macOS | Windows | 功能 |
+| --- | --- | --- |
+| `⌘ K` | `Ctrl + K` | 打开命令面板 |
+| `⌘ N` | `Ctrl + N` | 撰写新邮件 |
+| `⌘ R` | `Ctrl + R` | 同步所有邮箱 |
+| `⌘ ⇧ D` | `Ctrl + Shift + D` | 切换浅色 / 深色外观 |
+| `⌘ ,` | `Ctrl + ,` | 打开 / 关闭设置 |
+| `⌘ Enter` | `Ctrl + Enter` | 发送邮件（撰写正文时） |
+| `⌘ W` | `Ctrl + W` | 隐藏主窗口至后台常驻 |
+| `⌘ Q` | `Ctrl + Q` | 退出 Plume |
+| `Esc` | `Esc` | 清空邮件多选 / 关闭弹窗 |
 
 ---
 
@@ -84,13 +92,13 @@ make test
 # 运行三平台静态检查与 MyGo 检查
 make vet
 
-# 本地源码运行
+# 本地源码运行（支持 --demo、--dark、--data-dir 参数）
 make run
 
-# 以演示模式运行
+# 以脱敏演示模式运行
 CGO_ENABLED=0 go run ./cmd/plume --demo
 
-# 构建本机 macOS .app（输出至 dist/darwin-arm64/Plume.app）
+# 构建本机应用（macOS 输出至 dist/darwin-arm64/Plume.app）
 make build-local
 
 # 构建 macOS 双架构 DMG 与签名更新包
@@ -98,6 +106,9 @@ make build-macos
 
 # 交叉编译 Windows amd64 安装包与更新包
 make build-win
+
+# 本地一键构建全平台（macOS 双架构 + Windows amd64）产物
+make release-local
 ```
 
 ---

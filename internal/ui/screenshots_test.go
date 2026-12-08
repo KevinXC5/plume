@@ -82,6 +82,11 @@ func TestGenerateDemoScreenshots(t *testing.T) {
 			},
 		})
 		msgs := mail.DemoMessages()
+		now := time.Now()
+		todayAt := func(h, min int) time.Time {
+			return time.Date(now.Year(), now.Month(), now.Day(), h, min, 0, 0, now.Location())
+		}
+		// 丰富林致远邮件的多格式附件，完整展示折角文档风附件图标（PDF / XLS / PPT / ZIP）
 		for i := range msgs {
 			switch msgs[i].AccountID {
 			case "demo-work":
@@ -94,8 +99,96 @@ func TestGenerateDemoScreenshots(t *testing.T) {
 				msgs[i].AccountLabel = "iCloud"
 				msgs[i].AccountColorHex = "#0284C7"
 			}
+			if msgs[i].ID == "demo:lin" {
+				msgs[i].Date = time.Date(now.Year(), now.Month(), now.Day()-1, 17, 40, 0, 0, now.Location())
+				msgs[i].HasAttach = true
+				msgs[i].Attachments = []mail.Attachment{
+					{ID: "att-1", Filename: "Q4-Design-System-Tokens-v2.4.pdf", ContentType: "application/pdf", Size: 2516582},
+					{ID: "att-2", Filename: "Q4-Component-Audit-Metrics.xlsx", ContentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", Size: 700416},
+					{ID: "att-3", Filename: "Plume-Keynote-Review-Deck.pptx", ContentType: "application/vnd.openxmlformats-officedocument.presentationml.presentation", Size: 5033164},
+					{ID: "att-4", Filename: "Design-Assets-Bundle-v2.4.zip", ContentType: "application/zip", Size: 13212057},
+				}
+			}
+			if msgs[i].ID == "demo:linear" {
+				msgs[i].HasAttach = true
+				msgs[i].Attachments = []mail.Attachment{
+					{ID: "att-lin-1", Filename: "Cycle-48-Benchmark.xlsx", ContentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", Size: 428032},
+					{ID: "att-lin-2", Filename: "Sync-Engine-Architecture.docx", ContentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", Size: 1187840},
+				}
+			}
 		}
+
+		// 补充纯脱敏往来邮件，用于真实展示「按主题会话聚合」与「按发件人聚合」的手风琴交互
+		extraMsgs := []mail.Message{
+			{
+				ID:              "demo:lin-reply2",
+				RemoteID:        "lin-reply2",
+				AccountID:       "demo-work",
+				AccountLabel:    "Gmail",
+				AccountColorHex: "#EA4335",
+				Provider:        mail.ProviderDemo,
+				FromName:        "陈安宁",
+				FromEmail:       "anning.chen@company.example",
+				To:              []string{"alex@studio.dev", "zhiyuan.lin@company.example"},
+				Subject:         "Re: Q4 设计系统规范评审纪要",
+				Snippet:         "原生端已按 Token 表完成同心圆角与浅深色映射，附最新走查记录…",
+				BodyText:        "Hi 两位，原生端已经对照 v2.4 Token 规范完成了全部容器的同心圆角与浅深色映射，浅/深主题零闪烁切换已通过验收。\n\n明天上午评审会前我会把最终安装包发到群里，大家可以直接回归。",
+				Date:            todayAt(16, 10),
+				Unread:          false,
+				Starred:         true,
+				FolderRole:      mail.RoleInbox,
+				AvatarText:      "陈",
+				AvatarColorHex:  "#2563EB",
+			},
+			{
+				ID:              "demo:lin-init",
+				RemoteID:        "lin-init",
+				AccountID:       "demo-work",
+				AccountLabel:    "Gmail",
+				AccountColorHex: "#EA4335",
+				Provider:        mail.ProviderDemo,
+				FromName:        "林致远",
+				FromEmail:       "zhiyuan.lin@company.example",
+				To:              []string{"alex@studio.dev"},
+				Subject:         "Q4 设计系统规范评审纪要",
+				Snippet:         "先同步一版初稿文档，欢迎在周二评审会前补充意见…",
+				BodyText:        "Hi Alex，先同步一版 Q4 设计系统规范评审初稿，包含桌面端间距体系与图标比例建议，欢迎周二评审会前补充意见。",
+				Date:            now.AddDate(0, 0, -2),
+				Unread:          false,
+				FolderRole:      mail.RoleInbox,
+				HasAttach:       true,
+				Attachments: []mail.Attachment{
+					{ID: "att-init-1", Filename: "Design-Spec-Draft.docx", ContentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", Size: 892928},
+				},
+				AvatarText:     "林",
+				AvatarColorHex: "#0D9488",
+			},
+			{
+				ID:              "demo:linear-prev",
+				RemoteID:        "linear-prev",
+				AccountID:       "demo-work",
+				AccountLabel:    "Gmail",
+				AccountColorHex: "#EA4335",
+				Provider:        mail.ProviderDemo,
+				FromName:        "Linear",
+				FromEmail:       "updates@linear.app",
+				To:              []string{"alex@studio.dev"},
+				Subject:         "Cycle 47 回顾：离线缓存与键盘快捷键升级",
+				Snippet:         "全新命令面板检索提速 3 倍，离线队列自动合并冲突…",
+				BodyText:        "Cycle 47 已顺利收官。本次重点升级了本地 SQLite 增量缓存与全局命令面板模糊检索，并补充了自定义视图快捷键支持。",
+				Date:            now.AddDate(0, 0, -4),
+				Unread:          false,
+				FolderRole:      mail.RoleInbox,
+				AvatarText:      "L",
+				AvatarColorHex:  "#5E6AD2",
+			},
+		}
+		msgs = append(msgs, extraMsgs...)
 		m.messages.Set(msgs)
+		m.groupByThread.Set(true)
+		m.aggregatedSenders.Set(map[string]bool{
+			"updates@linear.app": true,
+		})
 		m.expandedAcct.Set(map[string]bool{"demo-work": true})
 		m.selectedID.Set("demo:craft")
 		m.metaExpanded.Set(true)
@@ -107,6 +200,13 @@ func TestGenerateDemoScreenshots(t *testing.T) {
 					"请问什么时候支持本地 Markdown 双向同步？",
 				},
 			},
+			"demo:linear": {
+				Summary: "Cycle 48 完成移动端与桌面端共享同步引擎的增量索引重构，10k+ Issue 工作区冷启动耗时下降 **42%**，滚动稳定 **120fps**。\n\n路线图视图新增依赖关系高亮与归档里程碑一键折叠，随附性能基准表与架构说明文档。",
+				Replies: []string{
+					"收到，本周评审会我直接用新视图演示",
+					"冷启动提升很明显，架构文档已存！",
+				},
+			},
 		})
 
 		tt := myui.NewTester(BuildAppView(m), 1320, 880)
@@ -116,23 +216,31 @@ func TestGenerateDemoScreenshots(t *testing.T) {
 		return m, tt
 	}
 
-	// 1. 浅色主界面（带 macOS 红绿灯、原生窗口圆角与柔和悬浮阴影）
+	// 1. 浅色主界面（带聚合胶囊角标、附件回形针、单封「立即聚合」提示条与 Hero 头图）
 	_, ttLight := newShowcaseModel(false)
 	saveShot(ttLight, "plume-light-home.png", false)
 
-	// 2. 深色外观与 AI 智能摘要
+	// 2. 会话聚合手风琴交互与多格式折角文档风附件图标（浅色）
+	mAgg, ttAgg := newShowcaseModel(false)
+	mAgg.metaExpanded.Set(false)
+	mAgg.selectedID.Set("demo:lin-reply2")
+	mAgg.activeReaderID.Set("demo:lin")
+	saveShot(ttAgg, "plume-light-aggregate-attachments.png", false)
+
+	// 3. 深色外观：按发件人聚合（「取消聚合」+ 完整折叠行）+ 深色折角附件图标 + Hero 头图
 	mDark, ttDark := newShowcaseModel(true)
-	mDark.aiKeyConfigured.Set(true)
-	mDark.aiSummaryOpen.Set(true)
+	mDark.metaExpanded.Set(false)
+	mDark.selectedID.Set("demo:linear")
+	mDark.activeReaderID.Set("demo:linear")
 	saveShot(ttDark, "plume-dark-home.png", true)
 
-	// 3. 浅色 AI 智能摘要要点与快捷回复建议
+	// 4. 浅色 AI 智能摘要要点与快捷回复建议
 	mAI, ttAI := newShowcaseModel(false)
 	mAI.aiKeyConfigured.Set(true)
 	mAI.aiSummaryOpen.Set(true)
 	saveShot(ttAI, "plume-light-ai-reply.png", false)
 
-	// 4. 五合一邮箱账号管理大弹窗
+	// 5. 五合一邮箱账号管理大弹窗（品牌 Logo 卡片网格）
 	mAcct, ttAcct := newShowcaseModel(true)
 	mAcct.StartAddAccount(mail.ProviderGmail)
 	mAcct.manageAccountsOpen.Set(true)
