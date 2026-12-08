@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	macTrayIconSize = 36 // 2x Retina 对应 macOS 菜单栏 18pt 标准高度
-	winTrayIconSize = 64 // Windows 通知区域高清基准尺寸（适配 100%~400% DPI）
+	macTrayIconWidth  = 44 // 2x Retina 对应 macOS 菜单栏 22pt 宽（与 18pt 高度构成饱满信封+羽毛比例）
+	macTrayIconHeight = 36 // 2x Retina 对应 macOS 菜单栏 18pt 标准高度
+	winTrayIconSize   = 64 // Windows 通知区域高清基准尺寸（适配 100%~400% DPI）
 )
 
 var (
@@ -73,27 +74,28 @@ func macTrayTemplateIcon() []byte {
 
 func buildMacTrayTemplateIcon() []byte {
 	const (
-		size = macTrayIconSize
-		ss   = 4 // 4x 超采样消除曲线与斜线锯齿
+		width  = macTrayIconWidth
+		height = macTrayIconHeight
+		ss     = 4 // 4x 超采样消除曲线与斜线锯齿
 	)
-	img := image.NewNRGBA(image.Rect(0, 0, size, size))
+	img := image.NewNRGBA(image.Rect(0, 0, width, height))
 
-	// 信封几何（36x36 坐标系）
+	// 信封几何（44x36 坐标系，占满 ~92% 视觉高度，与 macOS 菜单栏其他图标同高同重）
 	const (
-		envMinX = 3.5
-		envMaxX = 30.5
-		envMinY = 9.5
-		envMaxY = 28.5
-		envR    = 3.4
-		strokeW = 2.5
+		envMinX = 2.4
+		envMaxX = 36.8
+		envMinY = 6.4
+		envMaxY = 32.8
+		envR    = 4.2
+		strokeW = 3.2
 	)
 
-	// 羽毛笔锋几何：从右上角轻盈斜落指向信封折心偏右
+	// 羽毛笔锋几何：从右上角舒展斜落指向信封折心偏右
 	const (
-		qTipX, qTipY  = 19.6, 18.2
-		qTopX, qTopY  = 32.8, 5.0
-		qHalfWidthMax = 3.45
-		qClearPad     = 1.35
+		qTipX, qTipY  = 22.8, 20.4
+		qTopX, qTopY  = 42.2, 1.4
+		qHalfWidthMax = 4.55
+		qClearPad     = 1.55
 	)
 
 	// 羽轴单位向量与法向量
@@ -117,10 +119,10 @@ func buildMacTrayTemplateIcon() []byte {
 		tc := math.Max(0, math.Min(1, t))
 		halfW := qHalfWidthMax * math.Sin(math.Pow(tc, 0.78)*math.Pi)
 		if tc < 0.14 {
-			halfW = math.Max(halfW, 0.95) // 保留纤细笔尖，避免缩略时断裂
+			halfW = math.Max(halfW, 1.15) // 保留清晰笔尖，避免缩略时断裂
 		}
 		// 羽毛轴线微微上拱，呈现轻盈书写姿态
-		arch := -0.65 * math.Sin(tc*math.Pi)
+		arch := -0.8 * math.Sin(tc*math.Pi)
 		dPerp := math.Abs(perp-arch) - halfW
 		dEnd := math.Max(-t*axisLen, (t-1)*axisLen)
 		if dEnd > 0 {
@@ -135,8 +137,8 @@ func buildMacTrayTemplateIcon() []byte {
 	envHalfW := (envMaxX - envMinX) * 0.5
 	envHalfH := (envMaxY - envMinY) * 0.5
 
-	for y := 0; y < size; y++ {
-		for x := 0; x < size; x++ {
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
 			hits := 0
 			for sy := 0; sy < ss; sy++ {
 				py := float64(y) + (float64(sy)+0.5)/float64(ss)
@@ -145,13 +147,6 @@ func buildMacTrayTemplateIcon() []byte {
 
 					qd := quillSDF(px, py)
 					if qd <= 0 {
-						// 羽毛中央刻出极细微高光羽裂线，增强 2x Retina 辨识度
-						rx, ry := px-qTipX, py-qTipY
-						t := (rx*ux + ry*uy) / axisLen
-						perp := rx*nx + ry*ny
-						// 只保留实心流畅羽形，在 18pt 下更稳健锐利
-						_ = t
-						_ = perp
 						hits++
 						continue
 					}
@@ -168,8 +163,8 @@ func buildMacTrayTemplateIcon() []byte {
 					// 2) 信封 V 形折痕（两侧向中心自然汇合，限制在信封内部）
 					onFlap := false
 					if boxD <= 0.4 {
-						dLeft := distPointToSegment(px, py, envMinX+1.4, envMinY+1.8, envCenterX, envCenterY+1.4)
-						dRight := distPointToSegment(px, py, envCenterX, envCenterY+1.4, envMaxX-1.4, envMinY+1.8)
+						dLeft := distPointToSegment(px, py, envMinX+1.8, envMinY+2.2, envCenterX, envCenterY+1.6)
+						dRight := distPointToSegment(px, py, envCenterX, envCenterY+1.6, envMaxX-1.8, envMinY+2.2)
 						onFlap = math.Min(dLeft, dRight) <= (strokeW-0.25)*0.5
 					}
 

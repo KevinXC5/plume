@@ -22,11 +22,18 @@ import (
 )
 
 const (
-	imapConnIdleTTL          = 3 * time.Minute
-	imapConnNoopAfter        = 20 * time.Second
-	imapFolderCacheTTL       = 30 * time.Second
-	imapSyncPartialBodyBytes = 512 * 1024
+	imapConnIdleTTL            = 3 * time.Minute
+	imapConnNoopAfter          = 20 * time.Second
+	imapFolderCacheTTL         = 30 * time.Second
+	imapSyncPartialBodyBytes   = 512 * 1024
+	imapSearchPartialBodyBytes = 64 * 1024 // 云端搜索列表阶段仅抓取前 64 KiB 摘要，点开时按需补拉完整正文
 )
+
+// deadlineCloser 抽象支持超时控制与强制关闭打断的底层网络连接（net.Conn / tls.Conn）。
+type deadlineCloser interface {
+	SetDeadline(time.Time) error
+	Close() error
+}
 
 // IMAPProvider 实现纯 Go 零 CGO 的通用 IMAP4 + SMTP 邮箱接入（带多 IP Happy Eyeballs 代理拨号
 // 与账号级 IMAP 长连接复用池，切文件夹与操作邮件毫秒级响应且绝不并发轰炸服务器）。
@@ -35,10 +42,16 @@ type IMAPProvider struct {
 	account AccountConfig
 	secrets AccountSecrets
 
+	// 关闭控制与在途连接打断句柄（独立轻量锁，确保 Close() 永不等待 poolMu 阻塞主线程）
+	closeMu      sync.Mutex
+	closed       bool
+	activeCancel context.CancelFunc
+	activeConn   deadlineCloser
+
 	// 账号级 IMAP 长连接复用池（受互斥锁保护，自动保活、断线重连与空闲回收）
 	poolMu         sync.Mutex
 	pooledClient   *imapclient.Client
-	pooledConn     interface{ SetDeadline(time.Time) error }
+	pooledConn     deadlineCloser
 	pooledLastUsed time.Time
 	cachedFolders  []Folder
 	foldersAt      time.Time
@@ -69,13 +82,59 @@ func (p *IMAPProvider) UpdateAccountConfig(cfg AccountConfig) {
 }
 
 // Close 主动关闭并释放长连接（移除账号或退出应用时调用）。
+// 永不阻塞等待 poolMu：立即取消在途操作并关闭底层连接，空闲时直接清理，正忙时由被唤醒的持锁方自行收尾。
 func (p *IMAPProvider) Close() {
-	p.poolMu.Lock()
-	defer p.poolMu.Unlock()
-	p.resetConnLocked()
+	p.closeMu.Lock()
+	p.closed = true
+	cancel := p.activeCancel
+	conn := p.activeConn
+	p.activeCancel = nil
+	p.activeConn = nil
+	p.closeMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if conn != nil {
+		_ = conn.SetDeadline(time.Unix(1, 0))
+		_ = conn.Close()
+	}
+	if p.poolMu.TryLock() {
+		p.resetConnLocked()
+		p.poolMu.Unlock()
+	}
+}
+
+func (p *IMAPProvider) isClosed() bool {
+	p.closeMu.Lock()
+	closed := p.closed
+	p.closeMu.Unlock()
+	return closed
+}
+
+func (p *IMAPProvider) registerActiveConn(conn deadlineCloser) bool {
+	p.closeMu.Lock()
+	if p.closed {
+		p.closeMu.Unlock()
+		return false
+	}
+	p.activeConn = conn
+	p.closeMu.Unlock()
+	return true
+}
+
+func (p *IMAPProvider) clearActiveConn(conn deadlineCloser) {
+	p.closeMu.Lock()
+	if p.activeConn == conn {
+		p.activeConn = nil
+	}
+	p.closeMu.Unlock()
 }
 
 func (p *IMAPProvider) resetConnLocked() {
+	if p.pooledConn != nil {
+		p.clearActiveConn(p.pooledConn)
+	}
 	if p.pooledClient != nil {
 		_ = p.pooledClient.Close()
 		p.pooledClient = nil
@@ -92,13 +151,13 @@ func (p *IMAPProvider) cleanPassword() string {
 	return pw
 }
 
-func (p *IMAPProvider) dialFresh(ctx context.Context) (*imapclient.Client, interface{ SetDeadline(time.Time) error }, error) {
+func (p *IMAPProvider) dialFresh(ctx context.Context) (*imapclient.Client, deadlineCloser, error) {
 	return p.dialFreshWithOptions(ctx, nil)
 }
 
 // dialFreshWithOptions 建立一条全新的已认证 IMAP 连接（复用多 IP TLS 竞速、代理拨号、WaitGreeting 防死锁与 RFC 2971 ID 握手），
 // 允许传入自定义 imapclient.Options（例如 IMAP IDLE 专用的 UnilateralDataHandler）。
-func (p *IMAPProvider) dialFreshWithOptions(ctx context.Context, baseOpts *imapclient.Options) (*imapclient.Client, interface{ SetDeadline(time.Time) error }, error) {
+func (p *IMAPProvider) dialFreshWithOptions(ctx context.Context, baseOpts *imapclient.Options) (*imapclient.Client, deadlineCloser, error) {
 	tlsCfg := &tls.Config{
 		ServerName: p.account.IMAPHost,
 		MinVersion: tls.VersionTLS12,
@@ -112,7 +171,7 @@ func (p *IMAPProvider) dialFreshWithOptions(ctx context.Context, baseOpts *imapc
 
 	var (
 		c          *imapclient.Client
-		deadlineFn interface{ SetDeadline(time.Time) error }
+		deadlineFn deadlineCloser
 	)
 	if strings.EqualFold(p.account.IMAPTLS, "starttls") {
 		rawConn, err := dialTCPWithProxy(ctx, p.account.IMAPHost, p.account.IMAPPort)
@@ -139,6 +198,15 @@ func (p *IMAPProvider) dialFreshWithOptions(ctx context.Context, baseOpts *imapc
 		c = imapclient.New(tlsConn, opts)
 		deadlineFn = tlsConn
 	}
+
+	// 监听 ctx 取消，确保握手/登录阶段遇到退出或超时可立即打断阻塞读包
+	stopAbort := context.AfterFunc(ctx, func() {
+		if deadlineFn != nil {
+			_ = deadlineFn.SetDeadline(time.Unix(1, 0))
+			_ = deadlineFn.Close()
+		}
+	})
+	defer stopAbort()
 
 	// 关键协议兼容：必须先等待服务器发送 * OK 欢迎语，再发 LOGIN。
 	// QQ 邮箱（XMIMAP4Server）等服务器不支持 greeting 前抢发命令，否则会直接丢弃 LOGIN 导致死锁。
@@ -188,10 +256,37 @@ func applyConnDeadline(ctx context.Context, conn interface{ SetDeadline(time.Tim
 // withPooledClient 在复用池锁内执行 IMAP 操作：
 // 1. 优先复用已有已认证长连接（空闲超 20s 时 NOOP 探活，超 3 分钟自动新建）；
 // 2. 每次操作按 ctx 施加底层连接超时保护，杜绝服务器无响应导致的永久挂起；
-// 3. 若复用连接意外断开，自动透明重连并重试一次操作，调用方零感知。
+// 3. 若复用连接意外断开，自动透明重连并重试一次操作，调用方零感知；
+// 4. 配合 Close() 非阻塞打断机制，退出或删除账号时可毫秒级中止在途连接。
 func (p *IMAPProvider) withPooledClient(ctx context.Context, fn func(c *imapclient.Client) error) error {
+	if p.isClosed() {
+		return context.Canceled
+	}
 	p.poolMu.Lock()
-	defer p.poolMu.Unlock()
+	defer func() {
+		if p.isClosed() {
+			p.resetConnLocked()
+		}
+		p.poolMu.Unlock()
+	}()
+
+	opCtx, opCancel := context.WithCancel(ctx)
+	p.closeMu.Lock()
+	if p.closed {
+		p.closeMu.Unlock()
+		opCancel()
+		return context.Canceled
+	}
+	p.activeCancel = opCancel
+	p.activeConn = p.pooledConn
+	p.closeMu.Unlock()
+
+	defer func() {
+		p.closeMu.Lock()
+		p.activeCancel = nil
+		p.closeMu.Unlock()
+		opCancel()
+	}()
 
 	ensure := func() (*imapclient.Client, bool, error) {
 		if p.pooledClient != nil {
@@ -199,7 +294,7 @@ func (p *IMAPProvider) withPooledClient(ctx context.Context, fn func(c *imapclie
 			if idle > imapConnIdleTTL {
 				p.resetConnLocked()
 			} else if idle > imapConnNoopAfter {
-				applyConnDeadline(ctx, p.pooledConn, 10*time.Second)
+				applyConnDeadline(opCtx, p.pooledConn, 10*time.Second)
 				err := p.pooledClient.Noop().Wait()
 				if p.pooledConn != nil {
 					_ = p.pooledConn.SetDeadline(time.Time{})
@@ -213,9 +308,13 @@ func (p *IMAPProvider) withPooledClient(ctx context.Context, fn func(c *imapclie
 				return p.pooledClient, true, nil
 			}
 		}
-		c, dc, err := p.dialFresh(ctx)
+		c, dc, err := p.dialFresh(opCtx)
 		if err != nil {
 			return nil, false, err
+		}
+		if !p.registerActiveConn(dc) {
+			_ = c.Close()
+			return nil, false, context.Canceled
 		}
 		p.pooledClient = c
 		p.pooledConn = dc
@@ -224,10 +323,18 @@ func (p *IMAPProvider) withPooledClient(ctx context.Context, fn func(c *imapclie
 	}
 
 	runWithDeadline := func(c *imapclient.Client) error {
-		applyConnDeadline(ctx, p.pooledConn, 25*time.Second)
+		conn := p.pooledConn
+		applyConnDeadline(opCtx, conn, 25*time.Second)
+		stopAbort := context.AfterFunc(opCtx, func() {
+			if conn != nil {
+				_ = conn.SetDeadline(time.Unix(1, 0))
+				_ = conn.Close()
+			}
+		})
 		err := fn(c)
-		if p.pooledConn != nil {
-			_ = p.pooledConn.SetDeadline(time.Time{})
+		stopAbort()
+		if conn != nil && !p.isClosed() {
+			_ = conn.SetDeadline(time.Time{})
 		}
 		return err
 	}
@@ -238,10 +345,14 @@ func (p *IMAPProvider) withPooledClient(ctx context.Context, fn func(c *imapclie
 	}
 	if err := runWithDeadline(c); err != nil {
 		p.resetConnLocked()
-		if reused && ctx.Err() == nil {
-			c2, dc2, derr := p.dialFresh(ctx)
+		if reused && opCtx.Err() == nil && !p.isClosed() {
+			c2, dc2, derr := p.dialFresh(opCtx)
 			if derr != nil {
 				return err
+			}
+			if !p.registerActiveConn(dc2) {
+				_ = c2.Close()
+				return context.Canceled
 			}
 			p.pooledClient = c2
 			p.pooledConn = dc2
@@ -269,8 +380,8 @@ func (p *IMAPProvider) TestConnection(ctx context.Context) error {
 	})
 }
 
-func (p *IMAPProvider) listFoldersLocked(c *imapclient.Client, forceRefresh bool) ([]Folder, error) {
-	if !forceRefresh && len(p.cachedFolders) > 0 && time.Since(p.foldersAt) < imapFolderCacheTTL {
+func (p *IMAPProvider) listFoldersLocked(c *imapclient.Client, forceRefresh bool, allowStale bool) ([]Folder, error) {
+	if !forceRefresh && len(p.cachedFolders) > 0 && (allowStale || time.Since(p.foldersAt) < imapFolderCacheTTL) {
 		out := make([]Folder, len(p.cachedFolders))
 		copy(out, p.cachedFolders)
 		return out, nil
@@ -326,9 +437,9 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 		}
 		q := strings.TrimSpace(opts.Query)
 		// 手动刷新、定时同步或 IDLE 唤醒同步 INBOX 时总是强制向云端拉取最新文件夹列表，
-		// 确保网页端/手机端新建、重命名或删除的文件夹第一时间双向同步；历史翻页复用缓存列表。
+		// 确保网页端/手机端新建、重命名或删除的文件夹第一时间双向同步；历史翻页与搜索直接复用缓存列表省去多余往返。
 		forceList := q == "" && opts.BeforeSeq == 0 && (strings.TrimSpace(opts.FolderID) == "" || strings.EqualFold(targetBox, "INBOX"))
-		folders, err := p.listFoldersLocked(c, forceList)
+		folders, err := p.listFoldersLocked(c, forceList, q != "")
 		if err != nil {
 			return err
 		}
@@ -343,11 +454,14 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 			maxResults = 50
 		}
 
-		// 列表同步每封仅抓取前 512 KiB（足够覆盖绝大多数邮件头、纯文本与 HTML 正文），
-		// 避免 1 封含超大附件的邮件阻塞 iCloud/Gmail 等整箱同步；超出 512 KiB 的邮件在打开阅读时按需完整拉取。
+		// 列表同步每封抓取前 512 KiB；云端搜索阶段仅抓前 64 KiB 以加速出结果，点开阅读时自动按需补拉完整正文。
+		partialLimit := int64(imapSyncPartialBodyBytes)
+		if q != "" {
+			partialLimit = imapSearchPartialBodyBytes
+		}
 		bodySection := &imap.FetchItemBodySection{
 			Peek:    true,
-			Partial: &imap.SectionPartial{Offset: 0, Size: imapSyncPartialBodyBytes},
+			Partial: &imap.SectionPartial{Offset: 0, Size: partialLimit},
 		}
 		fetchOpts := &imap.FetchOptions{
 			UID:          true,
@@ -366,28 +480,83 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 		)
 
 		if q != "" {
-			// 搜索模式：优先 RFC 3501 全文 TEXT 检索（覆盖主题/发件人/收件人/抄送/正文），
-			// 若部分 IMAP 服务器对 TEXT 支持不佳或返回空结果，自动回退多字段 OR / 逐字段检索。
+			// 两阶段流式快搜：
+			// 1. 先查邮件头索引（Subject/From/To/Cc），命中的最新批次立即流式 Fetch 并通过 OnBatch 上屏；
+			// 2. 若未达到上限再做一次全文补齐（TEXT，失败时回退 BODY），已拉过的序号直接去重跳过，零结果绝不重复扫描。
 			if sel.NumMessages > 0 {
-				nums, serr := searchMailboxSeqNumsLocked(c, q)
-				if serr == nil && len(nums) > 0 {
-					if len(nums) > maxResults {
-						nums = nums[len(nums)-maxResults:]
+				fetchedSeqs := make(map[uint32]bool)
+				fetchSearchSeqs := func(nums []uint32, remain int) error {
+					if len(nums) == 0 || remain <= 0 {
+						return nil
 					}
-					var seqSet imap.SeqSet
-					seqSet.AddNum(nums...)
-					fetched, err := c.Fetch(seqSet, fetchOpts).Collect()
-					if err != nil {
-						return fmt.Errorf("拉取邮件内容失败: %w", err)
+					filtered := make([]uint32, 0, len(nums))
+					for _, n := range nums {
+						if !fetchedSeqs[n] {
+							filtered = append(filtered, n)
+						}
 					}
-					messages = make([]Message, 0, len(fetched))
-					for _, item := range fetched {
-						messages = append(messages, p.convertIMAPMessage(item, bodySection, targetBox, folderRole))
+					if len(filtered) == 0 {
+						return nil
 					}
-					sort.SliceStable(messages, func(i, j int) bool {
-						return messages[i].Date.After(messages[j].Date)
-					})
+					sort.Slice(filtered, func(i, j int) bool { return filtered[i] < filtered[j] })
+					if len(filtered) > remain {
+						filtered = filtered[len(filtered)-remain:]
+					}
+					// 从最新到最旧按每批 10 封拉取，首批命中瞬间推给 UI 渲染
+					const searchBatchSize = 10
+					for end := len(filtered); end > 0; end -= searchBatchSize {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+						start := max(0, end-searchBatchSize)
+						chunk := filtered[start:end]
+						var seqSet imap.SeqSet
+						seqSet.AddNum(chunk...)
+						applyConnDeadline(ctx, p.pooledConn, 15*time.Second)
+						fetched, ferr := c.Fetch(seqSet, fetchOpts).Collect()
+						if ferr != nil {
+							return fmt.Errorf("拉取邮件内容失败: %w", ferr)
+						}
+						for _, n := range chunk {
+							fetchedSeqs[n] = true
+						}
+						batchMsgs := make([]Message, 0, len(fetched))
+						for _, item := range fetched {
+							batchMsgs = append(batchMsgs, p.convertIMAPMessage(item, bodySection, partialLimit, targetBox, folderRole))
+						}
+						sort.SliceStable(batchMsgs, func(i, j int) bool {
+							return batchMsgs[i].Date.After(batchMsgs[j].Date)
+						})
+						messages = append(messages, batchMsgs...)
+						if opts.OnBatch != nil && len(batchMsgs) > 0 {
+							opts.OnBatch(batchMsgs)
+						}
+					}
+					return nil
 				}
+
+				applyConnDeadline(ctx, p.pooledConn, 10*time.Second)
+				headerNums, headerOK := searchMailboxHeadersLocked(c, q)
+				if len(headerNums) > 0 {
+					if ferr := fetchSearchSeqs(headerNums, maxResults); ferr != nil {
+						return ferr
+					}
+				}
+
+				// 还有剩余配额时补查全文（正文等），且不重复扫描已成功返回 0 结果的查询
+				if len(messages) < maxResults && ctx.Err() == nil {
+					applyConnDeadline(ctx, p.pooledConn, 12*time.Second)
+					fullNums := searchMailboxFullTextLocked(c, q, headerOK)
+					if len(fullNums) > 0 {
+						if ferr := fetchSearchSeqs(fullNums, maxResults-len(messages)); ferr != nil {
+							return ferr
+						}
+					}
+				}
+
+				sort.SliceStable(messages, func(i, j int) bool {
+					return messages[i].Date.After(messages[j].Date)
+				})
 			}
 		} else {
 			// 非搜索模式：支持分页游标 BeforeSeq 与从新到旧流式分批拉取
@@ -452,7 +621,7 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 					}
 					batchMsgs := make([]Message, 0, len(fetched))
 					for _, item := range fetched {
-						batchMsgs = append(batchMsgs, p.convertIMAPMessage(item, bodySection, targetBox, folderRole))
+						batchMsgs = append(batchMsgs, p.convertIMAPMessage(item, bodySection, partialLimit, targetBox, folderRole))
 					}
 					sort.SliceStable(batchMsgs, func(i, j int) bool {
 						return batchMsgs[i].Date.After(batchMsgs[j].Date)
@@ -488,55 +657,45 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 	return result, err
 }
 
-// searchMailboxSeqNumsLocked 对当前已选中的 IMAP 文件夹执行高兼容度全文检索：
-// 1. 优先使用 RFC 3501 `TEXT` 一次覆盖所有邮件头（Subject/From/To/Cc 等）与正文；
-// 2. 若服务器不支持 TEXT 或返回空结果，回退至多字段 OR（Subject/From/To/Cc/Body）；
-// 3. 若服务器拒绝嵌套 OR，再降级逐字段查询并去重排序返回。
-func searchMailboxSeqNumsLocked(c *imapclient.Client, q string) ([]uint32, error) {
-	if sr, err := c.Search(&imap.SearchCriteria{Text: []string{q}}, nil).Wait(); err == nil {
-		if nums := sr.AllSeqNums(); len(nums) > 0 {
-			sort.Slice(nums, func(i, j int) bool { return nums[i] < nums[j] })
-			return nums, nil
-		}
-	}
-
-	multiOr := &imap.SearchCriteria{
+// searchMailboxHeadersLocked 优先查询邮件头索引（Subject/From/To/Cc），在主流 IMAP 服务器上可毫秒级返回。
+// 第二个返回值表示嵌套 OR 头部查询是否已被服务器接受执行。
+func searchMailboxHeadersLocked(c *imapclient.Client, q string) ([]uint32, bool) {
+	headerOr := &imap.SearchCriteria{
 		Or: [][2]imap.SearchCriteria{{
 			{Or: [][2]imap.SearchCriteria{{
-				{Or: [][2]imap.SearchCriteria{{
-					{Header: []imap.SearchCriteriaHeaderField{{Key: "Subject", Value: q}}},
-					{Header: []imap.SearchCriteriaHeaderField{{Key: "From", Value: q}}},
-				}}},
-				{Or: [][2]imap.SearchCriteria{{
-					{Header: []imap.SearchCriteriaHeaderField{{Key: "To", Value: q}}},
-					{Header: []imap.SearchCriteriaHeaderField{{Key: "Cc", Value: q}}},
-				}}},
+				{Header: []imap.SearchCriteriaHeaderField{{Key: "Subject", Value: q}}},
+				{Header: []imap.SearchCriteriaHeaderField{{Key: "From", Value: q}}},
 			}}},
-			{Body: []string{q}},
+			{Or: [][2]imap.SearchCriteria{{
+				{Header: []imap.SearchCriteriaHeaderField{{Key: "To", Value: q}}},
+				{Header: []imap.SearchCriteriaHeaderField{{Key: "Cc", Value: q}}},
+			}}},
 		}},
 	}
-	if sr, err := c.Search(multiOr, nil).Wait(); err == nil {
+	if sr, err := c.Search(headerOr, nil).Wait(); err == nil {
 		nums := sr.AllSeqNums()
 		sort.Slice(nums, func(i, j int) bool { return nums[i] < nums[j] })
-		return nums, nil
+		return nums, true
+	}
+	return nil, false
+}
+
+// searchMailboxFullTextLocked 补齐全文（正文/头部）检索：
+// - 若服务端支持 TEXT 且成功执行（err == nil），即使返回 0 条也立即结束，绝不对空结果重复全盘扫描；
+// - 若 TEXT 报协议错误则回退 BODY；若此前嵌套 OR 头部查询也失败，再按需补查 Subject/From。
+func searchMailboxFullTextLocked(c *imapclient.Client, q string, headerOrOK bool) []uint32 {
+	if sr, err := c.Search(&imap.SearchCriteria{Text: []string{q}}, nil).Wait(); err == nil {
+		nums := sr.AllSeqNums()
+		sort.Slice(nums, func(i, j int) bool { return nums[i] < nums[j] })
+		return nums
 	}
 
-	// 兼容拒绝嵌套 OR 的旧版 IMAP 服务器：逐字段检索并合并去重
-	singles := []*imap.SearchCriteria{
-		{Header: []imap.SearchCriteriaHeaderField{{Key: "Subject", Value: q}}},
-		{Header: []imap.SearchCriteriaHeaderField{{Key: "From", Value: q}}},
-		{Header: []imap.SearchCriteriaHeaderField{{Key: "To", Value: q}}},
-		{Header: []imap.SearchCriteriaHeaderField{{Key: "Cc", Value: q}}},
-		{Body: []string{q}},
-	}
 	seen := make(map[uint32]bool)
 	var out []uint32
-	var lastErr error
-	for _, crit := range singles {
+	appendRes := func(crit *imap.SearchCriteria) {
 		sr, err := c.Search(crit, nil).Wait()
 		if err != nil {
-			lastErr = err
-			continue
+			return
 		}
 		for _, n := range sr.AllSeqNums() {
 			if !seen[n] {
@@ -545,11 +704,15 @@ func searchMailboxSeqNumsLocked(c *imapclient.Client, q string) ([]uint32, error
 			}
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-	if len(out) == 0 && lastErr != nil {
-		return nil, lastErr
+	if !headerOrOK {
+		appendRes(&imap.SearchCriteria{Header: []imap.SearchCriteriaHeaderField{{Key: "Subject", Value: q}}})
+		appendRes(&imap.SearchCriteria{Header: []imap.SearchCriteriaHeaderField{{Key: "From", Value: q}}})
+		appendRes(&imap.SearchCriteria{Header: []imap.SearchCriteriaHeaderField{{Key: "To", Value: q}}})
+		appendRes(&imap.SearchCriteria{Header: []imap.SearchCriteriaHeaderField{{Key: "Cc", Value: q}}})
 	}
-	return out, nil
+	appendRes(&imap.SearchCriteria{Body: []string{q}})
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
 }
 
 func sortFolders(folders []Folder) {
@@ -591,7 +754,7 @@ func roleForIMAPMailbox(box string, folders []Folder) FolderRole {
 	return roleForIMAPName(box)
 }
 
-func (p *IMAPProvider) convertIMAPMessage(buf *imapclient.FetchMessageBuffer, sec *imap.FetchItemBodySection, box string, role FolderRole) Message {
+func (p *IMAPProvider) convertIMAPMessage(buf *imapclient.FetchMessageBuffer, sec *imap.FetchItemBodySection, partialLimit int64, box string, role FolderRole) Message {
 	uidStr := strconv.FormatUint(uint64(buf.UID), 10)
 	fromName, fromEmail := p.account.Email, p.account.Email
 	subject := "（无主题）"
@@ -635,7 +798,10 @@ func (p *IMAPProvider) convertIMAPMessage(buf *imapclient.FetchMessageBuffer, se
 	if len(raw) > 0 {
 		parsed = ParseMIMEBody(raw)
 	}
-	bodyTruncated := len(raw) >= imapSyncPartialBodyBytes || (buf.RFC822Size > 0 && int64(len(raw)) < buf.RFC822Size)
+	if partialLimit <= 0 {
+		partialLimit = imapSyncPartialBodyBytes
+	}
+	bodyTruncated := int64(len(raw)) >= partialLimit || (buf.RFC822Size > 0 && int64(len(raw)) < buf.RFC822Size)
 	bodyFullLoaded := !bodyTruncated && len(raw) > 0
 
 	unread := !slices.Contains(buf.Flags, imap.FlagSeen)
@@ -826,14 +992,14 @@ func (p *IMAPProvider) resolveRoleBoxLocked(c *imapclient.Client, role FolderRol
 		return ""
 	}
 
-	folders, err := p.listFoldersLocked(c, false)
+	folders, err := p.listFoldersLocked(c, false, false)
 	if err == nil {
 		if box := find(folders); box != "" {
 			return box, folders
 		}
 	}
 	// 未命中时强制刷新一次云端列表（避免首次操作或云端新建文件夹导致缓存滞后）
-	if fresh, ferr := p.listFoldersLocked(c, true); ferr == nil {
+	if fresh, ferr := p.listFoldersLocked(c, true, false); ferr == nil {
 		return find(fresh), fresh
 	}
 	return "", folders
@@ -1033,7 +1199,7 @@ func (p *IMAPProvider) MarkPromotion(ctx context.Context, remoteID string) (stri
 	}
 	var targetBox string
 	err = p.withPooledClient(ctx, func(c *imapclient.Client) error {
-		folders, _ := p.listFoldersLocked(c, false)
+		folders, _ := p.listFoldersLocked(c, false, true)
 		promoBox := findPromotionMailbox(folders)
 		targetBox = promoBox
 		if _, err := c.Select(box, nil).Wait(); err != nil {

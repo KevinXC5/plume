@@ -8,7 +8,6 @@ import (
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/command"
 
 	"github.com/KevinXC5/plume/internal/ai"
 	"github.com/KevinXC5/plume/internal/mail"
@@ -204,8 +203,8 @@ func renderAdaptiveDialog(open *myui.Signal[bool], padY, padX float32, fn func(p
 	})
 }
 
-// renderComposeDialog 随主窗口自适应的 Apple Mail 风格标准邮件撰写 / 回复 / 回复全部 / 转发弹窗：
-// 顶部工具栏 + 紧凑四行邮件头（含发件人与签名）+ 可展开格式条 + 通栏单一滚动条（正文自然衔接完整原邮件，无独立引用盒）。
+// renderComposeDialog 随主窗口自适应的标准邮件撰写 / 回复 / 回复全部 / 转发弹窗：
+// 简洁顶部栏（标题 + 存草稿 / 发送 / 关闭）+ 紧凑四行邮件头 + 常驻专业 Markdown 工具栏（内置附件入口）+ 通栏单一滚动正文区。
 func renderComposeDialog(m *MailModel) {
 	renderAdaptiveDialog(m.composeOpen, 64, 108, func(panel myui.Element) {
 		hasQuote := myui.NewMemo(func() bool {
@@ -215,7 +214,7 @@ func renderComposeDialog(m *MailModel) {
 			return len(m.composeAttachments.Get()) > 0
 		})
 
-		// 1. 顶部工具栏（标题 + 格式/附件/原文/草稿工具组 + 发送与关闭）
+		// 1. 简洁顶部栏（左：弹窗标题；右：存草稿 + 发送 + 关闭）
 		myui.Row().Style(
 			s.Width(s.Fill),
 			s.Height(46),
@@ -233,134 +232,26 @@ func renderComposeDialog(m *MailModel) {
 				myui.Text(m.composeTitle).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
 			})
 
-			// 中：Apple Mail 风格圆角胶囊工具组
-			myui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-				// 格式条开关
-				myui.Row().Style(
-					s.Height(28), s.Padding(0, 10), s.Radius(7), s.Gap(5), centerBoth,
-					s.Cursor(s.CursorPointer),
-					s.Background(func() s.Color {
-						if m.composeFormatBarOpen.Get() {
-							return colAccentSoft
-						}
-						return colCardBg
-					}),
-					s.BorderWidth(1),
-					s.BorderColor(func() s.Color {
-						if m.composeFormatBarOpen.Get() {
-							return colSelBorder
-						}
-						return colBorder
-					}),
-					s.Hover(s.Background(colNavHover)),
-					s.Pressed(s.Scale(0.96)),
-					myui.Animate(trTactile),
-				).Tooltip("显示或隐藏格式工具栏").OnClick(func() {
-					m.composeFormatBarOpen.Set(!m.composeFormatBarOpen.Peek())
-				}).Children(func() {
-					myui.Text("Aa").Style(
-						s.FontSize(12),
-						s.FontWeight(s.Semibold),
-						s.TextColor(func() s.Color {
-							if m.composeFormatBarOpen.Get() {
-								return colAccentIndigo
-							}
-							return colTextSecondary
-						}),
-					)
-					myui.Text("格式").Style(
-						s.FontSize(12),
-						s.TextColor(func() s.Color {
-							if m.composeFormatBarOpen.Get() {
-								return colTextPrimary
-							}
-							return colTextSecondary
-						}),
-					)
-				})
-
-				// 添加附件
-				myui.Row().Style(
-					s.Height(28), s.Padding(0, 10), s.Radius(7), s.Gap(5), centerBoth,
-					s.Cursor(s.CursorPointer),
-					s.Background(colCardBg),
-					s.BorderWidth(1), s.BorderColor(colBorder),
-					s.Hover(s.Background(colNavHover)),
-					s.Pressed(s.Scale(0.96)),
-					myui.Animate(trTactile),
-				).Tooltip("添加本地文件附件").OnClick(func() {
-					m.PickComposeAttachments()
-				}).Children(func() {
-					myui.Icon(icoPaperclip).Style(s.Width(13), s.Height(13), s.TextColor(colTextSecondary))
-					myui.Text(func() string {
-						n := len(m.composeAttachments.Get())
-						if n > 0 {
-							return "附件 (" + strconv.Itoa(n) + ")"
-						}
-						return "附件"
-					}).Style(s.FontSize(12), s.TextColor(colTextSecondary))
-				})
-
-				// 附带/隐藏原文开关（回复/转发时显示）
-				myui.Show(hasQuote, func() {
-					myui.Row().Style(
-						s.Height(28), s.Padding(0, 10), s.Radius(7), s.Gap(5), centerBoth,
-						s.Cursor(s.CursorPointer),
-						s.Background(func() s.Color {
-							if m.composeIncludeQuote.Get() {
-								return colAccentSoft
-							}
-							return colCardBg
-						}),
-						s.BorderWidth(1),
-						s.BorderColor(func() s.Color {
-							if m.composeIncludeQuote.Get() {
-								return colSelBorder
-							}
-							return colBorder
-						}),
-						s.Hover(s.Background(colNavHover)),
-						s.Pressed(s.Scale(0.96)),
-						myui.Animate(trTactile),
-					).Tooltip("切换是否在正文下方附带原邮件内容").OnClick(func() {
-						m.composeIncludeQuote.Set(!m.composeIncludeQuote.Peek())
-					}).Children(func() {
-						myui.Text(func() string {
-							if m.composeIncludeQuote.Get() {
-								return "已附带原文"
-							}
-							return "附带原文"
-						}).Style(
-							s.FontSize(12),
-							s.TextColor(func() s.Color {
-								if m.composeIncludeQuote.Get() {
-									return colAccentIndigo
-								}
-								return colTextSecondary
-							}),
-						)
-					})
-				})
-
-				// 存草稿
-				myui.Row().Style(
-					s.Height(28), s.Padding(0, 10), s.Radius(7), s.Gap(5), centerBoth,
-					s.Cursor(s.CursorPointer),
-					s.Background(colCardBg),
-					s.BorderWidth(1), s.BorderColor(colBorder),
-					s.Hover(s.Background(colNavHover)),
-					s.Pressed(s.Scale(0.96)),
-					myui.Animate(trTactile),
-				).Tooltip("保存到草稿箱").OnClick(func() {
-					m.SendComposedEmail(true)
-				}).Children(func() {
-					myui.Icon(icoDraft).Style(s.Width(13), s.Height(13), s.TextColor(colTextSecondary))
-					myui.Text("存草稿").Style(s.FontSize(12), s.TextColor(colTextSecondary))
-				})
-			})
-
-			// 右：Arc 单色高对比动态状态「发送」胶囊按钮（发送 -> 发送中 -> 已发送 / 发送失败）+ 关闭
+			// 右：存草稿 + 发送 + 关闭
 			myui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+				renderArcActionButton(ArcActionButtonSpec{
+					State:        m.composeDraftState,
+					Variant:      ArcBtnSecondary,
+					Height:       31,
+					PaddingX:     13,
+					FontSize:     12.5,
+					IconSize:     13.5,
+					IdleIcon:     icoDraft,
+					IdleLabel:    "存草稿",
+					PendingLabel: "保存中…",
+					SuccessLabel: "已保存",
+					ErrorLabel:   "保存失败",
+					Tooltip:      "保存到草稿箱",
+					OnClick: func() {
+						m.SendComposedEmail(true)
+					},
+				})
+
 				renderArcActionButton(ArcActionButtonSpec{
 					State:    m.composeSendState,
 					Variant:  ArcBtnPrimary,
@@ -378,7 +269,7 @@ func renderComposeDialog(m *MailModel) {
 					PendingLabel: "发送中…",
 					SuccessLabel: "已发送",
 					ErrorLabel:   "发送失败",
-					Tooltip:      "发送邮件 (⌘Enter)",
+					Tooltip:      "发送邮件",
 					OnClick: func() {
 						m.SendComposedEmail(false)
 					},
@@ -443,75 +334,77 @@ func renderComposeDialog(m *MailModel) {
 					})
 				})
 
+				hasAcctSig := myui.NewMemo(func() bool {
+					fromID := m.composeFromID.Get()
+					if fromID == "" {
+						if accts := m.accounts.Get(); len(accts) > 0 {
+							fromID = accts[0].ID
+						}
+					}
+					_, ok := m.AccountSignatureGet(fromID)
+					return ok
+				})
+				sigActive := myui.NewMemo(func() bool {
+					return hasAcctSig.Get() && m.composeSigEnabled.Get()
+				})
+
 				myui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
 					myui.Text("签名：").Style(s.FontSize(12), s.TextColor(colTextMuted))
 					myui.Row().Style(
-						s.Height(23), s.Padding(0, 9), s.Radius(6), centerBoth,
+						s.Height(23), s.Padding(0, 9), s.Radius(6), s.Gap(5), centerBoth,
 						s.Cursor(s.CursorPointer),
-						s.Background(colMetaCardBg),
-						s.BorderWidth(1), s.BorderColor(colBorder),
+						s.Background(func() s.Color {
+							if sigActive.Get() {
+								return colAccentSoft
+							}
+							return colMetaCardBg
+						}),
+						s.BorderWidth(1),
+						s.BorderColor(func() s.Color {
+							if sigActive.Get() {
+								return colSelBorder
+							}
+							return colBorder
+						}),
 						s.Hover(s.Background(colNavHover)),
+						s.Pressed(s.Scale(0.96)),
 						myui.Animate(trTactile),
-					).OnClick(func() {
+					).Tooltip("切换当前邮件签名，未配置时可直达设置").OnClick(func() {
 						m.ToggleComposeSignatureInline()
 					}).Children(func() {
+						myui.Show(sigActive, func() {
+							myui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Background(colAccentGreen), s.NoShrink(true))
+						})
 						myui.Text(func() string {
-							if m.signatureEnabled.Get() {
+							if !hasAcctSig.Get() {
+								return "未配置"
+							}
+							if m.composeSigEnabled.Get() {
 								return "开启"
 							}
-							return "无"
-						}).Style(s.FontSize(11.5), s.TextColor(colTextPrimary))
+							return "关闭"
+						}).Style(
+							s.FontSize(11.5),
+							s.FontWeight(func() s.Weight {
+								if sigActive.Get() {
+									return s.Medium
+								}
+								return s.Regular
+							}),
+							s.TextColor(func() s.Color {
+								if !hasAcctSig.Get() {
+									return colTextMuted
+								}
+								return colTextPrimary
+							}),
+						)
 					})
 				})
 			})
 		})
 
-		// 3. 可展开格式快捷工具条（点击顶部「格式」平滑显隐）
-		myui.Show(m.composeFormatBarOpen, func() {
-			myui.Row().Style(
-				s.Width(s.Fill),
-				s.Padding(6, 20),
-				s.Background(colMetaCardBg),
-				s.BorderWidth(0, 0, 1, 0),
-				s.BorderColor(colBorderSubtle),
-				s.Align(s.Center),
-				s.Gap(6),
-				s.Wrap(true),
-				s.Enter(s.Opacity(0), s.Y(-4)),
-				s.Exit(s.Opacity(0), s.Y(-4)),
-				myui.Animate(trExpandPanel),
-			).Children(func() {
-				fmtBtns := []struct {
-					label   string
-					snippet string
-					tip     string
-				}{
-					{"B", "**加粗文字**", "插入加粗格式"},
-					{"I", "*斜体文字*", "插入斜体格式"},
-					{"标题", "\n## 小标题\n", "插入标题"},
-					{"• 列表", "\n- 列表项\n", "插入无序列表"},
-					{"1. 序号", "\n1. 第一项\n", "插入有序列表"},
-					{"引用", "\n> 引用内容\n", "插入引用块"},
-					{"分割线", "\n---\n", "插入分割线"},
-				}
-				for _, fb := range fmtBtns {
-					item := fb
-					myui.Row().Style(
-						s.Height(24), s.Padding(0, 9), s.Radius(6), centerBoth,
-						s.Cursor(s.CursorPointer),
-						s.Background(colCardBg),
-						s.BorderWidth(1), s.BorderColor(colBorder),
-						s.Hover(s.Background(colNavHover), s.BorderColor(colBorderStrong)),
-						s.Pressed(s.Scale(0.96)),
-						myui.Animate(trTactile),
-					).Tooltip(item.tip).OnClick(func() {
-						m.InsertComposeFormat(item.snippet)
-					}).Children(func() {
-						myui.Text(item.label).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
-					})
-				}
-			})
-		})
+		// 3. 默认常驻的专业 Markdown 格式与附件工具栏
+		renderComposeMarkdownToolbar(m, hasQuote, hasAttachments)
 
 		// 4. 已添加的本地附件胶囊栏
 		myui.Show(hasAttachments, func() {
@@ -670,6 +563,188 @@ func renderComposeDialog(m *MailModel) {
 						})
 					})
 				})
+			})
+		})
+	})
+}
+
+// renderComposeMarkdownToolbar 渲染默认展开的专业分组式 Markdown 格式与附件工具栏。
+func renderComposeMarkdownToolbar(m *MailModel, hasQuote, hasAttachments *myui.Memo[bool]) {
+	type mdToolItem struct {
+		icon    *myui.SVG
+		snippet string
+		tip     string
+	}
+	groups := [][]mdToolItem{
+		{
+			{icoMdHeading, "\n## 标题\n", "标题"},
+			{icoMdBold, "**加粗文字**", "加粗"},
+			{icoMdItalic, "*斜体文字*", "斜体"},
+			{icoMdStrikethrough, "~~删除线文字~~", "删除线"},
+			{icoCode, "`代码`", "行内代码"},
+		},
+		{
+			{icoMdList, "\n- 列表项\n", "无序列表"},
+			{icoMdListOrdered, "\n1. 列表项\n", "有序列表"},
+			{icoMdListTodo, "\n- [ ] 待办事项\n", "任务列表"},
+			{icoMdQuote, "\n> 引用内容\n", "引用"},
+		},
+		{
+			{icoMdCodeBlock, "\n```\n代码内容\n```\n", "代码块"},
+			{icoMdLink, "[链接文字](https://)", "链接"},
+			{icoMdDivider, "\n---\n", "分割线"},
+		},
+	}
+
+	renderSep := func() {
+		myui.Box().Style(
+			s.Width(1),
+			s.Height(14),
+			s.Margin(0, 5),
+			s.Background(colBorderStrong),
+			s.NoShrink(true),
+		)
+	}
+
+	myui.Row().Style(
+		s.Width(s.Fill),
+		s.Padding(5, 16),
+		s.Background(colMetaCardBg),
+		s.BorderWidth(0, 0, 1, 0),
+		s.BorderColor(colBorderSubtle),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+		s.Gap(8),
+	).Children(func() {
+		// 左：分组式 Markdown 图标工具条 + 添加附件
+		myui.Row().Style(s.Align(s.Center), s.Gap(2), s.Wrap(true), s.MinWidth(0), s.Grow(1)).Children(func() {
+			for gi, grp := range groups {
+				if gi > 0 {
+					renderSep()
+				}
+				for _, item := range grp {
+					tool := item
+					myui.Row().Style(
+						s.Width(28),
+						s.Height(26),
+						s.Radius(6),
+						centerBoth,
+						s.Cursor(s.CursorPointer),
+						s.Background(s.Transparent),
+						s.Hover(s.Background(colNavHover)),
+						s.Pressed(s.Scale(0.93)),
+						myui.Animate(trTactile),
+					).Tooltip(tool.tip).OnClick(func() {
+						m.InsertComposeFormat(tool.snippet)
+					}).Children(func() {
+						myui.Icon(tool.icon).Style(s.Width(14.5), s.Height(14.5), s.TextColor(colTextSecondary))
+					})
+				}
+			}
+
+			renderSep()
+
+			// 添加附件按钮（内置于工具栏中，有附件时展示圆角计数徽标）
+			myui.Row().Style(
+				s.Height(26),
+				s.Padding(0, 8),
+				s.Radius(6),
+				s.Gap(5),
+				s.Align(s.Center),
+				s.Cursor(s.CursorPointer),
+				s.Background(func() s.Color {
+					if hasAttachments.Get() {
+						return colAccentSoft
+					}
+					return s.Transparent
+				}),
+				s.Hover(s.Background(colNavHover)),
+				s.Pressed(s.Scale(0.95)),
+				myui.Animate(trTactile),
+			).Tooltip("添加附件").OnClick(func() {
+				m.PickComposeAttachments()
+			}).Children(func() {
+				myui.Icon(icoPaperclip).Style(
+					s.Width(14),
+					s.Height(14),
+					s.TextColor(func() s.Color {
+						if hasAttachments.Get() {
+							return colTextPrimary
+						}
+						return colTextSecondary
+					}),
+				)
+				myui.Text("附件").Style(
+					s.FontSize(12),
+					s.FontWeight(s.Medium),
+					s.TextColor(func() s.Color {
+						if hasAttachments.Get() {
+							return colTextPrimary
+						}
+						return colTextSecondary
+					}),
+				)
+				myui.Show(hasAttachments, func() {
+					myui.Row().Style(
+						s.Height(16),
+						s.MinWidth(16),
+						s.Padding(0, 4),
+						s.Radius(999),
+						centerBoth,
+						s.Background(colBadgeDarkBg),
+					).Children(func() {
+						myui.Text(func() string {
+							return strconv.Itoa(len(m.composeAttachments.Get()))
+						}).Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(colBadgeDarkFg))
+					})
+				})
+			})
+		})
+
+		// 右：回复/转发存在原邮件时的「附带原文」切换开关
+		myui.Show(hasQuote, func() {
+			myui.Row().Style(
+				s.Height(24),
+				s.Padding(0, 9),
+				s.Radius(6),
+				s.Gap(5),
+				centerBoth,
+				s.NoShrink(true),
+				s.Cursor(s.CursorPointer),
+				s.Background(func() s.Color {
+					if m.composeIncludeQuote.Get() {
+						return colAccentSoft
+					}
+					return colCardBg
+				}),
+				s.BorderWidth(1),
+				s.BorderColor(func() s.Color {
+					if m.composeIncludeQuote.Get() {
+						return colSelBorder
+					}
+					return colBorder
+				}),
+				s.Hover(s.Background(colNavHover)),
+				s.Pressed(s.Scale(0.96)),
+				myui.Animate(trTactile),
+			).Tooltip("切换是否在正文下方附带原邮件内容").OnClick(func() {
+				m.composeIncludeQuote.Set(!m.composeIncludeQuote.Peek())
+			}).Children(func() {
+				myui.Text(func() string {
+					if m.composeIncludeQuote.Get() {
+						return "已附带原文"
+					}
+					return "附带原文"
+				}).Style(
+					s.FontSize(11.5),
+					s.FontWeight(s.Medium),
+					s.TextColor(func() s.Color {
+						if m.composeIncludeQuote.Get() {
+							return colTextPrimary
+						}
+						return colTextSecondary
+					}),
+				)
 			})
 		})
 	})
@@ -2035,41 +2110,263 @@ func renderSettingsReadingTab(m *MailModel) {
 }
 
 func renderSettingsComposeTab(m *MailModel) {
+	hasAccounts := myui.NewMemo(func() bool {
+		return len(m.accounts.Get()) > 0
+	})
+	noAccounts := myui.NewMemo(func() bool {
+		return len(m.accounts.Get()) == 0
+	})
+	activeSigAcctID := myui.NewMemo(func() string {
+		accts := m.accounts.Get()
+		if len(accts) == 0 {
+			return ""
+		}
+		cur := strings.TrimSpace(m.sigEditAccountID.Get())
+		for _, a := range accts {
+			if a.ID == cur {
+				return cur
+			}
+		}
+		return accts[0].ID
+	})
+	hasDraftOrSavedSig := myui.NewMemo(func() bool {
+		if strings.TrimSpace(m.signatureText.Get()) != "" {
+			return true
+		}
+		_, ok := m.AccountSignatureGet(activeSigAcctID.Get())
+		return ok
+	})
+
 	myui.Column().Style(s.Width(s.Fill), s.Padding(22, 24), s.Gap(16)).Children(func() {
 		renderSettingsCard(func() {
-			renderSettingsRow("启用邮件签名", "撰写与回复邮件时自动附加签名", func() {
-				renderSettingsToggle(m.signatureEnabled, func(v bool) { m.SetSignatureEnabled(v) })
+			// 1. 卡片头部：按邮箱独立配置说明
+			myui.Column().Style(s.Width(s.Fill), s.Padding(12, 0, 10, 0), s.Gap(3)).Children(func() {
+				myui.Text("邮箱独立签名").Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
+				myui.Text("为每个邮箱分别配置专属签名，配置后发邮件时默认开启并随发件人自动切换").Style(s.FontSize(12), s.TextColor(colTextMuted))
 			})
-			renderSettingsDivider()
-			myui.Column().Style(s.Width(s.Fill), s.Padding(12, 0, 14, 0), s.Gap(10)).Children(func() {
-				myui.Text("签名内容").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
-				myui.TextAreaBase(m.signatureText).
-					Placeholder("例如：Alex\nProduct Engineering").
-					Style(
-						s.Width(s.Fill),
-						s.Height(104),
-						s.Padding(10, 12),
-						s.Radius(9),
-						s.Background(colCardBg),
-						s.BorderWidth(1),
-						s.BorderColor(colBorder),
-						s.FontSize(13),
-						s.LineHeight(1.55),
-						s.TextColor(colTextPrimary),
-					)
-				myui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
-					renderArcActionButton(ArcActionButtonSpec{
-						State:        m.sigSaveState,
-						Variant:      ArcBtnPrimary,
-						Height:       33,
-						PaddingX:     16,
-						FontSize:     12.5,
-						IconSize:     13,
-						IdleLabel:    "保存签名",
-						SuccessLabel: "已保存",
-						OnClick: func() {
-							m.SaveSignature()
-						},
+
+			// 无账号引导态
+			myui.Show(noAccounts, func() {
+				myui.Row().Style(
+					s.Width(s.Fill), s.Padding(14, 16), s.Radius(10),
+					s.Background(colSubtleBg), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12),
+				).Children(func() {
+					myui.Text("添加邮箱账号后即可为各邮箱单独配置签名").Style(s.FontSize(12.5), s.TextColor(colTextSecondary))
+					myui.Row().Style(
+						styleSecondaryBtn, s.Height(29), s.Padding(0, 12),
+					).OnClick(func() {
+						m.settingsOpen.Set(false)
+						m.OpenManageAccounts()
+					}).Children(func() {
+						myui.Text("添加邮箱").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+					})
+				})
+				myui.Box().Style(s.Height(10))
+			})
+
+			// 有账号时的多邮箱独立签名配置区
+			myui.Show(hasAccounts, func() {
+				// 2. 横向邮箱切换胶囊栏（带品牌 Logo + 简称 + 签名状态圆点）
+				myui.Row().Style(
+					s.Width(s.Fill),
+					s.Padding(2, 0, 12, 0),
+					s.Gap(8),
+					s.Wrap(true),
+					s.Align(s.Center),
+				).Children(func() {
+					myui.For(m.accounts, func(a mail.AccountConfig) string { return a.ID }, func(a mail.AccountConfig) {
+						acct := a
+						isCur := myui.NewMemo(func() bool {
+							return activeSigAcctID.Get() == acct.ID
+						})
+						hasSig := myui.NewMemo(func() bool {
+							_, ok := m.AccountSignatureGet(acct.ID)
+							return ok
+						})
+						sigOn := myui.NewMemo(func() bool {
+							cfg, ok := m.AccountSignatureGet(acct.ID)
+							return ok && cfg.Enabled
+						})
+						label := strings.TrimSpace(acct.Label)
+						if label == "" {
+							label = acct.Email
+						}
+
+						myui.Row().Style(
+							s.Height(32),
+							s.Padding(0, 11),
+							s.Radius(9),
+							s.Gap(7),
+							s.Align(s.Center),
+							s.Cursor(s.CursorPointer),
+							s.Background(func() s.Color {
+								if isCur.Get() {
+									return colAccentSoft
+								}
+								return colCardBg
+							}),
+							s.BorderWidth(1),
+							s.BorderColor(func() s.Color {
+								if isCur.Get() {
+									return colArcSelBorder
+								}
+								return colBorder
+							}),
+							s.Hover(s.Background(colNavHover)),
+							s.Pressed(s.Scale(0.97)),
+							myui.Animate(trTactile),
+						).Tooltip(acct.Email).OnClick(func() {
+							m.SelectSignatureAccount(acct.ID)
+						}).Children(func() {
+							renderProviderBadge(acct.Provider, 15)
+							myui.Text(label).Style(
+								s.FontSize(12.5),
+								s.FontWeight(func() s.Weight {
+									if isCur.Get() {
+										return s.Semibold
+									}
+									return s.Medium
+								}),
+								s.TextColor(func() s.Color {
+									if isCur.Get() {
+										return colTextPrimary
+									}
+									return colTextSecondary
+								}),
+								s.SingleLine(true),
+							)
+							myui.Show(hasSig, func() {
+								myui.Box().Style(
+									s.Width(6), s.Height(6), s.Radius(3), s.NoShrink(true),
+									s.Background(func() s.Color {
+										if sigOn.Get() {
+											return colAccentGreen
+										}
+										return colTextSubtle
+									}),
+								)
+							})
+						})
+					})
+				})
+
+				renderSettingsDivider()
+
+				// 3. 当前选中邮箱地址 + 签名状态徽标
+				myui.Row().Style(
+					s.Width(s.Fill), s.Padding(11, 0, 2, 0),
+					s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10),
+				).Children(func() {
+					myui.Row().Style(s.Align(s.Center), s.Gap(8), s.MinWidth(0), s.Grow(1)).Children(func() {
+						myui.Text("当前配置邮箱").Style(s.FontSize(12), s.TextColor(colTextMuted), s.NoShrink(true))
+						myui.Text(func() string {
+							id := activeSigAcctID.Get()
+							for _, a := range m.accounts.Get() {
+								if a.ID == id {
+									return a.Email
+								}
+							}
+							return ""
+						}).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colTextPrimary), s.SingleLine(true))
+					})
+
+					myui.Row().Style(
+						s.Height(22), s.Padding(0, 8), s.Radius(999), centerBoth, s.NoShrink(true),
+						s.Background(func() s.Color {
+							cfg, ok := m.AccountSignatureGet(activeSigAcctID.Get())
+							if ok && cfg.Enabled {
+								return colSuccessSoft
+							}
+							return colSubtleBg
+						}),
+					).Children(func() {
+						myui.Text(func() string {
+							cfg, ok := m.AccountSignatureGet(activeSigAcctID.Get())
+							if !ok {
+								return "未配置"
+							}
+							if cfg.Enabled {
+								return "默认开启"
+							}
+							return "已保存 · 默认关闭"
+						}).Style(
+							s.FontSize(11),
+							s.FontWeight(s.Medium),
+							s.TextColor(func() s.Color {
+								cfg, ok := m.AccountSignatureGet(activeSigAcctID.Get())
+								if ok && cfg.Enabled {
+									return colArcSuccessFg
+								}
+								return colTextMuted
+							}),
+						)
+					})
+				})
+
+				// 4. 默认开启开关
+				renderSettingsRow("发邮件时默认开启", "使用当前邮箱撰写或回复邮件时自动附加签名", func() {
+					renderSettingsToggle(m.signatureEnabled, func(v bool) { m.SetSignatureEnabled(v) })
+				})
+
+				// 5. 签名编辑区与底部操作行
+				myui.Column().Style(s.Width(s.Fill), s.Padding(2, 0, 14, 0), s.Gap(10)).Children(func() {
+					myui.Text("签名内容").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
+					myui.TextAreaBase(m.signatureText).
+						Placeholder("例如：Alex Chen\nProduct Engineering").
+						Style(
+							s.Width(s.Fill),
+							s.Height(112),
+							s.Padding(10, 12),
+							s.Radius(9),
+							s.Background(colCardBg),
+							s.BorderWidth(1),
+							s.BorderColor(colBorder),
+							s.FontSize(13),
+							s.LineHeight(1.55),
+							s.TextColor(colTextPrimary),
+						)
+					myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+						myui.Text(func() string {
+							if strings.TrimSpace(m.signatureText.Get()) == "" {
+								return "填写签名并保存后，该邮箱发邮件将默认开启签名"
+							}
+							if m.signatureEnabled.Get() {
+								return "发邮件时将以 -- 分隔并自动附加在正文末尾"
+							}
+							return "保存后可在写邮件窗口右上角按需临时开启"
+						}).Style(s.FontSize(11.5), s.TextColor(colTextMuted))
+
+						myui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+							myui.Show(hasDraftOrSavedSig, func() {
+								myui.Row().Style(
+									s.Height(33), s.Padding(0, 12), s.Radius(999), centerBoth,
+									s.Cursor(s.CursorPointer),
+									s.Background(colArcSecondaryBg),
+									s.BorderWidth(1), s.BorderColor(colBorderStrong),
+									s.Hover(s.Background(colArcSecondaryHover)),
+									s.Pressed(s.Scale(0.96)),
+									myui.Animate(trTactile),
+								).OnClick(func() {
+									m.ClearSignature()
+								}).Children(func() {
+									myui.Text("清空").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
+								})
+							})
+
+							renderArcActionButton(ArcActionButtonSpec{
+								State:        m.sigSaveState,
+								Variant:      ArcBtnPrimary,
+								Height:       33,
+								PaddingX:     16,
+								FontSize:     12.5,
+								IconSize:     13,
+								IdleLabel:    "保存签名",
+								SuccessLabel: "已保存",
+								OnClick: func() {
+									m.SaveSignature()
+								},
+							})
+						})
 					})
 				})
 			})
@@ -3048,76 +3345,528 @@ func renderSettingsAccountsTab(m *MailModel) {
 	})
 }
 
-func renderCommandPalette(m *MailModel) {
-	items := myui.NewMemoFunc(func() []command.Item {
-		out := []command.Item{
-			{ID: "act:compose", Title: "写邮件", Detail: "新建邮件", Keywords: "compose write mail 新建 写信", Shortcut: command.Shortcut{Mods: myui.Cmd, Key: myui.KeyN}},
-			{ID: "act:accounts", Title: "邮箱账号管理", Detail: "添加或编辑邮箱", Keywords: "gmail imap qq 163 icloud 账号 登录"},
-			{ID: "act:refresh", Title: "同步所有邮箱", Detail: "刷新邮件列表", Keywords: "refresh sync 刷新 同步", Shortcut: command.Shortcut{Mods: myui.Cmd, Key: myui.KeyR}},
-			{ID: "act:readall", Title: "全部设为已读", Detail: "将当前列表未读邮件标记为已读", Keywords: "read all 已读"},
-			{ID: "act:settings", Title: "打开设置", Detail: "外观、阅读、撰写、AI 与更新", Keywords: "settings update 更新 设置", Shortcut: command.Shortcut{Mods: myui.Cmd, Key: myui.KeyComma}},
-			{ID: "act:ai-settings", Title: "AI 助手设置", Detail: "配置模型供应商与 API Key", Keywords: "ai llm deepseek openai api key 模型 设置"},
-			{ID: "act:ai", Title: "AI 摘要", Detail: "展开或收起当前邮件摘要", Keywords: "ai summary 摘要"},
-			{ID: "act:reply", Title: "回复当前邮件", Detail: "打开回复窗口", Keywords: "reply 回复"},
-			{ID: "act:replyall", Title: "回复全部", Detail: "回复发件人及所有抄送人", Keywords: "reply all 回复全部"},
-			{ID: "act:forward", Title: "转发当前邮件", Detail: "转发当前邮件内容", Keywords: "forward 转发"},
-			{ID: "act:star", Title: "标星 / 取消标星", Detail: "切换红旗标星", Keywords: "star flag 标星 红旗"},
-			{ID: "view:all-inbox", Title: "前往 · 所有收件箱", Detail: "快捷视图", Keywords: "inbox 收件箱"},
-			{ID: "view:all-unread", Title: "前往 · 所有未读", Detail: "快捷视图", Keywords: "unread 未读"},
-			{ID: "view:flagged", Title: "前往 · 红旗邮件", Detail: "快捷视图", Keywords: "flag 红旗 标星"},
-			{ID: "view:sent", Title: "前往 · 已发送", Detail: "快捷视图", Keywords: "sent 已发送"},
-		}
-		for _, e := range m.messages.Get() {
-			if e.Deleted {
-				continue
-			}
-			ts, _, _ := mail.FormatMessageTimes(e.Date)
-			out = append(out, command.Item{
-				ID:       "mail:" + e.ID,
-				Title:    e.FromName + " · " + e.Subject,
-				Detail:   e.AccountLabel + " · " + ts,
-				Keywords: e.FromName + " " + e.FromEmail + " " + e.Subject + " " + e.AccountLabel,
-			})
-		}
-		return out
-	}, nil)
+type paletteEntry struct {
+	ID          string
+	Group       string // "快捷操作" | "前往视图" | "最近邮件"
+	Title       string
+	Detail      string
+	Keywords    string
+	Shortcuts   []string // 如 ["⌘", "N"]
+	Icon        *myui.SVG
+	AvatarName  string // 邮件条目发件人姓名（非空时渲染头像圆标）
+	AvatarEmail string
+	SectionHead bool // 渲染时标记是否为所在分组的首项
+}
 
-	command.Palette(m.palette, items, func(id string) {
-		switch {
-		case id == "act:compose":
-			m.OpenCompose("", "", "")
-		case id == "act:accounts":
-			m.OpenManageAccounts()
-		case id == "act:refresh":
-			m.RefreshInbox()
-		case id == "act:readall":
-			m.MarkAllCurrentRead()
-		case id == "act:settings":
-			m.settingsOpen.Set(true)
-		case id == "act:ai-settings":
-			m.OpenAISettings()
-		case id == "act:ai":
-			m.ToggleAISummary()
-		case id == "act:reply":
-			m.OpenReplyCompose("回复", "")
-		case id == "act:replyall":
-			m.OpenReplyCompose("回复全部", "")
-		case id == "act:forward":
-			m.OpenReplyCompose("转发", "")
-		case id == "act:star":
-			if cur := m.selectedMessage.Peek(); cur != nil {
-				m.ToggleStar(cur.ID)
-			}
-		case strings.HasPrefix(id, "view:"):
-			m.SelectQuickView(QuickViewID(strings.TrimPrefix(id, "view:")))
-		case strings.HasPrefix(id, "mail:"):
-			mailID := strings.TrimPrefix(id, "mail:")
-			m.activeScope.Set(ScopeQuick)
-			m.activeView.Set(ViewAllInbox)
-			m.activeAccountID.Set("")
-			m.activeFolderID.Set("")
-			m.SelectMessage(mailID)
+func renderCommandPalette(m *MailModel) {
+	// 关闭时自动清空检索词，保证每次 ⌘K 打开都清爽就绪
+	myui.Watch(m.palette.Open.Get, func(open, _ bool) {
+		if !open {
+			m.palette.Query.Set("")
 		}
+	})
+
+	myui.DialogBase(m.palette.Open, func(backdrop, panel myui.Element) {
+		activeID := myui.NewSignal("")
+
+		// 汇总所有可执行命令、快捷视图与邮件条目，并按关键词实时过滤与分组标记
+		filtered := myui.NewMemoFunc(func() []paletteEntry {
+			q := strings.ToLower(strings.TrimSpace(m.palette.Query.Get()))
+			terms := strings.Fields(q)
+			matches := func(e paletteEntry) bool {
+				if len(terms) == 0 {
+					return true
+				}
+				hay := strings.ToLower(e.Title + " " + e.Detail + " " + e.Keywords + " " + e.Group)
+				for _, t := range terms {
+					if !strings.Contains(hay, t) {
+						return false
+					}
+				}
+				return true
+			}
+
+			base := []paletteEntry{
+				{ID: "act:compose", Group: "快捷操作", Title: "写邮件", Detail: "新建邮件", Keywords: "compose write mail 新建 写信", Shortcuts: primaryModifierTokens("N"), Icon: icoCompose},
+				{ID: "act:refresh", Group: "快捷操作", Title: "同步所有邮箱", Detail: "刷新全部账号邮件列表", Keywords: "refresh sync 刷新 同步", Shortcuts: primaryModifierTokens("R"), Icon: icoRefresh},
+				{ID: "act:accounts", Group: "快捷操作", Title: "邮箱账号管理", Detail: "添加或编辑邮箱账号", Keywords: "gmail imap qq 163 icloud 账号 登录", Icon: icoMail},
+				{ID: "act:readall", Group: "快捷操作", Title: "全部设为已读", Detail: "将当前列表未读邮件标记为已读", Keywords: "read all 已读", Icon: icoCheckDouble},
+				{ID: "act:ai", Group: "快捷操作", Title: "AI 摘要", Detail: "展开或收起当前邮件智能摘要", Keywords: "ai summary 摘要", Icon: icoSparkles},
+				{ID: "act:reply", Group: "快捷操作", Title: "回复当前邮件", Detail: "向发件人撰写回复", Keywords: "reply 回复", Icon: icoReply},
+				{ID: "act:replyall", Group: "快捷操作", Title: "回复全部", Detail: "回复发件人及所有抄送人", Keywords: "reply all 回复全部", Icon: icoReplyAll},
+				{ID: "act:forward", Group: "快捷操作", Title: "转发当前邮件", Detail: "转发当前邮件内容", Keywords: "forward 转发", Icon: icoForward},
+				{ID: "act:star", Group: "快捷操作", Title: "标星 / 取消标星", Detail: "切换红旗标星状态", Keywords: "star flag 标星 红旗", Icon: icoStar},
+				{ID: "act:settings", Group: "快捷操作", Title: "打开设置", Detail: "外观、阅读、撰写、AI 与更新", Keywords: "settings update 更新 设置", Shortcuts: primaryModifierTokens(","), Icon: icoSettings},
+				{ID: "act:ai-settings", Group: "快捷操作", Title: "AI 助手设置", Detail: "配置模型供应商与 API Key", Keywords: "ai llm deepseek openai api key 模型 设置", Icon: icoSliders},
+
+				{ID: "view:all-inbox", Group: "前往视图", Title: "所有收件箱", Detail: "聚合查看全部邮箱收件箱", Keywords: "inbox 收件箱", Icon: icoInbox},
+				{ID: "view:all-unread", Group: "前往视图", Title: "所有未读", Detail: "仅查看尚未阅读的邮件", Keywords: "unread 未读", Icon: icoMailUnread},
+				{ID: "view:flagged", Group: "前往视图", Title: "红旗邮件", Detail: "查看已标星的重要邮件", Keywords: "flag 红旗 标星", Icon: icoFlag},
+				{ID: "view:sent", Group: "前往视图", Title: "已发送", Detail: "查看已发出的邮件记录", Keywords: "sent 已发送", Icon: icoSend},
+			}
+
+			out := make([]paletteEntry, 0, len(base)+12)
+			for _, item := range base {
+				if matches(item) {
+					out = append(out, item)
+				}
+			}
+
+			// 邮件条目：无检索词时展示最近 6 封，有检索词时最多展示 20 封匹配邮件，兼顾速度与覆盖
+			mailLimit := 6
+			if len(terms) > 0 {
+				mailLimit = 20
+			}
+			mailCount := 0
+			for _, e := range m.messages.Get() {
+				if e.Deleted {
+					continue
+				}
+				ts, _, _ := mail.FormatMessageTimes(e.Date)
+				entry := paletteEntry{
+					ID:          "mail:" + e.ID,
+					Group:       "最近邮件",
+					Title:       e.Subject,
+					Detail:      e.FromName + " · " + e.AccountLabel + " · " + ts,
+					Keywords:    e.FromName + " " + e.FromEmail + " " + e.Subject + " " + e.AccountLabel,
+					AvatarName:  e.FromName,
+					AvatarEmail: e.FromEmail,
+				}
+				if len(terms) > 0 {
+					entry.Group = "匹配邮件"
+				}
+				if matches(entry) {
+					out = append(out, entry)
+					mailCount++
+					if mailCount >= mailLimit {
+						break
+					}
+				}
+			}
+
+			lastGroup := ""
+			for i := range out {
+				if out[i].Group != lastGroup {
+					out[i].SectionHead = true
+					lastGroup = out[i].Group
+				}
+			}
+			return out
+		}, nil)
+
+		// 纯派生选中项 ID：若当前 activeID 仍在过滤结果中则保持，否则自动回落首项（零 Effect 写信号）
+		resolvedActiveID := myui.NewMemo(func() string {
+			list := filtered.Get()
+			if len(list) == 0 {
+				return ""
+			}
+			cur := activeID.Get()
+			for _, it := range list {
+				if it.ID == cur {
+					return cur
+				}
+			}
+			return list[0].ID
+		})
+
+		hasQuery := myui.NewMemo(func() bool {
+			return strings.TrimSpace(m.palette.Query.Get()) != ""
+		})
+		isEmpty := myui.NewMemo(func() bool {
+			return len(filtered.Get()) == 0
+		})
+
+		runAction := func(id string) {
+			if id == "" {
+				return
+			}
+			m.palette.Open.Set(false)
+			switch {
+			case id == "act:compose":
+				m.OpenCompose("", "", "")
+			case id == "act:accounts":
+				m.OpenManageAccounts()
+			case id == "act:refresh":
+				m.RefreshInbox()
+			case id == "act:readall":
+				m.MarkAllCurrentRead()
+			case id == "act:settings":
+				m.settingsOpen.Set(true)
+			case id == "act:ai-settings":
+				m.OpenAISettings()
+			case id == "act:ai":
+				m.ToggleAISummary()
+			case id == "act:reply":
+				m.OpenReplyCompose("回复", "")
+			case id == "act:replyall":
+				m.OpenReplyCompose("回复全部", "")
+			case id == "act:forward":
+				m.OpenReplyCompose("转发", "")
+			case id == "act:star":
+				if cur := m.selectedMessage.Peek(); cur != nil {
+					m.ToggleStar(cur.ID)
+				}
+			case strings.HasPrefix(id, "view:"):
+				m.SelectQuickView(QuickViewID(strings.TrimPrefix(id, "view:")))
+			case strings.HasPrefix(id, "mail:"):
+				mailID := strings.TrimPrefix(id, "mail:")
+				m.activeScope.Set(ScopeQuick)
+				m.activeView.Set(ViewAllInbox)
+				m.activeAccountID.Set("")
+				m.activeFolderID.Set("")
+				m.SelectMessage(mailID)
+			}
+		}
+
+		stepSelection := func(delta int) {
+			list := filtered.Peek()
+			if len(list) == 0 {
+				return
+			}
+			cur := resolvedActiveID.Peek()
+			idx := 0
+			for i, it := range list {
+				if it.ID == cur {
+					idx = i
+					break
+				}
+			}
+			next := idx + delta
+			if next < 0 {
+				next = len(list) - 1
+			} else if next >= len(list) {
+				next = 0
+			}
+			activeID.Set(list[next].ID)
+		}
+
+		handleKey := func(k myui.KeyEvent) bool {
+			if k.Mods != 0 {
+				return false
+			}
+			switch k.Key {
+			case myui.KeyDown:
+				stepSelection(1)
+				return true
+			case myui.KeyUp:
+				stepSelection(-1)
+				return true
+			case myui.KeyPageDown:
+				stepSelection(6)
+				return true
+			case myui.KeyPageUp:
+				stepSelection(-6)
+				return true
+			case myui.KeyEscape:
+				m.palette.Open.Set(false)
+				return true
+			default:
+				return false
+			}
+		}
+
+		backdrop.Style(
+			s.Padding(86, 24, 36, 24),
+			s.Background(s.RGBA(0, 0, 0, 0.36)),
+			s.Align(s.Center),
+			s.Justify(s.Start),
+		)
+
+		panel.Style(
+			s.Width(680),
+			s.MaxWidth(s.Percent(92)),
+			s.Height(540),
+			s.MaxHeight(s.Percent(84)),
+			s.Padding(0),
+			s.Radius(16),
+			s.Background(colCardBg),
+			s.BorderWidth(1),
+			s.BorderColor(colBorder),
+			s.Shadow(s.BoxShadow{X: 0, Y: 24, Blur: 64, Color: colModalShadow}),
+			s.Overflow(s.Clip),
+			s.Enter(s.Opacity(0), s.Scale(0.97), s.Y(-8)),
+			s.Exit(s.Opacity(0), s.Scale(0.98), s.Y(-4)),
+			myui.Animate(trDialog),
+		).OnKey(handleKey)
+
+		// 1. 顶部无边框一体化搜索栏
+		myui.Row().Style(
+			s.Width(s.Fill),
+			s.Height(54),
+			s.Padding(0, 18),
+			s.Background(colCardBg),
+			s.BorderWidth(0, 0, 1, 0),
+			s.BorderColor(colBorderSubtle),
+			s.Align(s.Center),
+			s.Gap(11),
+		).Children(func() {
+			myui.Icon(icoSearch).Style(s.Width(16), s.Height(16), s.TextColor(colTextMuted), s.NoShrink(true))
+
+			input := myui.TextInputBase(m.palette.Query).
+				Placeholder("搜索命令、视图或邮件…").
+				OnSubmit(func() {
+					runAction(resolvedActiveID.Peek())
+				}).
+				Style(
+					s.Grow(1),
+					s.MinWidth(0),
+					s.FontSize(14.5),
+					s.TextColor(colTextPrimary),
+					s.Background(s.Transparent),
+				)
+			input.AutoFocus().FocusRing(false).OnKey(handleKey)
+
+			myui.Show(hasQuery, func() {
+				myui.Row().Style(
+					s.Width(22), s.Height(22), s.Radius(6), centerBoth, s.NoShrink(true),
+					s.Cursor(s.CursorPointer),
+					s.Background(colSubtleBg),
+					s.Hover(s.Background(colNavHover)),
+					s.Pressed(s.Scale(0.92)),
+					myui.Animate(trTactile),
+				).Tooltip("清空搜索").OnClick(func() {
+					m.palette.Query.Set("")
+				}).Children(func() {
+					myui.Icon(icoClose).Style(s.Width(12), s.Height(12), s.TextColor(colTextMuted))
+				})
+			})
+
+			myui.Row().Style(
+				s.Height(22), s.Padding(0, 7), s.Radius(6), centerBoth, s.NoShrink(true),
+				s.Background(colMetaCardBg),
+				s.BorderWidth(1), s.BorderColor(colBorderStrong),
+				s.Cursor(s.CursorPointer),
+				s.Hover(s.Background(colNavHover)),
+				myui.Animate(trTactile),
+			).OnClick(func() {
+				m.palette.Open.Set(false)
+			}).Children(func() {
+				myui.Text("ESC").Style(s.FontSize(10.5), s.FontWeight(s.Medium), s.TextColor(colTextMuted))
+			})
+		})
+
+		// 2. 分组命令与邮件列表滚动区
+		myui.ScrollView().Style(
+			s.Grow(1),
+			s.MinHeight(0),
+			s.Width(s.Fill),
+			s.Background(colCardBg),
+		).Children(func() {
+			myui.Column().Style(
+				s.Width(s.Fill),
+				s.Padding(8, 10, 12, 10),
+				s.Gap(2),
+			).Children(func() {
+				myui.Show(isEmpty, func() {
+					myui.Column().Style(
+						s.Width(s.Fill),
+						s.Padding(72, 20),
+						centerBoth,
+						s.Gap(10),
+					).Children(func() {
+						myui.Icon(icoSearch).Style(s.Width(26), s.Height(26), s.TextColor(colTextSubtle))
+						myui.Text("未找到匹配的命令或邮件").Style(s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
+						myui.Text("换个关键词试试，或按 ESC 关闭面板").Style(s.FontSize(12), s.TextColor(colTextMuted))
+					})
+				})
+
+				myui.For(filtered, func(it paletteEntry) string {
+					if it.SectionHead {
+						return it.ID + "|H|" + it.Group
+					}
+					return it.ID
+				}, func(it paletteEntry) {
+					entry := it
+					isSelected := myui.NewMemo(func() bool {
+						return resolvedActiveID.Get() == entry.ID
+					})
+
+					if entry.SectionHead {
+						myui.Row().Style(
+							s.Width(s.Fill),
+							s.Padding(8, 10, 4, 10),
+							s.Align(s.Center),
+						).Children(func() {
+							myui.Text(entry.Group).Style(
+								s.FontSize(11),
+								s.FontWeight(s.Semibold),
+								s.TextColor(colTextMuted),
+							)
+						})
+					}
+
+					myui.Row().Style(
+						s.Width(s.Fill),
+						s.Height(42),
+						s.Padding(0, 10),
+						s.Radius(10),
+						s.Align(s.Center),
+						s.Justify(s.SpaceBetween),
+						s.Gap(12),
+						s.Cursor(s.CursorPointer),
+						s.Background(func() s.Color {
+							if isSelected.Get() {
+								return colAccentSoft
+							}
+							return s.Transparent
+						}),
+						s.BorderWidth(1),
+						s.BorderColor(func() s.Color {
+							if isSelected.Get() {
+								return colSelBorder
+							}
+							return s.Transparent
+						}),
+						s.Pressed(s.Scale(0.99)),
+						myui.Animate(trTactile),
+					).OnHover(func(in bool) {
+						if in {
+							activeID.Set(entry.ID)
+						}
+					}).OnClick(func() {
+						runAction(entry.ID)
+					}).Children(func() {
+						// 左侧图标/头像 + 标题 + 副说明
+						myui.Row().Style(s.Align(s.Center), s.Gap(11), s.MinWidth(0), s.Grow(1)).Children(func() {
+							if entry.AvatarEmail != "" {
+								avBg, avFg, avBorder := avatarColorsFor(entry.AvatarEmail)
+								myui.Row().Style(
+									s.Width(28), s.Height(28), s.Radius(14), centerBoth, s.NoShrink(true),
+									s.Background(avBg),
+									s.BorderWidth(1), s.BorderColor(avBorder),
+								).Children(func() {
+									myui.Text(mail.AvatarInitials(entry.AvatarName, entry.AvatarEmail)).Style(
+										s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(avFg),
+									)
+								})
+							} else {
+								myui.Row().Style(
+									s.Width(28), s.Height(28), s.Radius(8), centerBoth, s.NoShrink(true),
+									s.Background(func() s.Color {
+										if isSelected.Get() {
+											return colCardBg
+										}
+										return colSubtleBg
+									}),
+									s.BorderWidth(1),
+									s.BorderColor(func() s.Color {
+										if isSelected.Get() {
+											return colBorder
+										}
+										return s.Transparent
+									}),
+								).Children(func() {
+									ico := entry.Icon
+									if ico == nil {
+										ico = icoCommand
+									}
+									myui.Icon(ico).Style(
+										s.Width(14), s.Height(14),
+										s.TextColor(func() s.Color {
+											if isSelected.Get() {
+												return colTextPrimary
+											}
+											return colTextSecondary
+										}),
+									)
+								})
+							}
+
+							myui.Row().Style(s.Align(s.Center), s.Gap(8), s.MinWidth(0), s.Grow(1)).Children(func() {
+								myui.Text(entry.Title).Style(
+									s.FontSize(13),
+									s.FontWeight(func() s.Weight {
+										if isSelected.Get() {
+											return s.Semibold
+										}
+										return s.Medium
+									}),
+									s.TextColor(colTextPrimary),
+									s.SingleLine(true),
+								)
+								if entry.Detail != "" {
+									myui.Text(entry.Detail).Style(
+										s.FontSize(12),
+										s.TextColor(colTextMuted),
+										s.SingleLine(true),
+										s.MinWidth(0),
+										s.Grow(1),
+									)
+								}
+							})
+						})
+
+						// 右侧实体风格按键帽或选中回车提示
+						if len(entry.Shortcuts) > 0 {
+							myui.Row().Style(s.Align(s.Center), s.Gap(4), s.NoShrink(true)).Children(func() {
+								for _, keyLabel := range entry.Shortcuts {
+									k := keyLabel
+									myui.Row().Style(
+										s.Height(22), s.MinWidth(22), s.Padding(0, 6), s.Radius(6), centerBoth,
+										s.Background(colCardBg),
+										s.BorderWidth(1), s.BorderColor(colBorderStrong),
+									).Children(func() {
+										myui.Text(k).Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
+									})
+								}
+							})
+						} else {
+							myui.Show(isSelected, func() {
+								myui.Row().Style(
+									s.Height(22), s.Padding(0, 7), s.Radius(6), centerBoth, s.NoShrink(true),
+									s.Background(colCardBg),
+									s.BorderWidth(1), s.BorderColor(colBorder),
+								).Children(func() {
+									myui.Text("↵").Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(colTextMuted))
+								})
+							})
+						}
+					})
+				})
+			})
+		})
+
+		// 3. 底部极简状态与键盘操作提示栏
+		myui.Row().Style(
+			s.Width(s.Fill),
+			s.Height(36),
+			s.Padding(0, 18),
+			s.Background(colMetaCardBg),
+			s.BorderWidth(1, 0, 0, 0),
+			s.BorderColor(colBorderSubtle),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+		).Children(func() {
+			myui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+				myui.Icon(icoFeather).Style(s.Width(12.5), s.Height(12.5), s.TextColor(colTextMuted))
+				myui.Text(func() string {
+					n := len(filtered.Get())
+					if hasQuery.Get() {
+						return "找到 " + strconv.Itoa(n) + " 项结果"
+					}
+					return "共 " + strconv.Itoa(n) + " 项快捷入口"
+				}).Style(s.FontSize(11.5), s.TextColor(colTextMuted))
+			})
+
+			myui.Row().Style(s.Align(s.Center), s.Gap(12)).Children(func() {
+				renderPaletteKeyHint("↑↓", "选择")
+				renderPaletteKeyHint("↵", "执行")
+				renderPaletteKeyHint("ESC", "关闭")
+			})
+		})
+	})
+}
+
+func renderPaletteKeyHint(keyText, actionText string) {
+	myui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
+		myui.Row().Style(
+			s.Height(19), s.Padding(0, 5), s.Radius(5), centerBoth,
+			s.Background(colCardBg),
+			s.BorderWidth(1), s.BorderColor(colBorderStrong),
+		).Children(func() {
+			myui.Text(keyText).Style(s.FontSize(10), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
+		})
+		myui.Text(actionText).Style(s.FontSize(11), s.TextColor(colTextMuted))
 	})
 }
 

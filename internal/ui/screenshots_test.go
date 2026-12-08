@@ -139,79 +139,156 @@ func TestGenerateDemoScreenshots(t *testing.T) {
 	saveShot(ttAcct, "plume-accounts-dialog.png", true)
 }
 
-// frameAsMacOSWindow 为离屏窗口内容套上 macOS 原生窗口大圆角、左上角红绿灯按钮、玻璃细描边与柔和透明投影。
+// frameAsMacOSWindow 为离屏窗口内容套上 macOS 原生连续曲率（Squircle）大圆角、
+// 左上角红绿灯按钮、极细玻璃描边与真实 2D 可分离高斯柔和漫射投影（零裁切边缘）。
 func frameAsMacOSWindow(src *image.RGBA, dark bool, scale float64) *image.RGBA {
 	sw := src.Bounds().Dx()
 	sh := src.Bounds().Dy()
 
-	padX := int(math.Round(36 * scale))
-	padTop := int(math.Round(24 * scale))
-	padBottom := int(math.Round(48 * scale))
-	radius := 13.0 * scale
+	// 宽裕留白保证大半径高斯阴影自然衰减至完全透明，在白底/暗底 README 中绝无边界截断感
+	padX := int(math.Round(60 * scale))
+	padTop := int(math.Round(36 * scale))
+	padBottom := int(math.Round(84 * scale))
+
+	// 对齐现代 macOS（Sequoia / Tahoe）无标题栏统一工具栏窗口的连续曲率大圆角
+	cornerR := 18.0 * scale
+	// 连续曲率超椭圆系数：p=4.5 与 Apple kCACornerCurveContinuous 的柔和渐进曲率高度一致，
+	// 外角圆润区间略扩大 1.24 倍以匹配等视觉半径的 Squircle 过渡
+	const squircleP = 4.5
+	const squircleExpand = 1.24
 
 	dw := sw + padX*2
 	dh := sh + padTop + padBottom
 	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
-
-	// 圆角矩形有符号距离函数（负值在内部，正值在外部）
-	sdfRoundRect := func(px, py, rx, ry, rw, rh, r float64) float64 {
-		cx := rx + rw*0.5
-		cy := ry + rh*0.5
-		qx := math.Abs(px-cx) - (rw*0.5 - r)
-		qy := math.Abs(py-cy) - (rh*0.5 - r)
-		outX := math.Max(qx, 0)
-		outY := math.Max(qy, 0)
-		return math.Hypot(outX, outY) + math.Min(math.Max(qx, qy), 0) - r
-	}
-
-	// 1. 绘制两层 macOS 风格柔和窗口阴影（远景漫射 + 近景接触）
-	shadowOpacityFar := 0.24
-	shadowOpacityNear := 0.14
-	if dark {
-		shadowOpacityFar = 0.44
-		shadowOpacityNear = 0.28
-	}
-	farBlur := 22.0 * scale
-	farOffY := 14.0 * scale
-	nearBlur := 6.0 * scale
-	nearOffY := 3.0 * scale
 
 	rx := float64(padX)
 	ry := float64(padTop)
 	rw := float64(sw)
 	rh := float64(sh)
 
-	for y := 0; y < dh; y++ {
-		py := float64(y) + 0.5
-		for x := 0; x < dw; x++ {
-			px := float64(x) + 0.5
-			dFar := sdfRoundRect(px, py-farOffY, rx, ry, rw, rh, radius)
-			aFar := 0.0
-			if dFar <= farBlur*2.2 {
-				t := math.Max(dFar, 0) / farBlur
-				aFar = shadowOpacityFar * math.Exp(-t*t*1.85)
-			}
-			dNear := sdfRoundRect(px, py-nearOffY, rx, ry, rw, rh, radius)
-			aNear := 0.0
-			if dNear <= nearBlur*2.5 {
-				t := math.Max(dNear, 0) / nearBlur
-				aNear = shadowOpacityNear * math.Exp(-t*t*2.1)
-			}
-			a := aFar + aNear*(1-aFar)
-			if a > 0.001 {
-				aa := uint8(math.Min(255, math.Round(a*255)))
-				// 非预乘转预乘写入 image.RGBA（黑阴影 RGB=0）
-				dst.SetRGBA(x, y, color.RGBA{0, 0, 0, aa})
+	// sdfContinuousRoundRect 计算 macOS 连续曲率圆角矩形的近似有符号像素距离（负值在内部，正值在外部）。
+	sdfContinuousRoundRect := func(px, py, x, y, w, h, r float64) float64 {
+		cx := x + w*0.5
+		cy := y + h*0.5
+		hw := w * 0.5
+		hh := h * 0.5
+		ax := math.Abs(px - cx)
+		ay := math.Abs(py - cy)
+
+		// 四个角过渡区半径（连续曲率需比纯圆弧更早平缓切入直边）
+		cr := math.Min(r*squircleExpand, math.Min(hw, hh))
+		ix := hw - cr
+		iy := hh - cr
+
+		dx := ax - ix
+		dy := ay - iy
+		if dx <= 0 && dy <= 0 {
+			return math.Max(ax-hw, ay-hh)
+		}
+		if dx <= 0 {
+			return ay - hh
+		}
+		if dy <= 0 {
+			return ax - hw
+		}
+		// 角部采用 Lp 范数（超椭圆）并按梯度模长归一化，获得均匀精确的 1px 抗锯齿距离
+		nx := dx / cr
+		ny := dy / cr
+		lp := math.Pow(math.Pow(nx, squircleP)+math.Pow(ny, squircleP), 1.0/squircleP)
+		// 对 f(nx,ny) = (nx^p + ny^p)^(1/p) - 1 用 ||grad f|| 做一阶距离校正，保持角部与直边描边等宽
+		gx := math.Pow(nx, squircleP-1)
+		gy := math.Pow(ny, squircleP-1)
+		gradNorm := math.Hypot(gx, gy) / math.Pow(lp, squircleP-1)
+		if gradNorm < 1e-6 {
+			gradNorm = 1
+		}
+		return (lp - 1.0) * cr / gradNorm
+	}
+
+	// 1. 生成窗口形状的浮点覆盖率掩膜，用于后续真实 2D 高斯模糊投影
+	mask := make([]float32, dw*dh)
+	for sy := 0; sy < sh; sy++ {
+		dy := padTop + sy
+		py := float64(dy) + 0.5
+		rowOff := dy * dw
+		for sx := 0; sx < sw; sx++ {
+			dx := padX + sx
+			px := float64(dx) + 0.5
+			d := sdfContinuousRoundRect(px, py, rx, ry, rw, rh, cornerR)
+			if d < 1.0 {
+				cov := math.Max(0, math.Min(1, 0.5-d))
+				if cov > 0 {
+					mask[rowOff+dx] = float32(cov)
+				}
 			}
 		}
 	}
 
-	// 2. 将窗口内容做平滑抗锯齿圆角裁剪并叠合到阴影上方，同时描 1px 玻璃细边
-	borderR, borderG, borderB, borderA := 15.0, 23.0, 42.0, 0.11
+	// 2. 构建两层真实 2D 可分离高斯投影（模拟 macOS WindowServer 的丝绒漫射阴影，彻底告别生硬黑圈）：
+	//    - 远景大漫射（Ambient）：略微内缩后做大半径高斯模糊并向下偏移，顶部极轻盈、底部温润承托；
+	//    - 近景微锚定（Contact）：极轻小半径柔和接触影，增强悬浮立体感。
+	farAlpha := 0.20
+	nearAlpha := 0.08
 	if dark {
-		borderR, borderG, borderB, borderA = 255.0, 255.0, 255.0, 0.14
+		farAlpha = 0.42
+		nearAlpha = 0.18
 	}
-	borderThick := 1.0 * scale
+	farMask := make([]float32, dw*dh)
+	farOffY := int(math.Round(18 * scale))
+	farInset := 2.0 * scale
+	for sy := 0; sy < sh; sy++ {
+		dy := padTop + sy + farOffY
+		if dy < 0 || dy >= dh {
+			continue
+		}
+		py := float64(padTop+sy) + 0.5
+		rowOff := dy * dw
+		for sx := 0; sx < sw; sx++ {
+			dx := padX + sx
+			px := float64(dx) + 0.5
+			d := sdfContinuousRoundRect(px, py, rx+farInset, ry+farInset, rw-farInset*2, rh-farInset*2, math.Max(2, cornerR-farInset))
+			if d < 1.0 {
+				cov := math.Max(0, math.Min(1, 0.5-d))
+				if cov > 0 {
+					farMask[rowOff+dx] = float32(cov)
+				}
+			}
+		}
+	}
+	gaussianBlurAlpha(farMask, dw, dh, 22.0*scale)
+
+	nearMask := make([]float32, dw*dh)
+	nearOffY := int(math.Round(3 * scale))
+	for y := 0; y < dh; y++ {
+		ny := y + nearOffY
+		if ny < 0 || ny >= dh {
+			continue
+		}
+		copy(nearMask[ny*dw:(ny+1)*dw], mask[y*dw:(y+1)*dw])
+	}
+	gaussianBlurAlpha(nearMask, dw, dh, 4.5*scale)
+
+	// 将两层高斯投影以 Porter-Duff Over 合成到底层透明画布（纯黑 RGB=0，非预乘 Alpha）
+	for i := 0; i < dw*dh; i++ {
+		af := float64(farMask[i]) * farAlpha
+		an := float64(nearMask[i]) * nearAlpha
+		a := af + an*(1.0-af)
+		if a > 0.001 {
+			aa := uint8(math.Min(255, math.Round(a*255.0)))
+			p := i * 4
+			dst.Pix[p+3] = aa
+		}
+	}
+
+	// 3. 将窗口内容按连续曲率圆角抗锯齿裁剪并叠合到投影上方，同时加 1px macOS 风格玻璃微描边
+	outerBorderR, outerBorderG, outerBorderB, outerBorderA := 0.0, 0.0, 0.0, 0.09
+	innerHiA := 0.0
+	if dark {
+		outerBorderR, outerBorderG, outerBorderB, outerBorderA = 0.0, 0.0, 0.0, 0.45
+		innerHiA = 0.14
+	}
+	borderThick := 0.75 * scale
+	innerThick := 1.0 * scale
 
 	for sy := 0; sy < sh; sy++ {
 		dy := padTop + sy
@@ -219,11 +296,10 @@ func frameAsMacOSWindow(src *image.RGBA, dark bool, scale float64) *image.RGBA {
 		for sx := 0; sx < sw; sx++ {
 			dx := padX + sx
 			px := float64(dx) + 0.5
-			d := sdfRoundRect(px, py, rx, ry, rw, rh, radius)
+			d := sdfContinuousRoundRect(px, py, rx, ry, rw, rh, cornerR)
 			if d >= 1.0 {
 				continue
 			}
-			// 抗锯齿覆盖率
 			cov := math.Max(0, math.Min(1, 0.5-d))
 			if cov <= 0 {
 				continue
@@ -231,17 +307,23 @@ func frameAsMacOSWindow(src *image.RGBA, dark bool, scale float64) *image.RGBA {
 			sc := src.RGBAAt(sx, sy)
 			sr, sg, sb := float64(sc.R), float64(sc.G), float64(sc.B)
 
-			// 靠近圆角内边缘 1pt 叠合平滑玻璃描边（平滑过渡，无锯齿）
-			if d > -borderThick-1.0 && d < 0.0 {
-				inner := math.Max(0, math.Min(1, (d+borderThick+1.0)/1.0))
-				outer := math.Max(0, math.Min(1, -d/0.8))
-				ba := borderA * inner * outer
-				sr = sr*(1-ba) + borderR*ba
-				sg = sg*(1-ba) + borderG*ba
-				sb = sb*(1-ba) + borderB*ba
+			// 极细外边缘描边（浅色淡灰边 / 深色暗边 + 内侧 1pt 玻璃高光线）
+			if d > -borderThick-0.8 && d < 0.0 {
+				inner := math.Max(0, math.Min(1, (d+borderThick+0.8)/0.8))
+				outer := math.Max(0, math.Min(1, -d/0.6))
+				ba := outerBorderA * inner * outer
+				sr = sr*(1-ba) + outerBorderR*ba
+				sg = sg*(1-ba) + outerBorderG*ba
+				sb = sb*(1-ba) + outerBorderB*ba
+			} else if innerHiA > 0 && d > -borderThick-innerThick-0.8 && d <= -borderThick {
+				t1 := math.Max(0, math.Min(1, (d+borderThick+innerThick+0.8)/0.8))
+				t2 := math.Max(0, math.Min(1, (-borderThick-d)/0.6))
+				ba := innerHiA * t1 * t2
+				sr = sr*(1-ba) + 255.0*ba
+				sg = sg*(1-ba) + 255.0*ba
+				sb = sb*(1-ba) + 255.0*ba
 			}
 
-			// 将窗口像素与底层阴影按 Porter-Duff Over 合成（premultiplied）
 			bg := dst.RGBAAt(dx, dy)
 			invA := 1.0 - cov
 			outA := cov + (float64(bg.A)/255.0)*invA
@@ -257,17 +339,17 @@ func frameAsMacOSWindow(src *image.RGBA, dark bool, scale float64) *image.RGBA {
 		}
 	}
 
-	// 3. 在左上角安全区绘制 macOS 原生红绿灯（与顶部 40pt 标题安全区垂直居中）
+	// 4. 在左上角安全区绘制 macOS 原生红绿灯（与 18pt 连续曲率大圆角同心协调）
 	lights := []struct {
 		cxPt   float64
 		fill   color.RGBA
 		stroke color.RGBA
 	}{
-		{cxPt: 20, fill: color.RGBA{0xFF, 0x5F, 0x57, 0xFF}, stroke: color.RGBA{0xE0, 0x44, 0x3E, 0xFF}},
-		{cxPt: 40, fill: color.RGBA{0xFE, 0xBC, 0x2E, 0xFF}, stroke: color.RGBA{0xD8, 0x9E, 0x24, 0xFF}},
-		{cxPt: 60, fill: color.RGBA{0x28, 0xC8, 0x40, 0xFF}, stroke: color.RGBA{0x1A, 0xAB, 0x29, 0xFF}},
+		{cxPt: 22, fill: color.RGBA{0xFF, 0x5F, 0x57, 0xFF}, stroke: color.RGBA{0xE0, 0x44, 0x3E, 0xFF}},
+		{cxPt: 42, fill: color.RGBA{0xFE, 0xBC, 0x2E, 0xFF}, stroke: color.RGBA{0xD8, 0x9E, 0x24, 0xFF}},
+		{cxPt: 62, fill: color.RGBA{0x28, 0xC8, 0x40, 0xFF}, stroke: color.RGBA{0x1A, 0xAB, 0x29, 0xFF}},
 	}
-	cy := ry + 24.0*scale
+	cy := ry + 25.5*scale
 	btnR := 6.0 * scale
 
 	for _, l := range lights {
@@ -315,4 +397,86 @@ func frameAsMacOSWindow(src *image.RGBA, dark bool, scale float64) *image.RGBA {
 	}
 
 	return dst
+}
+
+// gaussianBlurAlpha 使用 3 次可分离盒式卷积（中央极限定理高精度逼近 2D 高斯模糊，O(W*H) 零内存分配热点）
+// 对单通道浮点阴影掩膜进行真 2D 高斯模糊。
+func gaussianBlurAlpha(buf []float32, w, h int, sigma float64) {
+	if sigma <= 0.4 || w <= 0 || h <= 0 {
+		return
+	}
+	// 由 sigma 推导 3 趟盒式滤波的最优奇数窗口半径（Kovesi 近似公式）
+	wIdeal := math.Sqrt(12.0*sigma*sigma/3.0 + 1.0)
+	wl := int(math.Floor(wIdeal))
+	if wl%2 == 0 {
+		wl--
+	}
+	wu := wl + 2
+	mIdeal := (12.0*sigma*sigma - float64(3*wl*wl) - float64(12*wl) - 9.0) / float64(-4*wl-4)
+	m := int(math.Round(mIdeal))
+	radii := [3]int{}
+	for i := 0; i < 3; i++ {
+		if i < m {
+			radii[i] = (wl - 1) / 2
+		} else {
+			radii[i] = (wu - 1) / 2
+		}
+		if radii[i] < 1 {
+			radii[i] = 1
+		}
+	}
+
+	tmp := make([]float32, len(buf))
+	for _, r := range radii {
+		boxBlurH(buf, tmp, w, h, r)
+		boxBlurV(tmp, buf, w, h, r)
+	}
+}
+
+func boxBlurH(src, dst []float32, w, h, r int) {
+	inv := float32(1.0 / float64(2*r+1))
+	for y := 0; y < h; y++ {
+		row := y * w
+		var acc float32
+		// 边界外视为透明 0（保证向画布边缘自然衰减）
+		for dx := -r; dx <= r; dx++ {
+			if dx >= 0 && dx < w {
+				acc += src[row+dx]
+			}
+		}
+		for x := 0; x < w; x++ {
+			dst[row+x] = acc * inv
+			left := x - r
+			if left >= 0 && left < w {
+				acc -= src[row+left]
+			}
+			right := x + r + 1
+			if right >= 0 && right < w {
+				acc += src[row+right]
+			}
+		}
+	}
+}
+
+func boxBlurV(src, dst []float32, w, h, r int) {
+	inv := float32(1.0 / float64(2*r+1))
+	for x := 0; x < w; x++ {
+		var acc float32
+		for dy := -r; dy <= r; dy++ {
+			if dy >= 0 && dy < h {
+				acc += src[dy*w+x]
+			}
+		}
+		for y := 0; y < h; y++ {
+			dst[y*w+x] = acc * inv
+			top := y - r
+			if top >= 0 && top < h {
+				acc -= src[top*w+x]
+			}
+			bottom := y + r + 1
+			if bottom >= 0 && bottom < h {
+				acc += src[bottom*w+x]
+			}
+		}
+	}
 }

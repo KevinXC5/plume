@@ -464,6 +464,13 @@ func Run(opts RunOptions) error {
 			b := model.win.Bounds()
 			model.RecordWindowBounds(b.X, b.Y, b.Width, b.Height, model.win.IsMaximized())
 		}
+		select {
+		case <-model.stopCh:
+		default:
+			close(model.stopCh)
+		}
+		// 先快速保存偏好与清理托盘，网络引擎关闭在独立 goroutine 中异步执行，严禁阻塞主线程事件循环
+		model.SavePrefs()
 		trayMu.Lock()
 		tc := trayCtrl
 		trayCtrl = nil
@@ -471,13 +478,7 @@ func Run(opts RunOptions) error {
 		if tc != nil {
 			tc.Destroy()
 		}
-		select {
-		case <-model.stopCh:
-		default:
-			close(model.stopCh)
-		}
-		engine.Close()
-		model.SavePrefs()
+		go engine.Close()
 	})
 
 	return mygo.App.Run()
@@ -498,6 +499,17 @@ func startAutoSyncLoop(m *MailModel) {
 		}
 	}
 
+	// 绑定应用退出信号，确保 Cmd+Q 时立刻取消正在进行的后台自动同步
+	loopCtx, loopCancel := context.WithCancel(context.Background())
+	defer loopCancel()
+	go func() {
+		select {
+		case <-m.stopCh:
+			loopCancel()
+		case <-loopCtx.Done():
+		}
+	}()
+
 	// 每 1 分钟检查一次是否到达用户设定的自动同步周期（支持 0=手动，1/3/5/15 分钟动态生效）
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
@@ -516,9 +528,12 @@ func startAutoSyncLoop(m *MailModel) {
 			}
 			if len(m.engine.Accounts()) > 0 && !m.syncing.Peek() {
 				lastSyncAt = time.Now()
-				ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
+				ctx, cancel := context.WithTimeout(loopCtx, 50*time.Second)
 				_, _ = m.engine.SyncAll(ctx)
 				cancel()
+				if loopCtx.Err() != nil {
+					return
+				}
 				m.reloadFromEngine()
 			}
 		}
@@ -547,6 +562,11 @@ func toFloat32Height(v any) (float32, bool) {
 
 // buildInitialWindowOptions 从本地偏好还原上次窗口尺寸与坐标，并做多显示器可见性校验，防止拔掉外接屏后窗口越界。
 func buildInitialWindowOptions(model *MailModel) mygo.WindowOptions {
+	return buildInitialWindowOptionsForDisplays(model, mygo.Screen.Displays(), mygo.Screen.PrimaryDisplay())
+}
+
+// buildInitialWindowOptionsForDisplays 根据给定的显示器列表构建初始窗口配置（纯逻辑，便于单元测试验证跨平台参数）。
+func buildInitialWindowOptionsForDisplays(model *MailModel, displays []mygo.Display, primary mygo.Display) mygo.WindowOptions {
 	const (
 		defaultW = 1440
 		defaultH = 900
@@ -570,15 +590,17 @@ func buildInitialWindowOptions(model *MailModel) mygo.WindowOptions {
 		TitleBarStyle: mygo.TitleBarHiddenInset,
 		Content:       myui.View(BuildAppView(model)),
 	}
+	if isWindowsUI() {
+		opts.TitleBarHeight = winTitleBarHeight
+	}
 
-	displays := mygo.Screen.Displays()
 	if hasPos && isRectVisibleOnDisplays(mygo.Rectangle{X: x, Y: y, Width: w, Height: h}, displays) {
 		opts.Position = &mygo.Point{X: x, Y: y}
 		return opts
 	}
 
 	// 若上次所在外接屏已断开，按主屏工作区限制宽高并自动居中
-	if primary := mygo.Screen.PrimaryDisplay(); primary.WorkArea.Width > 0 && primary.WorkArea.Height > 0 {
+	if primary.WorkArea.Width > 0 && primary.WorkArea.Height > 0 {
 		if opts.Width > primary.WorkArea.Width {
 			opts.Width = max(minW, primary.WorkArea.Width-40)
 		}

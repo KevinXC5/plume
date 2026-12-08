@@ -52,8 +52,8 @@ func TestMacTrayTemplateIconPNG(t *testing.T) {
 		t.Fatalf("解码 macOS 模板图标失败: %v", err)
 	}
 	b := img.Bounds()
-	if b.Dx() != macTrayIconSize || b.Dy() != macTrayIconSize {
-		t.Fatalf("模板图标尺寸应为 %dx%d，实际=%dx%d", macTrayIconSize, macTrayIconSize, b.Dx(), b.Dy())
+	if b.Dx() != macTrayIconWidth || b.Dy() != macTrayIconHeight {
+		t.Fatalf("模板图标尺寸应为 %dx%d，实际=%dx%d", macTrayIconWidth, macTrayIconHeight, b.Dx(), b.Dy())
 	}
 
 	opaqueBlack := 0

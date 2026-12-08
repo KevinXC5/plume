@@ -117,8 +117,8 @@ func TestPlumeUIInteractionsAndZeroViolations(t *testing.T) {
 }
 
 func TestUpdatePolicyAndMultiVersionNotes(t *testing.T) {
-	if updateCheckInterval != 30*time.Minute {
-		t.Fatalf("后台自动检查周期应为 30 分钟，实际=%v", updateCheckInterval)
+	if updateCheckInterval != 5*time.Minute {
+		t.Fatalf("后台自动检查周期应为 5 分钟，实际=%v", updateCheckInterval)
 	}
 	if normalizeUpdatePolicy("") != UpdatePolicyAutoDownload {
 		t.Fatal("空策略应回退为默认自动下载")
@@ -648,4 +648,207 @@ func TestApplicationMenuActionsAndSync(t *testing.T) {
 
 	tt.Advance(200 * time.Millisecond)
 	assertZeroSignalViolations(t, tt)
+}
+
+func TestComposeMarkdownToolbarAndDraftButton(t *testing.T) {
+	m := NewMailModel(nil, true)
+	tt := myui.NewTester(BuildAppView(m), 1440, 900)
+	tt.Advance(200 * time.Millisecond)
+
+	// 打开新建邮件弹窗：Markdown 工具栏应默认展开（不再有顶部「格式」切换按钮），附件在工具栏内，存草稿在发送旁
+	m.OpenCompose("alex@studio.dev", "工具栏验收", "")
+	m.composeAttachments.Set([]mail.OutgoingAttachment{
+		{Path: "/tmp/spec.pdf", Filename: "spec.pdf", Size: 2048},
+	})
+	tt.Advance(300 * time.Millisecond)
+
+	// 验证 Markdown 工具栏格式片段插入（无需先点开关即可直接使用）
+	m.InsertComposeFormat("\n## 标题\n")
+	m.InsertComposeFormat("**加粗文字**")
+	m.InsertComposeFormat("\n- [ ] 待办事项\n")
+	body := m.composeBody.Peek()
+	if !strings.Contains(body, "## 标题") || !strings.Contains(body, "**加粗文字**") || !strings.Contains(body, "- [ ] 待办事项") {
+		t.Fatalf("Markdown 工具栏插入内容异常: %q", body)
+	}
+
+	// 验证顶部右侧「存草稿」按钮可直接点击保存并关闭弹窗
+	if err := tt.Click("存草稿"); err != nil {
+		t.Fatalf("点击右侧「存草稿」按钮失败: %v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	if m.composeOpen.Peek() {
+		t.Fatal("点击「存草稿」后撰写弹窗应关闭")
+	}
+
+	assertZeroSignalViolations(t, tt)
+}
+
+func TestRedesignedCommandPaletteAndZeroViolations(t *testing.T) {
+	m := NewMailModel(nil, true)
+	tt := myui.NewTester(BuildAppView(m), 1440, 900)
+	tt.SetScale(2)
+	tt.Advance(250 * time.Millisecond)
+
+	// 打开快捷命令面板并输入过滤词
+	m.palette.Open.Set(true)
+	tt.Advance(250 * time.Millisecond)
+	m.palette.Query.Set("设置")
+	tt.Advance(200 * time.Millisecond)
+
+	// 点击「打开设置」应关闭命令面板并打开设置窗口，同时自动清空检索词
+	if err := tt.Click("打开设置"); err != nil {
+		t.Fatalf("点击命令面板「打开设置」失败: %v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	if m.palette.Open.Peek() {
+		t.Fatal("执行命令后快捷命令面板应自动关闭")
+	}
+	if !m.settingsOpen.Peek() {
+		t.Fatal("执行「打开设置」后设置窗口应已打开")
+	}
+	if m.palette.Query.Peek() != "" {
+		t.Fatalf("关闭命令面板后检索词应清空，实际=%q", m.palette.Query.Peek())
+	}
+
+	assertZeroSignalViolations(t, tt)
+}
+
+func TestPerAccountSignaturesAndComposeSync(t *testing.T) {
+	m := NewMailModel(nil, true)
+	tt := myui.NewTester(BuildAppView(m), 1440, 900)
+	tt.SetScale(2)
+	tt.Advance(250 * time.Millisecond)
+
+	accts := m.accounts.Peek()
+	if len(accts) < 2 {
+		t.Fatalf("演示模式应至少包含 2 个邮箱账号，实际=%d", len(accts))
+	}
+	acctA, acctB := accts[0], accts[1]
+
+	// 1. 在设置页为账号 A 配置签名并保存，应自动默认开启；账号 B 保持未配置
+	m.OpenSignatureSettings(acctA.ID)
+	tt.Advance(200 * time.Millisecond)
+	m.signatureText.Set("Alex Chen\n中移物联网")
+	m.SaveSignature()
+	tt.Advance(200 * time.Millisecond)
+
+	cfgA, okA := m.AccountSignatureFor(acctA.ID)
+	if !okA || !cfgA.Enabled || cfgA.Text != "Alex Chen\n中移物联网" {
+		t.Fatalf("首次为账号 A 保存签名应自动默认开启，实际 ok=%v cfg=%+v", okA, cfgA)
+	}
+	if _, okB := m.AccountSignatureFor(acctB.ID); okB {
+		t.Fatal("账号 B 未配置签名，不应受账号 A 影响")
+	}
+	m.settingsOpen.Set(false)
+
+	// 2. 使用账号 A 打开写邮件弹窗，应默认开启并自动附加账号 A 签名
+	m.activeAccountID.Set(acctA.ID)
+	m.OpenCompose("partner@example.com", "合作推进", "你好，请查收附件。")
+	tt.Advance(250 * time.Millisecond)
+	if !m.composeSigEnabled.Peek() || !strings.Contains(m.composeBody.Peek(), "Alex Chen\n中移物联网") {
+		t.Fatalf("账号 A 写邮件应默认开启并附加专属签名，sigOn=%v body=%q", m.composeSigEnabled.Peek(), m.composeBody.Peek())
+	}
+
+	// 3. 撰写窗内临时关闭签名应精准移除签名块，且不修改账号 A 的全局默认开启设置
+	m.ToggleComposeSignatureInline()
+	tt.Advance(150 * time.Millisecond)
+	if m.composeSigEnabled.Peek() || strings.Contains(m.composeBody.Peek(), "Alex Chen") {
+		t.Fatalf("临时关闭签名后应干净移除签名块，sigOn=%v body=%q", m.composeSigEnabled.Peek(), m.composeBody.Peek())
+	}
+	if cfgAgain, _ := m.AccountSignatureFor(acctA.ID); !cfgAgain.Enabled {
+		t.Fatal("单封邮件临时关闭签名不应污染账号全局默认开启状态")
+	}
+	// 再切回开启
+	m.ToggleComposeSignatureInline()
+	if !m.composeSigEnabled.Peek() || !strings.Contains(m.composeBody.Peek(), "Alex Chen\n中移物联网") {
+		t.Fatalf("重新开启签名应恢复附加账号 A 签名，body=%q", m.composeBody.Peek())
+	}
+
+	// 4. 在撰写窗内切换发件账号到未配置签名的账号 B，应自动剥离旧签名并切为关闭态
+	m.CycleComposeAccount()
+	tt.Advance(200 * time.Millisecond)
+	if m.composeFromID.Peek() != acctB.ID {
+		t.Fatalf("切换发件账号后应为 %s，实际=%s", acctB.ID, m.composeFromID.Peek())
+	}
+	if m.composeSigEnabled.Peek() || strings.Contains(m.composeBody.Peek(), "Alex Chen") {
+		t.Fatalf("切到未配置签名的账号 B 后应剥离旧签名，sigOn=%v body=%q", m.composeSigEnabled.Peek(), m.composeBody.Peek())
+	}
+
+	// 5. 未配置签名的账号点击撰写窗签名按钮，应直接跳转设置页并选中账号 B
+	m.ToggleComposeSignatureInline()
+	tt.Advance(200 * time.Millisecond)
+	if !m.settingsOpen.Peek() || m.settingsTab.Peek() != "compose" || m.sigEditAccountID.Peek() != acctB.ID {
+		t.Fatalf("点击未配置签名的账号应直达设置页并选中 %s，实际 open=%v tab=%q acct=%q",
+			acctB.ID, m.settingsOpen.Peek(), m.settingsTab.Peek(), m.sigEditAccountID.Peek())
+	}
+
+	assertZeroSignalViolations(t, tt)
+}
+
+func TestWindowsTitleBarInsetBrandAndShortcuts(t *testing.T) {
+	orig := platformOverride
+	t.Cleanup(func() { platformOverride = orig })
+
+	// 1. Windows 平台：验证 TitleBarHeight、右上角三键安全避让、左上角 Plume 标识及 Ctrl 快捷键文案
+	platformOverride = "windows"
+	m := NewMailModel(nil, true)
+	winOpts := buildInitialWindowOptionsForDisplays(m, nil, mygo.Display{})
+	if winOpts.TitleBarHeight != winTitleBarHeight {
+		t.Fatalf("Windows 窗口 TitleBarHeight 应为 %d，实际=%d", winTitleBarHeight, winOpts.TitleBarHeight)
+	}
+
+	const winW float32 = 1320
+	tt := myui.NewTester(BuildAppView(m), winW, 880)
+	tt.SetScale(2)
+	tt.Advance(300 * time.Millisecond)
+
+	// 右上角 AI 摘要按钮右边缘必须严格位于 MyGo Windows 三键区（宽 138 DIP）左侧，彻底消除重叠误触
+	aiRect, ok := tt.Find("AI 摘要")
+	if !ok {
+		t.Fatal("Windows 界面中应能定位到「AI 摘要」按钮")
+	}
+	if rightEdge := aiRect.X + aiRect.W; rightEdge > winW-138 {
+		t.Fatalf("Windows 下「AI 摘要」按钮右边缘 %.1f 超出安全区 %.1f，将与原生三键重叠", rightEdge, winW-138)
+	}
+
+	// 左上角应显示 Plume 品牌标识
+	if _, ok := tt.Find("Plume"); !ok {
+		t.Fatal("Windows 左上角标题安全区应显示 Plume 标识")
+	}
+
+	// 打开更多操作菜单：命令面板快捷键应显示 Ctrl+K 而非 ⌘K
+	m.moreMenuOpen.Set(true)
+	tt.Advance(200 * time.Millisecond)
+	if _, ok := tt.Find("Ctrl+K"); !ok {
+		t.Fatal("Windows 下更多操作菜单应显示 Ctrl+K")
+	}
+	if _, ok := tt.Find("⌘K"); ok {
+		t.Fatal("Windows 下更多操作菜单不应出现 ⌘K")
+	}
+	m.moreMenuOpen.Set(false)
+
+	// 打开命令面板：快捷键徽章应显示 Ctrl 而非 ⌘
+	m.palette.Open.Set(true)
+	tt.Advance(250 * time.Millisecond)
+	if _, ok := tt.Find("Ctrl"); !ok {
+		t.Fatal("Windows 下命令面板快捷键徽章应显示 Ctrl")
+	}
+	if _, ok := tt.Find("⌘"); ok {
+		t.Fatal("Windows 下命令面板不应出现 ⌘ 符号")
+	}
+	m.palette.Open.Set(false)
+	tt.Advance(200 * time.Millisecond)
+	assertZeroSignalViolations(t, tt)
+
+	// 2. macOS 平台：验证保持默认 TitleBarHeight 与 ⌘ 快捷键文案
+	platformOverride = "darwin"
+	if got := buildInitialWindowOptionsForDisplays(m, nil, mygo.Display{}).TitleBarHeight; got != 0 {
+		t.Fatalf("macOS 窗口 TitleBarHeight 应保持 0，实际=%d", got)
+	}
+	if got := primaryShortcutLabel("K"); got != "⌘K" {
+		t.Fatalf("macOS 快捷键文案应为 ⌘K，实际=%q", got)
+	}
+	if toks := primaryModifierTokens("N"); len(toks) != 2 || toks[0] != "⌘" || toks[1] != "N" {
+		t.Fatalf("macOS 键帽应为 [⌘ N]，实际=%v", toks)
+	}
 }

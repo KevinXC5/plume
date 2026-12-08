@@ -30,11 +30,11 @@ const (
 	updateIdleTimeout      = time.Minute
 	updateInitialDelay     = 1500 * time.Millisecond
 	updateRetryDelay       = 30 * time.Second
-	updateCheckInterval    = 30 * time.Minute
+	updateCheckInterval    = 5 * time.Minute
 
-	// UpdatePolicyAutoDownload 启动与每 30 分钟自动检测并静默下载更新（默认）。
+	// UpdatePolicyAutoDownload 启动与每 5 分钟自动检测并静默下载更新（默认）。
 	UpdatePolicyAutoDownload = "auto_download"
-	// UpdatePolicyCheckOnly 启动与每 30 分钟仅自动检测更新，不自动下载。
+	// UpdatePolicyCheckOnly 启动与每 5 分钟仅自动检测更新，不自动下载。
 	UpdatePolicyCheckOnly = "check_only"
 	// UpdatePolicyManual 关闭后台自动检测，仅手动触发。
 	UpdatePolicyManual = "manual"
@@ -434,7 +434,7 @@ func (u *UpdateManager) Restart() error {
 	return nil
 }
 
-// StartBackground 软件启动时自动检查一次更新，之后每隔 30 分钟自动检查一次；
+// StartBackground 软件启动时自动检查一次更新，之后每隔 5 分钟自动检查一次；
 // 根据用户更新策略决定静默自动下载、仅提示不下载或跳过检查。
 func (u *UpdateManager) StartBackground(stopCh <-chan struct{}) {
 	if !u.enabled() {

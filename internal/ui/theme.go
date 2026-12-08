@@ -13,7 +13,7 @@ import (
 
 // Arc UI 浅/深色自适应语义调色板（包级一次性注册 s.LightDark，零视图树重建毫秒级换肤）
 var (
-	colSidebarBg    = s.LightDark(s.Hex("#F8F8F8"), s.Hex("#141517"))
+	colSidebarBg    = s.LightDark(s.Hex("#F4F4F5"), s.Hex("#121316"))
 	colMainBg       = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#1A1B1E"))
 	colCardBg       = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#202226"))
 	colSubtleBg     = s.LightDark(s.Hex("#F4F4F5"), s.Hex("#25272C"))
@@ -21,7 +21,7 @@ var (
 	colRowSelected  = s.LightDark(s.Hex("#F2F3F7"), s.Hex("#262932"))
 	colRowHover     = s.LightDark(s.Hex("#F7F7F9"), s.Hex("#212329"))
 	colNavSelected  = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#26282E"))
-	colNavHover     = s.LightDark(s.Hex("#EFEFF1"), s.Hex("#202227"))
+	colNavHover     = s.LightDark(s.Hex("#EAEAEF"), s.Hex("#1E2025"))
 	colSegTrack     = s.LightDark(s.Hex("#F1F2F4"), s.Hex("#23252A"))
 	colSegThumb     = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#32353D"))
 	colBannerBg     = s.LightDark(s.Hex("#F8F9FB"), s.Hex("#212329"))
@@ -35,17 +35,21 @@ var (
 	colArcSelFg     = s.LightDark(s.Hex("#171717"), s.Hex("#F5F6F8"))
 
 	// Arc UI Switch / Checkbox / Radio 单色控件令牌（严格对齐 uiarc.dev/r/switch.json）
-	colArcControlOn       = s.LightDark(s.Hex("#1F1F1F"), s.Hex("#F2F2F4"))
-	colArcControlGlyph    = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#141517"))
-	colArcSwitchTrackOff  = s.LightDark(s.Hex("#DCDDE2"), s.Hex("#32353D"))
-	colArcSwitchTrackHov  = s.LightDark(s.Hex("#CECFD6"), s.Hex("#3D404A"))
-	colArcSwitchThumbOff  = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#F2F2F4"))
-	colArcSwitchThumbOn   = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#141517"))
+	colArcControlOn      = s.LightDark(s.Hex("#1F1F1F"), s.Hex("#F2F2F4"))
+	colArcControlGlyph   = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#141517"))
+	colArcSwitchTrackOff = s.LightDark(s.Hex("#DCDDE2"), s.Hex("#32353D"))
+	colArcSwitchTrackHov = s.LightDark(s.Hex("#CECFD6"), s.Hex("#3D404A"))
+	colArcSwitchThumbOff = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#F2F2F4"))
+	colArcSwitchThumbOn  = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#141517"))
 
 	colBorder       = s.LightDark(s.Hex("#EAEAEA"), s.Hex("#2A2C32"))
 	colBorderSubtle = s.LightDark(s.Hex("#F0F0F2"), s.Hex("#24262B"))
 	colBorderStrong = s.LightDark(s.Hex("#E0E1E5"), s.Hex("#363942"))
 	colSelBorder    = s.LightDark(s.Hex("#E2E4EC"), s.Hex("#3A3F4E"))
+
+	// 主工作区悬浮圆角卡片细边框与极轻阴影
+	colPaneCardBorder = s.LightDark(s.RGBA(15, 23, 42, 0.08), s.RGBA(255, 255, 255, 0.07))
+	colPaneCardShadow = s.LightDark(s.RGBA(15, 23, 42, 0.05), s.RGBA(0, 0, 0, 0.30))
 
 	colTextPrimary   = s.LightDark(s.Hex("#171717"), s.Hex("#F3F4F6"))
 	colTextSecondary = s.LightDark(s.Hex("#595959"), s.Hex("#A1A6B3"))
@@ -109,9 +113,9 @@ var (
 	colProviderTileBorder    = s.LightDark(s.Hex("#EBECEF"), s.RGBA(255, 255, 255, 0.08))
 	colProviderTileShadow    = s.LightDark(s.RGBA(15, 23, 42, 0.06), s.RGBA(0, 0, 0, 0.28))
 
-	colBadgeDarkBg  = s.LightDark(s.Hex("#ECEEF2"), s.Hex("#2C2F37"))
+	colBadgeDarkBg  = s.LightDark(s.Hex("#E5E7EB"), s.Hex("#2C2F37"))
 	colBadgeDarkFg  = s.LightDark(s.Hex("#171717"), s.Hex("#F3F4F6"))
-	colBadgeLightBg = s.LightDark(s.Hex("#EAECEF"), s.Hex("#2B2E36"))
+	colBadgeLightBg = s.LightDark(s.Hex("#E6E8EC"), s.Hex("#2B2E36"))
 	colBadgeLightFg = s.LightDark(s.Hex("#595959"), s.Hex("#A1A6B3"))
 
 	colAccentBlue   = s.LightDark(s.Hex("#2563EB"), s.Hex("#60A5FA"))
@@ -282,6 +286,24 @@ var (
 		s.Hover(s.Background(colSubtleBg)),
 		s.Pressed(s.Scale(0.92)),
 		myui.Animate(trTactile),
+	)
+
+	// 主工作区圆角卡片外衬与卡片本体：外衬留出 2~3px 防止 Split 面板裁切四周微阴影
+	stylePaneCardShell = s.Of(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.Padding(2, 2, 3, 2),
+	)
+
+	stylePaneCard = s.Of(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.Background(colMainBg),
+		s.Radius(12),
+		s.Overflow(s.Clip),
+		s.BorderWidth(1),
+		s.BorderColor(colPaneCardBorder),
+		s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colPaneCardShadow}),
 	)
 )
 

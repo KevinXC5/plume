@@ -672,6 +672,12 @@ func (e *Engine) RecentlySyncedFolder(accountID, folderID string, within time.Du
 // - folderID 非空时仅检索该目录；
 // - folderID 为空时智能覆盖主要目录（Gmail 优先 [Gmail]/All Mail，其余邮箱覆盖收件箱 + 已发送 + 归档）。
 func (e *Engine) SearchAccount(ctx context.Context, accountID, folderID, query string, maxResults int) ([]Message, error) {
+	return e.SearchAccountStream(ctx, accountID, folderID, query, maxResults, nil)
+}
+
+// SearchAccountStream 是 SearchAccount 的流式增量版本：每当远端任意目录拉回一批匹配邮件，
+// 立刻写入引擎缓存并通过 onBatch 回传给上层，无需苦等所有目录或所有账号全部扫完才上屏。
+func (e *Engine) SearchAccountStream(ctx context.Context, accountID, folderID, query string, maxResults int, onBatch func([]Message)) ([]Message, error) {
 	q := strings.TrimSpace(query)
 	if q == "" || accountID == "" {
 		return nil, nil
@@ -697,14 +703,33 @@ func (e *Engine) SearchAccount(ctx context.Context, accountID, folderID, query s
 		seen    = make(map[string]bool)
 		lastErr error
 	)
+	emitUnique := func(batch []Message) {
+		if len(batch) == 0 {
+			return
+		}
+		fresh := make([]Message, 0, len(batch))
+		for _, m := range batch {
+			if !seen[m.ID] {
+				seen[m.ID] = true
+				all = append(all, m)
+				fresh = append(fresh, m)
+			}
+		}
+		if len(fresh) > 0 && onBatch != nil {
+			onBatch(fresh)
+		}
+	}
+
 	for _, box := range targetFolders {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || len(all) >= maxResults {
 			break
 		}
+		remain := maxResults - len(all)
 		res, err := e.SyncAccount(ctx, accountID, SyncOptions{
 			FolderID:   box,
 			Query:      q,
-			MaxResults: maxResults,
+			MaxResults: remain,
+			OnBatch:    emitUnique,
 		})
 		if err != nil {
 			lastErr = err
@@ -713,12 +738,8 @@ func (e *Engine) SearchAccount(ctx context.Context, accountID, folderID, query s
 		if res == nil || len(res.Messages) == 0 {
 			continue
 		}
-		for _, m := range res.Messages {
-			if !seen[m.ID] {
-				seen[m.ID] = true
-				all = append(all, m)
-			}
-		}
+		// 兼容未在 Provider 内调用 OnBatch 的实现（如 MockProvider）
+		emitUnique(res.Messages)
 	}
 
 	if len(all) > 0 {
@@ -817,7 +838,7 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 	if syncOpts.MaxResults <= 0 {
 		syncOpts.MaxResults = e.DefaultSyncLimit()
 	}
-	if syncOpts.Query == "" {
+	if syncOpts.Query == "" || userOnBatch != nil {
 		syncOpts.OnBatch = func(batch []Message) {
 			if len(batch) > 0 {
 				e.externalizeMessages(batch)

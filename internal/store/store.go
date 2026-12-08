@@ -23,24 +23,31 @@ const (
 	vaultKeySalt      = "com.kevinxc.plume.vault.v1"
 )
 
+// AccountSignature 保存单个邮箱账号的独立邮件签名配置。
+type AccountSignature struct {
+	Enabled bool   `json:"enabled"`
+	Text    string `json:"text,omitempty"`
+}
+
 // Prefs 保存用户外观、布局、阅读/撰写、同步与 AI 配置。
 type Prefs struct {
-	ThemeMode           string          `json:"themeMode"` // "light" | "dark" | "system"
-	SidebarWidth        float32         `json:"sidebarWidth,omitempty"`
-	ListWidth           float32         `json:"listWidth,omitempty"`
-	AggregatedSenders   map[string]bool `json:"aggregatedSenders,omitempty"`
-	AutoSyncMinutes     int             `json:"autoSyncMinutes"` // 0 表示手动同步，默认 3
-	PreferPlainText     bool            `json:"preferPlainText,omitempty"`
-	DemoDismissed       bool            `json:"demoDismissed,omitempty"`
-	ListDensity         string          `json:"listDensity,omitempty"` // "comfortable" | "compact"
-	GroupByThread       bool            `json:"groupByThread"`
-	MarkReadOnOpen      bool            `json:"markReadOnOpen"`
-	BlockRemoteImages   bool            `json:"blockRemoteImages"`
-	IncludeQuoteOnReply bool            `json:"includeQuoteOnReply"`
-	ConfirmBeforeSend   bool            `json:"confirmBeforeSend"`
-	SignatureEnabled    bool            `json:"signatureEnabled"`
-	SignatureText       string          `json:"signatureText,omitempty"`
-	AIProvider          string          `json:"aiProvider,omitempty"`
+	ThemeMode           string                      `json:"themeMode"` // "light" | "dark" | "system"
+	SidebarWidth        float32                     `json:"sidebarWidth,omitempty"`
+	ListWidth           float32                     `json:"listWidth,omitempty"`
+	AggregatedSenders   map[string]bool             `json:"aggregatedSenders,omitempty"`
+	AutoSyncMinutes     int                         `json:"autoSyncMinutes"` // 0 表示手动同步，默认 3
+	PreferPlainText     bool                        `json:"preferPlainText,omitempty"`
+	DemoDismissed       bool                        `json:"demoDismissed,omitempty"`
+	ListDensity         string                      `json:"listDensity,omitempty"` // "comfortable" | "compact"
+	GroupByThread       bool                        `json:"groupByThread"`
+	MarkReadOnOpen      bool                        `json:"markReadOnOpen"`
+	BlockRemoteImages   bool                        `json:"blockRemoteImages"`
+	IncludeQuoteOnReply bool                        `json:"includeQuoteOnReply"`
+	ConfirmBeforeSend   bool                        `json:"confirmBeforeSend"`
+	SignatureEnabled    bool                        `json:"signatureEnabled"` // 旧版全局字段，保留用于兼容迁移
+	SignatureText       string                      `json:"signatureText,omitempty"`
+	AccountSignatures   map[string]AccountSignature `json:"accountSignatures,omitempty"`
+	AIProvider          string                      `json:"aiProvider,omitempty"`
 	AIBaseURL           string          `json:"aiBaseUrl,omitempty"`
 	AIModel             string          `json:"aiModel,omitempty"`
 	SyncLimit           int             `json:"syncLimit,omitempty"`      // 单次默认同步封数（0/默认视为 50）

@@ -129,10 +129,10 @@ func BuildAppView(m *MailModel) func() {
 		}).Style(
 			s.Width(s.Fill),
 			s.Height(s.Fill),
-			s.Background(colMainBg),
+			s.Background(colSidebarBg),
 		).Children(func() {
 			myui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-				// 三栏可拖拽主工作区（默认 236px | 364px | 自适应，双击分割线复位）
+				// 三栏可拖拽主工作区（左侧融合画布 + 中/右独立悬浮圆角卡片，默认 236px | 364px | 自适应，双击间隙复位）
 				myui.Split(m.sidebarWidth, func() {
 					renderSidebar(m)
 				}, func() {
@@ -144,7 +144,7 @@ func BuildAppView(m *MailModel) func() {
 						Gap(0).
 						Reset(364).
 						Limits(myui.SplitLimits{FirstMin: 300, FirstMax: 480, SecondMin: 460}).
-						Style(s.Width(s.Fill), s.Height(s.Fill))
+						Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(4, 4, 3, 0))
 				}).
 					Gap(0).
 					Reset(236).

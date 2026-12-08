@@ -118,6 +118,8 @@ type MailModel struct {
 	confirmSendPending  *myui.Signal[bool]
 	signatureEnabled    *myui.Signal[bool]
 	signatureText       *myui.Signal[string]
+	sigEditAccountID    *myui.Signal[string]
+	accountSignatures   *myui.Signal[map[string]store.AccountSignature]
 	aiSummaryOpen       *myui.Signal[bool]
 	metaExpanded        *myui.Signal[bool]
 	preferPlainText     *myui.Signal[bool]
@@ -155,6 +157,7 @@ type MailModel struct {
 
 	// Arc UI 动态过程胶囊按钮状态机（Idle / Pending / Success / Error）
 	composeSendState  *myui.Signal[ActionBtnState]
+	composeDraftState *myui.Signal[ActionBtnState]
 	aiModelsState     *myui.Signal[ActionBtnState]
 	aiTestState       *myui.Signal[ActionBtnState]
 	aiSaveState       *myui.Signal[ActionBtnState]
@@ -207,9 +210,9 @@ type MailModel struct {
 	composeInReplyTo     *myui.Signal[string]
 	composeReferences    *myui.Signal[string]
 	composeThreadID      *myui.Signal[string]
-	composeSending       *myui.Signal[bool]
-	composeFormatBarOpen *myui.Signal[bool]
-	composeAttachments   *myui.Signal[[]mail.OutgoingAttachment]
+	composeSending     *myui.Signal[bool]
+	composeSigEnabled  *myui.Signal[bool]
+	composeAttachments *myui.Signal[[]mail.OutgoingAttachment]
 
 	// 邮箱账号管理大弹窗（左侧账号列表 + 右侧编辑/新建配置）
 	manageAccountsOpen *myui.Signal[bool]
@@ -446,6 +449,30 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		}
 	}
 
+	initAcctSigs := make(map[string]store.AccountSignature, len(prefs.AccountSignatures))
+	for k, v := range prefs.AccountSignatures {
+		txt := strings.TrimSpace(v.Text)
+		if txt == "" {
+			continue
+		}
+		initAcctSigs[k] = store.AccountSignature{Enabled: v.Enabled, Text: txt}
+	}
+	// 兼容迁移旧版全局签名到现有账号
+	if len(initAcctSigs) == 0 && strings.TrimSpace(prefs.SignatureText) != "" {
+		legacyTxt := strings.TrimSpace(prefs.SignatureText)
+		for _, a := range initAccts {
+			initAcctSigs[a.ID] = store.AccountSignature{
+				Enabled: prefs.SignatureEnabled,
+				Text:    legacyTxt,
+			}
+		}
+	}
+	initSigEditAcct := defaultFrom
+	if initSigEditAcct == "" && len(initAccts) > 0 {
+		initSigEditAcct = initAccts[0].ID
+	}
+	initSigCfg := initAcctSigs[initSigEditAcct]
+
 	m := &MailModel{
 		engine:                 engine,
 		stopCh:                 make(chan struct{}),
@@ -491,8 +518,10 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		includeQuoteOnReply:    myui.NewSignal(prefs.IncludeQuoteOnReply),
 		confirmBeforeSend:      myui.NewSignal(prefs.ConfirmBeforeSend),
 		confirmSendPending:     myui.NewSignal(false),
-		signatureEnabled:       myui.NewSignal(prefs.SignatureEnabled),
-		signatureText:          myui.NewSignal(prefs.SignatureText),
+		signatureEnabled:       myui.NewSignal(initSigCfg.Enabled),
+		signatureText:          myui.NewSignal(initSigCfg.Text),
+		sigEditAccountID:       myui.NewSignal(initSigEditAcct),
+		accountSignatures:      myui.NewSignalFunc(initAcctSigs, nil),
 		aiSummaryOpen:          myui.NewSignal(false),
 		metaExpanded:           myui.NewSignal(true),
 		preferPlainText:        myui.NewSignal(prefs.PreferPlainText),
@@ -532,6 +561,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		toolbarHoveredID:       myui.NewSignal(""),
 		toolbarConfirmID:       myui.NewSignal(""),
 		composeSendState:       myui.NewSignal(ActionIdle),
+		composeDraftState:      myui.NewSignal(ActionIdle),
 		aiModelsState:          myui.NewSignal(ActionIdle),
 		aiTestState:            myui.NewSignal(ActionIdle),
 		aiSaveState:            myui.NewSignal(ActionIdle),
@@ -574,7 +604,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		composeReferences:      myui.NewSignal(""),
 		composeThreadID:        myui.NewSignal(""),
 		composeSending:         myui.NewSignal(false),
-		composeFormatBarOpen:   myui.NewSignal(false),
+		composeSigEnabled:      myui.NewSignal(false),
 		composeAttachments:     myui.NewSignalFunc([]mail.OutgoingAttachment(nil), nil),
 		manageAccountsOpen:     myui.NewSignal(false),
 		manageSelectedID:       myui.NewSignal(""),
@@ -1067,6 +1097,7 @@ func (m *MailModel) SavePrefs() {
 		ConfirmBeforeSend:   m.confirmBeforeSend.Peek(),
 		SignatureEnabled:    m.signatureEnabled.Peek(),
 		SignatureText:       m.signatureText.Peek(),
+		AccountSignatures:   m.cloneAccountSignatures(),
 		AIProvider:          m.aiProvider.Peek(),
 		AIBaseURL:           strings.TrimSpace(m.aiBaseURL.Peek()),
 		AIModel:             strings.TrimSpace(m.aiModel.Peek()),
@@ -1161,17 +1192,144 @@ func (m *MailModel) SetConfirmBeforeSend(enabled bool) {
 	m.SavePrefs()
 }
 
-// SetSignatureEnabled 切换邮件签名开关并持久化。
-func (m *MailModel) SetSignatureEnabled(enabled bool) {
-	m.signatureEnabled.Set(enabled)
-	m.SavePrefs()
+func (m *MailModel) cloneAccountSignatures() map[string]store.AccountSignature {
+	cur := m.accountSignatures.Peek()
+	out := make(map[string]store.AccountSignature, len(cur))
+	for k, v := range cur {
+		txt := strings.TrimSpace(v.Text)
+		if txt == "" {
+			continue
+		}
+		out[k] = store.AccountSignature{Enabled: v.Enabled, Text: txt}
+	}
+	return out
 }
 
-// SaveSignature 持久化当前编辑的邮件签名。
+// resolveSignatureEditAccountID 返回当前设置页正在编辑签名的有效邮箱账号 ID。
+func (m *MailModel) resolveSignatureEditAccountID() string {
+	accts := m.accounts.Peek()
+	if len(accts) == 0 {
+		return ""
+	}
+	cur := strings.TrimSpace(m.sigEditAccountID.Peek())
+	for _, a := range accts {
+		if a.ID == cur {
+			return cur
+		}
+	}
+	return accts[0].ID
+}
+
+// AccountSignatureFor 读取指定邮箱账号的签名配置快照（供业务事件处理使用）。
+func (m *MailModel) AccountSignatureFor(acctID string) (store.AccountSignature, bool) {
+	if acctID == "" {
+		return store.AccountSignature{}, false
+	}
+	cfg, ok := m.accountSignatures.Peek()[acctID]
+	if !ok || strings.TrimSpace(cfg.Text) == "" {
+		return store.AccountSignature{}, false
+	}
+	return cfg, true
+}
+
+// AccountSignatureGet 响应式读取指定邮箱账号的签名配置（供视图层订阅）。
+func (m *MailModel) AccountSignatureGet(acctID string) (store.AccountSignature, bool) {
+	if acctID == "" {
+		return store.AccountSignature{}, false
+	}
+	cfg, ok := m.accountSignatures.Get()[acctID]
+	if !ok || strings.TrimSpace(cfg.Text) == "" {
+		return store.AccountSignature{}, false
+	}
+	return cfg, true
+}
+
+// SelectSignatureAccount 在「设置 → 撰写与签名」切换正在编辑的邮箱账号。
+func (m *MailModel) SelectSignatureAccount(acctID string) {
+	if acctID == "" {
+		acctID = m.resolveSignatureEditAccountID()
+	}
+	m.sigEditAccountID.Set(acctID)
+	cfg := m.accountSignatures.Peek()[acctID]
+	m.signatureEnabled.Set(cfg.Enabled && strings.TrimSpace(cfg.Text) != "")
+	m.signatureText.Set(cfg.Text)
+}
+
+// OpenSignatureSettings 打开「设置 → 撰写与签名」并自动聚焦指定邮箱账号。
+func (m *MailModel) OpenSignatureSettings(acctID string) {
+	m.SelectSignatureAccount(acctID)
+	m.settingsTab.Set("compose")
+	m.settingsOpen.Set(true)
+}
+
+// SetSignatureEnabled 切换当前编辑邮箱的「发邮件时默认开启签名」开关并持久化。
+func (m *MailModel) SetSignatureEnabled(enabled bool) {
+	acctID := m.resolveSignatureEditAccountID()
+	m.signatureEnabled.Set(enabled)
+	if acctID == "" {
+		return
+	}
+	txt := strings.TrimSpace(m.signatureText.Peek())
+	sigs := m.cloneAccountSignatures()
+	if txt != "" {
+		sigs[acctID] = store.AccountSignature{Enabled: enabled, Text: txt}
+		m.accountSignatures.Set(sigs)
+		m.SavePrefs()
+	}
+}
+
+// SaveSignature 持久化当前编辑邮箱的独立签名：首次配置非空签名时自动默认开启。
 func (m *MailModel) SaveSignature() {
+	acctID := m.resolveSignatureEditAccountID()
+	if acctID == "" {
+		m.Notify("请先添加邮箱账号后再配置签名")
+		return
+	}
+	txt := strings.TrimSpace(m.signatureText.Peek())
+	sigs := m.cloneAccountSignatures()
+	if txt == "" {
+		delete(sigs, acctID)
+		m.accountSignatures.Set(sigs)
+		m.signatureEnabled.Set(false)
+		m.signatureText.Set("")
+		m.SavePrefs()
+		m.flashActionState(m.sigSaveState, ActionSuccess, 1600*time.Millisecond)
+		m.Notify("已清空该邮箱签名")
+		return
+	}
+
+	prev, hadPrev := sigs[acctID]
+	enabled := m.signatureEnabled.Peek()
+	// 首次为该邮箱配置签名（或此前内容为空）时，自动默认开启，符合发邮件默认带签名预期
+	if !hadPrev || strings.TrimSpace(prev.Text) == "" {
+		enabled = true
+	}
+	m.signatureEnabled.Set(enabled)
+	m.signatureText.Set(txt)
+	sigs[acctID] = store.AccountSignature{Enabled: enabled, Text: txt}
+	m.accountSignatures.Set(sigs)
 	m.SavePrefs()
 	m.flashActionState(m.sigSaveState, ActionSuccess, 1600*time.Millisecond)
-	m.Notify("已保存邮件签名")
+	if enabled {
+		m.Notify("已保存签名，该邮箱发邮件时将默认开启")
+	} else {
+		m.Notify("已保存该邮箱签名")
+	}
+}
+
+// ClearSignature 清空当前编辑邮箱的签名配置并持久化。
+func (m *MailModel) ClearSignature() {
+	acctID := m.resolveSignatureEditAccountID()
+	m.signatureText.Set("")
+	m.signatureEnabled.Set(false)
+	if acctID == "" {
+		return
+	}
+	sigs := m.cloneAccountSignatures()
+	delete(sigs, acctID)
+	m.accountSignatures.Set(sigs)
+	m.SavePrefs()
+	m.Notify("已清空该邮箱签名")
 }
 
 func (m *MailModel) SetNotifyEnabled(v bool) {
@@ -2423,7 +2581,7 @@ func messageMatchesQuery(e mail.Message, q string) bool {
 	return false
 }
 
-// ScheduleRemoteSearch 在搜索框内容变化时做 450ms 防抖自动触发云端搜索；清空时立即取消在途搜索并复位。
+// ScheduleRemoteSearch 在搜索框内容变化时做 260ms 防抖自动触发云端搜索；清空时立即取消在途搜索并复位。
 func (m *MailModel) ScheduleRemoteSearch() {
 	q := strings.TrimSpace(m.searchQuery.Peek())
 	m.searchOpMu.Lock()
@@ -2461,7 +2619,7 @@ func (m *MailModel) ScheduleRemoteSearch() {
 		return
 	}
 	expected := q
-	m.searchDebounceTimer = time.AfterFunc(450*time.Millisecond, func() {
+	m.searchDebounceTimer = time.AfterFunc(260*time.Millisecond, func() {
 		m.dispatch(func() {
 			if strings.TrimSpace(m.searchQuery.Peek()) == expected {
 				m.searchRemoteInternal(false)
@@ -2492,7 +2650,7 @@ func (m *MailModel) searchRemoteInternal(manual bool) {
 	}
 	m.searchOpSeq++
 	seq := m.searchOpSeq
-	ctx, cancel := context.WithTimeout(context.Background(), 28*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
 	m.searchOpCancel = cancel
 	m.searchOpMu.Unlock()
 
@@ -2521,28 +2679,67 @@ func (m *MailModel) searchRemoteInternal(manual bool) {
 		folderID = strings.TrimSpace(m.activeFolderID.Peek())
 	}
 
+	qLower := strings.ToLower(q)
 	m.remoteSearchBusy.Set(true)
 	m.syncStatus.Set("正在云端搜索…")
 
 	go func() {
 		defer cancel()
 		var (
-			mu      sync.Mutex
-			wg      sync.WaitGroup
-			matched []mail.Message
+			mu         sync.Mutex
+			wg         sync.WaitGroup
+			hitSet     = make(map[string]bool)
+			totalFound int
 		)
+		publishBatch := func(batch []mail.Message) {
+			if len(batch) == 0 || !isCurrent() {
+				return
+			}
+			mu.Lock()
+			added := 0
+			for _, e := range batch {
+				if !hitSet[e.ID] {
+					hitSet[e.ID] = true
+					totalFound++
+					added++
+				}
+			}
+			if added == 0 {
+				mu.Unlock()
+				return
+			}
+			snapHits := make(map[string]bool, len(hitSet))
+			for k, v := range hitSet {
+				snapHits[k] = v
+			}
+			mu.Unlock()
+
+			// 每批远端命中立刻增量合并到列表，无需等待慢账号全部完成
+			msgs := m.engine.AllMessages()
+			m.dispatch(func() {
+				if !isCurrent() {
+					return
+				}
+				m.messages.Set(msgs)
+				m.remoteSearchQuery.Set(qLower)
+				m.remoteSearchHits.Set(snapHits)
+				m.ensureSelectionVisible()
+			})
+		}
+
 		for _, acct := range targetAccts {
 			acct := acct
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				msgs, err := m.engine.SearchAccount(ctx, acct.ID, folderID, q, 35)
+				// 每个账号独立限时，防止个别海外或慢速邮局拖慢整体搜索结束
+				acctCtx, acctCancel := context.WithTimeout(ctx, 14*time.Second)
+				defer acctCancel()
+				msgs, err := m.engine.SearchAccountStream(acctCtx, acct.ID, folderID, q, 30, publishBatch)
 				if err != nil || len(msgs) == 0 {
 					return
 				}
-				mu.Lock()
-				matched = append(matched, msgs...)
-				mu.Unlock()
+				publishBatch(msgs)
 			}()
 		}
 		wg.Wait()
@@ -2550,11 +2747,15 @@ func (m *MailModel) searchRemoteInternal(manual bool) {
 			return
 		}
 
-		hitSet := make(map[string]bool, len(matched))
-		for _, e := range matched {
-			hitSet[e.ID] = true
+		mu.Lock()
+		finalHits := make(map[string]bool, len(hitSet))
+		for k, v := range hitSet {
+			finalHits[k] = v
 		}
-		if len(matched) > 0 {
+		foundCount := totalFound
+		mu.Unlock()
+
+		if foundCount > 0 {
 			m.reloadFromEngine()
 		}
 		m.dispatch(func() {
@@ -2563,12 +2764,12 @@ func (m *MailModel) searchRemoteInternal(manual bool) {
 			}
 			m.remoteSearchBusy.Set(false)
 			m.syncStatus.Set("")
-			m.remoteSearchQuery.Set(strings.ToLower(q))
-			m.remoteSearchHits.Set(hitSet)
+			m.remoteSearchQuery.Set(qLower)
+			m.remoteSearchHits.Set(finalHits)
 			m.ensureSelectionVisible()
 			if manual {
-				if len(matched) > 0 {
-					m.Notify(fmt.Sprintf("云端找到 %d 封匹配邮件", len(matched)))
+				if foundCount > 0 {
+					m.Notify(fmt.Sprintf("云端找到 %d 封匹配邮件", foundCount))
 				} else if len(m.filteredMessages.Peek()) == 0 {
 					m.Notify("云端未找到包含「" + q + "」的邮件")
 				}
@@ -2603,6 +2804,9 @@ func (m *MailModel) reloadFromEngine() {
 			m.foldersByAcct.Set(folders)
 		}
 		m.messages.Set(msgs)
+		if curSigAcct := m.sigEditAccountID.Peek(); curSigAcct == "" || !hasAccountID(accts, curSigAcct) {
+			m.SelectSignatureAccount(accts[0].ID)
+		}
 		if wasDemo {
 			exp := map[string]bool{accts[0].ID: true}
 			m.expandedAcct.Set(exp)
@@ -3387,13 +3591,14 @@ func (m *MailModel) OpenReplyCompose(mode, presetBody string) {
 
 	m.confirmSendPending.Set(false)
 	m.composeTitle.Set(mode)
-	if cur.AccountID != "" {
-		m.composeFromID.Set(cur.AccountID)
-	}
+	fromID := m.resolveComposeFromID(cur.AccountID)
+	m.composeFromID.Set(fromID)
 	m.composeTo.Set(strings.Join(toList, ", "))
 	m.composeCc.Set(strings.Join(ccList, ", "))
 	m.composeSubject.Set(subject)
-	m.composeBody.Set(m.withSignature(presetBody))
+	initBody, sigOn := m.applyDefaultAccountSignature(presetBody, fromID)
+	m.composeSigEnabled.Set(sigOn)
+	m.composeBody.Set(initBody)
 	m.composeQuotedHeader.Set(quoteHeader)
 	m.composeQuotedBody.Set(quoteBody)
 	includeQuote := m.includeQuoteOnReply.Peek()
@@ -3411,6 +3616,7 @@ func (m *MailModel) OpenReplyCompose(mode, presetBody string) {
 		m.composeThreadID.Set("")
 	}
 	m.composeAttachments.Set(nil)
+	m.composeDraftState.Set(ActionIdle)
 	m.composeOpen.Set(true)
 }
 
@@ -3483,28 +3689,23 @@ func (m *MailModel) InsertComposeFormat(snippet string) {
 	m.composeBody.Set(cur + strings.TrimPrefix(snippet, "\n"))
 }
 
-// ToggleComposeSignatureInline 快速切换撰写时的签名状态，并在正文末尾实时同步追加或移除签名。
+// ToggleComposeSignatureInline 在当前撰写窗口切换本封邮件的签名开关（不改动该邮箱的全局默认配置）；
+// 若当前发件邮箱尚未配置签名，点击直接跳转「设置 → 撰写与签名」并选中该邮箱。
 func (m *MailModel) ToggleComposeSignatureInline() {
-	next := !m.signatureEnabled.Peek()
-	m.signatureEnabled.Set(next)
-	m.SavePrefs()
-	sig := strings.TrimSpace(m.signatureText.Peek())
-	if sig == "" {
-		if next {
-			m.Notify("已开启签名，可在「设置 → 撰写与签名」编辑签名内容")
-		}
+	fromID := m.resolveComposeFromID(m.composeFromID.Peek())
+	cfg, ok := m.AccountSignatureFor(fromID)
+	if !ok {
+		m.composeOpen.Set(false)
+		m.OpenSignatureSettings(fromID)
 		return
 	}
-	block := "-- \n" + sig
+	next := !m.composeSigEnabled.Peek()
+	m.composeSigEnabled.Set(next)
 	cur := m.composeBody.Peek()
 	if next {
-		if !strings.Contains(cur, sig) {
-			m.composeBody.Set(m.withSignature(cur))
-		}
+		m.composeBody.Set(appendSignatureBlock(cur, cfg.Text))
 	} else {
-		cleaned := strings.ReplaceAll(cur, "\n\n"+block, "")
-		cleaned = strings.ReplaceAll(cleaned, block, "")
-		m.composeBody.Set(strings.TrimRight(cleaned, "\n"))
+		m.composeBody.Set(stripSignatureBlock(cur, cfg.Text))
 	}
 }
 
@@ -3825,16 +4026,39 @@ func trailingAtMentionQuery(body string) (string, bool) {
 	return tail, true
 }
 
-func (m *MailModel) withSignature(body string) string {
-	if !m.signatureEnabled.Peek() {
-		return body
+func hasAccountID(accts []mail.AccountConfig, id string) bool {
+	for _, a := range accts {
+		if a.ID == id {
+			return true
+		}
 	}
-	sig := strings.TrimSpace(m.signatureText.Peek())
+	return false
+}
+
+func (m *MailModel) resolveComposeFromID(preferred string) string {
+	accts := m.accounts.Peek()
+	if len(accts) == 0 {
+		return ""
+	}
+	if p := strings.TrimSpace(preferred); p != "" && hasAccountID(accts, p) {
+		return p
+	}
+	if active := strings.TrimSpace(m.activeAccountID.Peek()); active != "" && hasAccountID(accts, active) {
+		return active
+	}
+	if cur := strings.TrimSpace(m.composeFromID.Peek()); cur != "" && hasAccountID(accts, cur) {
+		return cur
+	}
+	return accts[0].ID
+}
+
+func appendSignatureBlock(body, sigText string) string {
+	sig := strings.TrimSpace(sigText)
 	if sig == "" {
 		return body
 	}
 	block := "--\n" + sig
-	if strings.Contains(body, block) {
+	if strings.Contains(body, block) || strings.Contains(body, "-- \n"+sig) {
 		return body
 	}
 	if strings.TrimSpace(body) == "" {
@@ -3843,13 +4067,41 @@ func (m *MailModel) withSignature(body string) string {
 	return strings.TrimRight(body, "\n") + "\n\n" + block
 }
 
+func stripSignatureBlock(body, sigText string) string {
+	sig := strings.TrimSpace(sigText)
+	if sig == "" {
+		return body
+	}
+	cleaned := body
+	for _, prefix := range []string{"--\n", "-- \n"} {
+		block := prefix + sig
+		cleaned = strings.ReplaceAll(cleaned, "\n\n"+block, "")
+		cleaned = strings.ReplaceAll(cleaned, "\n"+block, "")
+		cleaned = strings.ReplaceAll(cleaned, block, "")
+	}
+	return strings.TrimRight(cleaned, "\n")
+}
+
+// applyDefaultAccountSignature 按指定发件邮箱的独立签名配置决定是否默认附加签名。
+func (m *MailModel) applyDefaultAccountSignature(body, acctID string) (string, bool) {
+	cfg, ok := m.AccountSignatureFor(acctID)
+	if !ok || !cfg.Enabled {
+		return body, false
+	}
+	return appendSignatureBlock(body, cfg.Text), true
+}
+
 func (m *MailModel) OpenCompose(to, subject, body string) {
 	m.confirmSendPending.Set(false)
 	m.composeTitle.Set("新建邮件")
+	fromID := m.resolveComposeFromID("")
+	m.composeFromID.Set(fromID)
 	m.composeTo.Set(to)
 	m.composeCc.Set("")
 	m.composeSubject.Set(subject)
-	m.composeBody.Set(m.withSignature(body))
+	initBody, sigOn := m.applyDefaultAccountSignature(body, fromID)
+	m.composeSigEnabled.Set(sigOn)
+	m.composeBody.Set(initBody)
 	m.composeQuotedHeader.Set("")
 	m.composeQuotedBody.Set("")
 	m.composeIncludeQuote.Set(false)
@@ -3857,26 +4109,36 @@ func (m *MailModel) OpenCompose(to, subject, body string) {
 	m.composeReferences.Set("")
 	m.composeThreadID.Set("")
 	m.composeAttachments.Set(nil)
-	if accts := m.accounts.Peek(); len(accts) > 0 && m.composeFromID.Peek() == "" {
-		m.composeFromID.Set(accts[0].ID)
-	}
+	m.composeDraftState.Set(ActionIdle)
 	m.composeOpen.Set(true)
 }
 
-// CycleComposeAccount 在撰写/回复弹窗底部切换发件账号（多邮箱场景）。
+// CycleComposeAccount 在撰写/回复弹窗切换发件账号，并自动将正文签名同步切换为新账号的独立签名。
 func (m *MailModel) CycleComposeAccount() {
 	accts := m.accounts.Peek()
 	if len(accts) <= 1 {
 		return
 	}
-	cur := m.composeFromID.Peek()
+	oldID := m.resolveComposeFromID(m.composeFromID.Peek())
+	nextID := accts[0].ID
 	for i, a := range accts {
-		if a.ID == cur {
-			m.composeFromID.Set(accts[(i+1)%len(accts)].ID)
-			return
+		if a.ID == oldID {
+			nextID = accts[(i+1)%len(accts)].ID
+			break
 		}
 	}
-	m.composeFromID.Set(accts[0].ID)
+	if nextID == oldID {
+		return
+	}
+	m.composeFromID.Set(nextID)
+
+	body := m.composeBody.Peek()
+	if oldCfg, ok := m.AccountSignatureFor(oldID); ok {
+		body = stripSignatureBlock(body, oldCfg.Text)
+	}
+	nextBody, sigOn := m.applyDefaultAccountSignature(body, nextID)
+	m.composeSigEnabled.Set(sigOn)
+	m.composeBody.Set(nextBody)
 }
 
 func (m *MailModel) SendComposedEmail(asDraft bool) {
@@ -3967,7 +4229,9 @@ func (m *MailModel) SendComposedEmail(asDraft bool) {
 	attachments := append([]mail.OutgoingAttachment(nil), m.composeAttachments.Peek()...)
 
 	m.composeSending.Set(true)
-	if !asDraft {
+	if asDraft {
+		m.composeDraftState.Set(ActionPending)
+	} else {
 		m.composeSendState.Set(ActionPending)
 	}
 	go func() {
@@ -3993,7 +4257,9 @@ func (m *MailModel) SendComposedEmail(asDraft bool) {
 		if err != nil {
 			m.dispatch(func() {
 				m.composeSending.Set(false)
-				if !asDraft {
+				if asDraft {
+					m.flashActionState(m.composeDraftState, ActionError, 2200*time.Millisecond)
+				} else {
 					m.flashActionState(m.composeSendState, ActionError, 2200*time.Millisecond)
 				}
 				m.Notify("操作失败：" + err.Error())
@@ -4004,9 +4270,15 @@ func (m *MailModel) SendComposedEmail(asDraft bool) {
 		m.dispatch(func() {
 			m.composeSending.Set(false)
 			if asDraft {
-				m.composeOpen.Set(false)
-				m.resetComposeFields()
+				m.composeDraftState.Set(ActionSuccess)
 				m.Notify("草稿已保存")
+				time.AfterFunc(500*time.Millisecond, func() {
+					m.dispatch(func() {
+						m.composeDraftState.Set(ActionIdle)
+						m.composeOpen.Set(false)
+						m.resetComposeFields()
+					})
+				})
 				return
 			}
 			// 先将发送胶囊丝滑切换为翠绿「已发送」态停留 650ms，再柔和关闭撰写窗口

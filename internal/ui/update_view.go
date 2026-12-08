@@ -684,7 +684,7 @@ func renderUpdateSettingsSection(m *MailModel) {
 
 		// 3. 分类：更新设置（自动检查频率与是否自动下载策略）
 		myui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-			renderAboutGroupHeader("更新", "软件打开时自动检查一次，之后每隔 30 分钟自动检查一次")
+			renderAboutGroupHeader("更新", "软件打开时自动检查一次，之后每隔 5 分钟自动检查一次")
 			myui.Column().Style(
 				s.Width(s.Fill),
 				s.Radius(12),

@@ -262,7 +262,7 @@ var (
 	icoMdQuote         = lucideSVG(`<path d="M17 6H3"/><path d="M21 12H8"/><path d="M21 18H8"/><path d="M3 12v6"/>`)
 	icoMdCodeBlock     = lucideSVG(`<path d="M10 9.5 8 12l2 2.5"/><path d="m14 9.5 2 2.5-2 2.5"/><rect width="18" height="18" x="3" y="3" rx="2"/>`)
 	icoMdLink          = lucideSVG(`<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>`)
-	icoMdDivider       = lucideSVG(`<line x1="3" x2="21" y1="12" y2="12"/><polyline points="8 8 12 4 16 8"/><polyline points="16 16 12 20 8 16"/>`)
+	icoMdDivider       = lucideSVG(`<path d="M4 12h16"/>`)
 )
 
 // attachmentBadgeSpec 描述不同常见附件格式的视觉图标与色标。

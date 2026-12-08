@@ -269,3 +269,51 @@ func TestSyncAccountIgnoresNonInboxPaginationAndSearch(t *testing.T) {
 		t.Fatalf("expected 0 events for non-inbox/pagination/search syncs, got %d", got)
 	}
 }
+
+func TestSearchAccountStreamIncrementalCallbackAndDedupe(t *testing.T) {
+	now := time.Now()
+	eng, prov, acct := newTestNotifyEngine(t, nil)
+	eng.mu.Lock()
+	eng.folders[acct.ID] = []Folder{
+		{ID: "INBOX", AccountID: acct.ID, Name: "收件箱", Role: RoleInbox},
+		{ID: "Sent", AccountID: acct.ID, Name: "已发送", Role: RoleSent},
+		{ID: "Archive", AccountID: acct.ID, Name: "归档", Role: RoleArchive},
+	}
+	eng.mu.Unlock()
+
+	prov.setMessages([]Message{
+		{
+			ID:        acct.ID + ":INBOX:101",
+			AccountID: acct.ID,
+			RemoteID:  "INBOX\x00101",
+			Subject:   "郭涛项目进展",
+			Date:      now,
+			FolderIDs: []string{"INBOX"},
+		},
+		{
+			ID:        acct.ID + ":INBOX:102",
+			AccountID: acct.ID,
+			RemoteID:  "INBOX\x00102",
+			Subject:   "郭涛会议纪要",
+			Date:      now.Add(-time.Minute),
+			FolderIDs: []string{"INBOX"},
+		},
+	})
+
+	var streamed []string
+	res, err := eng.SearchAccountStream(context.Background(), acct.ID, "", "郭涛", 2, func(batch []Message) {
+		for _, m := range batch {
+			streamed = append(streamed, m.ID)
+		}
+	})
+	if err != nil {
+		t.Fatalf("SearchAccountStream failed: %v", err)
+	}
+	if len(res) != 2 || len(streamed) != 2 {
+		t.Fatalf("应流式回调并去重返回 2 封邮件，实际 res=%d streamed=%d", len(res), len(streamed))
+	}
+	// 验证命中结果已实时合入引擎缓存
+	if len(eng.AllMessages()) < 2 {
+		t.Fatalf("搜索命中的邮件应已写入引擎缓存，实际=%d", len(eng.AllMessages()))
+	}
+}
