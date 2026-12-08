@@ -352,3 +352,88 @@ func TestFullFieldAndRemoteHitSearch(t *testing.T) {
 	tt.Advance(150 * time.Millisecond)
 	assertZeroSignalViolations(t, tt)
 }
+
+func TestImmediateReadClearAndAttachmentContextMenu(t *testing.T) {
+	m := NewMailModel(nil, true)
+	m.groupByThread.Set(true)
+	m.markReadOnOpen.Set(true)
+	tt := myui.NewTester(BuildAppView(m), 1440, 900)
+	tt.Advance(150 * time.Millisecond)
+
+	now := time.Now()
+	msgs := []mail.Message{
+		{
+			ID:         "acct1:INBOX:10",
+			AccountID:  "acct1",
+			MessageID:  "<same-msg@example.com>",
+			Subject:    "Re: 季度评审材料",
+			FromName:   "张敏",
+			FromEmail:  "zm@example.com",
+			Date:       now,
+			Unread:     true,
+			FolderRole: mail.RoleInbox,
+			FolderIDs:  []string{"INBOX"},
+			HasAttach:  true,
+			Attachments: []mail.Attachment{
+				{ID: "part-2", Filename: "评审材料:最终版.zip", ContentType: "application/zip", Size: 13_300_000},
+			},
+		},
+		{
+			ID:         "acct1:ALL:10",
+			AccountID:  "acct1",
+			MessageID:  "<same-msg@example.com>",
+			Subject:    "Re: 季度评审材料",
+			FromName:   "张敏",
+			FromEmail:  "zm@example.com",
+			Date:       now,
+			Unread:     true,
+			FolderRole: mail.RoleArchive,
+			FolderIDs:  []string{"[Gmail]/All Mail"},
+		},
+		{
+			ID:         "acct1:INBOX:9",
+			AccountID:  "acct1",
+			MessageID:  "<older-msg@example.com>",
+			Subject:    "季度评审材料",
+			FromName:   "张敏",
+			FromEmail:  "zm@example.com",
+			Date:       now.Add(-time.Hour),
+			Unread:     true,
+			FolderRole: mail.RoleInbox,
+			FolderIDs:  []string{"INBOX"},
+		},
+	}
+	m.messages.Set(msgs)
+	tt.Advance(150 * time.Millisecond)
+
+	if m.unreadCount.Peek() == 0 {
+		t.Fatal("初始应存在未读邮件")
+	}
+	m.SelectMessage("acct1:INBOX:10")
+	tt.Advance(100 * time.Millisecond)
+
+	if got := m.filteredMessages.Peek(); len(got) != 1 || got[0].Unread {
+		t.Fatalf("选中未读会话邮件后应立即清除聚合行未读状态，实际=%+v", got)
+	}
+	if m.unreadCount.Peek() != 0 {
+		t.Fatalf("选中未读邮件后跨目录副本与同会话未读应全部清零，实际 unreadCount=%d", m.unreadCount.Peek())
+	}
+
+	// 验证附件右键菜单打开与关闭无信号违规
+	openAttachmentContextMenu(m.attachContextMenu, 520, 340, msgs[0], msgs[0].Attachments[0])
+	tt.Advance(150 * time.Millisecond)
+	if !m.attachContextMenu.Peek().Open {
+		t.Fatal("附件右键菜单应处于打开状态")
+	}
+	cur := m.attachContextMenu.Peek()
+	cur.Open = false
+	m.attachContextMenu.Set(cur)
+	tt.Advance(150 * time.Millisecond)
+
+	// 验证跨平台非法文件名清洗（Windows 禁止 : * ? 等字符）
+	if clean := sanitizeAttachmentFilename(`评审材料:最终版?.zip`); clean != "评审材料_最终版_.zip" {
+		t.Fatalf("文件名清洗结果异常: %q", clean)
+	}
+
+	assertZeroSignalViolations(t, tt)
+}

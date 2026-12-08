@@ -575,36 +575,7 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 			myui.Column().Style(s.Width(s.Fill), s.Gap(7)).Children(func() {
 				myui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Wrap(true)).Children(func() {
 					for _, att := range email.Attachments {
-						att := att
-						tip := att.Filename
-						if att.Size > 0 {
-							tip += " (" + mail.FormatByteSize(att.Size) + ")"
-						}
-						myui.Row().Style(
-							styleSecondaryBtn,
-							s.Padding(8, 12),
-							s.Radius(10),
-							s.Gap(9),
-							s.MaxWidth(260),
-							s.Align(s.Center),
-						).Tooltip(tip).OnClick(func() {
-							m.DownloadAndOpenAttachment(email, att)
-						}).Children(func() {
-							renderAttachmentTypeIcon(att.Filename, att.ContentType)
-							myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-								myui.Text(att.Filename).Style(
-									s.FontSize(12),
-									s.FontWeight(s.Medium),
-									s.TextColor(colTextPrimary),
-									s.SingleLine(true),
-								)
-								myui.Text(mail.FormatByteSize(att.Size)).Style(
-									s.FontSize(11),
-									s.TextColor(colTextMuted),
-									s.SingleLine(true),
-								)
-							})
-						})
+						renderAttachmentCard(m, email, att)
 					}
 				})
 			})
@@ -637,6 +608,125 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 			})
 		}, func() {
 			renderPlainTextBody(email.BodyText)
+		})
+	})
+}
+
+func renderAttachmentCard(m *MailModel, email mail.Message, att mail.Attachment) {
+	tip := att.Filename
+	if att.Size > 0 {
+		tip += " (" + mail.FormatByteSize(att.Size) + ")"
+	}
+	hovered := myui.NewSignal(false)
+	menuActive := myui.NewMemo(func() bool {
+		st := m.attachContextMenu.Get()
+		return st.Open && st.Msg.ID == email.ID && st.Att.ID == att.ID
+	})
+	showActions := myui.NewMemo(func() bool {
+		return hovered.Get() || menuActive.Get()
+	})
+
+	myui.Row().Style(
+		styleSecondaryBtn,
+		s.Padding(8, 10),
+		s.Radius(10),
+		s.Gap(9),
+		s.MinWidth(236),
+		s.MaxWidth(296),
+		s.Align(s.Center),
+	).Tooltip(tip).OnHover(func(in bool) {
+		hovered.Set(in)
+	}).OnPointer(func(ev myui.PointerEvent) {
+		if isContextMenuTrigger(ev) {
+			openAttachmentContextMenu(m.attachContextMenu, ev.Window.X, ev.Window.Y, email, att)
+		}
+	}).OnClick(func() {
+		// 默认点击附件卡片触发「另存为」弹窗选择目标保存位置
+		m.SaveAttachmentAs(email, att)
+	}).Children(func() {
+		renderAttachmentTypeIcon(att.Filename, att.ContentType)
+		myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
+			myui.Text(att.Filename).Style(
+				s.FontSize(12),
+				s.FontWeight(s.Medium),
+				s.TextColor(colTextPrimary),
+				s.SingleLine(true),
+			)
+			myui.Row().Style(
+				s.Width(s.Fill),
+				s.Height(18),
+				s.Align(s.Center),
+				s.Justify(s.SpaceBetween),
+				s.Gap(6),
+			).Children(func() {
+				myui.Text(mail.FormatByteSize(att.Size)).Style(
+					s.FontSize(11),
+					s.TextColor(colTextMuted),
+					s.SingleLine(true),
+				)
+				myui.Show(showActions, func() {
+					myui.Row().Style(s.Align(s.Center), s.Gap(3), s.NoShrink(true)).Children(func() {
+						myui.Row().Style(
+							s.Height(18),
+							s.Padding(0, 5),
+							s.Radius(4),
+							centerBoth,
+							s.Cursor(s.CursorPointer),
+							s.Background(s.Transparent),
+							s.Hover(s.Background(colNavHover)),
+						).Tooltip("复制文件").OnClick(func() {
+							m.CopyAttachment(email, att)
+						}).Children(func() {
+							myui.Text("复制").Style(
+								s.FontSize(11),
+								s.FontWeight(s.Medium),
+								s.TextColor(colTextSecondary),
+								s.SingleLine(true),
+							)
+						})
+						myui.Row().Style(
+							s.Height(18),
+							s.Padding(0, 5),
+							s.Radius(4),
+							centerBoth,
+							s.Cursor(s.CursorPointer),
+							s.Background(s.Transparent),
+							s.Hover(s.Background(colNavHover)),
+						).Tooltip("选择位置保存").OnClick(func() {
+							m.SaveAttachmentAs(email, att)
+						}).Children(func() {
+							myui.Text("保存").Style(
+								s.FontSize(11),
+								s.FontWeight(s.Medium),
+								s.TextColor(colAccentBlue),
+								s.SingleLine(true),
+							)
+						})
+						myui.Row().Style(
+							s.Width(18),
+							s.Height(18),
+							s.Radius(4),
+							centerBoth,
+							s.Cursor(s.CursorPointer),
+							s.Background(func() s.Color {
+								if menuActive.Get() {
+									return colNavHover
+								}
+								return s.Transparent
+							}),
+							s.Hover(s.Background(colNavHover)),
+						).Tooltip("更多操作").OnPointer(func(ev myui.PointerEvent) {
+							if ev.Kind == myui.PointerPress && ev.Button == 0 {
+								openAttachmentContextMenu(m.attachContextMenu, ev.Window.X, ev.Window.Y+12, email, att)
+							}
+						}).OnClick(func() {
+							// 消费点击事件避免冒泡触发外层卡片默认保存弹窗
+						}).Children(func() {
+							myui.Icon(icoMore).Style(s.Width(12), s.Height(12), s.TextColor(colTextSecondary))
+						})
+					})
+				})
+			})
 		})
 	})
 }

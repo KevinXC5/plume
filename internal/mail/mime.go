@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"encoding/base64"
 	"fmt"
+	stdhtml "html"
 	"io"
 	"mime"
 	"mime/multipart"
 	"net/mail"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -120,6 +122,19 @@ type ParsedBody struct {
 	InlineData  map[string]string // cid -> data:mime;base64,...
 }
 
+// mimePartCandidate 暂存遍历 MIME 树时遇到的候选附件/内嵌资源，
+// 待整棵树遍历完拿到完整 HTML 后，再统一准确区分“正文内嵌图片”与“普通附件”。
+type mimePartCandidate struct {
+	partIdx         int
+	filename        string
+	contentType     string
+	disposition     string
+	contentID       string
+	contentLocation string
+	inRelated       bool
+	data            []byte
+}
+
 // ParseMIMEBody 解析任意 RFC 2822 / MIME 字节流，提取纯文本、HTML 正文、内联图片与附件元数据。
 func ParseMIMEBody(raw []byte) ParsedBody {
 	res := ParsedBody{InlineData: map[string]string{}}
@@ -131,22 +146,105 @@ func ParseMIMEBody(raw []byte) ParsedBody {
 	if entity == nil {
 		return res
 	}
-	walkMIMEEntity(entity, &res, 0)
-	// 将 HTML 中的 cid: 引用替换为 data URI，确保邮件内嵌图无需外网也能直接展示
-	if res.HTML != "" && len(res.InlineData) > 0 {
-		for cid, uri := range res.InlineData {
-			res.HTML = strings.ReplaceAll(res.HTML, "cid:"+cid, uri)
-			res.HTML = strings.ReplaceAll(res.HTML, "CID:"+cid, uri)
+	var candidates []mimePartCandidate
+	walkMIMEEntity(entity, &res, &candidates, 0, false)
+
+	// 统一处理图片内嵌与普通附件：
+	// 1. 凡是被 HTML 通过 cid: 或 Content-Location 引用的图片（无论 Content-Disposition 是 inline、空还是 Foxmail/企业邮常见的 attachment），
+	//    一律转为 data URI 直接嵌入正文，不作为普通附件展示；
+	// 2. 显式声明 Content-Disposition: inline 的图片即使 HTML 未显式写 cid:（如 Apple Mail / 纯文本插图），也直接追加展示在正文中；
+	// 3. 其余未被引用的普通文件与独立图片附件保留在 Attachments 中。
+	type extraInlineImg struct {
+		alt     string
+		dataURI string
+	}
+	var extraInline []extraInlineImg
+
+	for _, c := range candidates {
+		imgCT := resolveImageContentType(c.contentType, c.filename)
+		canEmbed := imgCT != "" && len(c.data) > 0 && len(c.data) <= 12<<20
+		if canEmbed {
+			dataURI := fmt.Sprintf("data:%s;base64,%s", imgCT, base64.StdEncoding.EncodeToString(c.data))
+			embedded := false
+			if res.HTML != "" && c.contentID != "" {
+				if updated, ok := replaceCIDInHTML(res.HTML, c.contentID, dataURI); ok {
+					res.HTML = updated
+					res.InlineData[c.contentID] = dataURI
+					embedded = true
+				}
+			}
+			if !embedded && res.HTML != "" && c.contentLocation != "" {
+				if updated, ok := replaceLocationInHTML(res.HTML, c.contentLocation, dataURI); ok {
+					res.HTML = updated
+					if c.contentID != "" {
+						res.InlineData[c.contentID] = dataURI
+					}
+					embedded = true
+				}
+			}
+			if embedded {
+				continue
+			}
+			// 显式 inline（且未在 HTML 中用 cid: 引用）的图片直接展示在正文中，避免落入附件栏
+			if c.disposition == "inline" {
+				if c.contentID != "" {
+					res.InlineData[c.contentID] = dataURI
+				}
+				extraInline = append(extraInline, extraInlineImg{
+					alt:     c.filename,
+					dataURI: dataURI,
+				})
+				continue
+			}
+		}
+
+		// 保留为普通附件（清空已确认未被 HTML 引用的 ContentID，避免触发旧缓存自愈重拉循环）
+		att := Attachment{
+			ID:          fmt.Sprintf("part-%d", c.partIdx),
+			Filename:    c.filename,
+			ContentType: c.contentType,
+			Size:        int64(len(c.data)),
+			Inline:      false,
+		}
+		if att.Filename == "" {
+			att.Filename = "附件-" + att.ID
+		}
+		res.Attachments = append(res.Attachments, att)
+	}
+
+	if len(extraInline) > 0 {
+		var imgBlocks strings.Builder
+		for _, img := range extraInline {
+			alt := stdhtml.EscapeString(img.alt)
+			imgBlocks.WriteString(`<div style="margin-top:12px;"><img src="`)
+			imgBlocks.WriteString(img.dataURI)
+			imgBlocks.WriteString(`" alt="`)
+			imgBlocks.WriteString(alt)
+			imgBlocks.WriteString(`" style="max-width:100%;height:auto;border-radius:6px;"></div>`)
+		}
+		if res.HTML == "" {
+			if strings.TrimSpace(res.Text) != "" {
+				res.HTML = `<div style="white-space:pre-wrap;">` + stdhtml.EscapeString(res.Text) + `</div>` + imgBlocks.String()
+			} else {
+				res.HTML = imgBlocks.String()
+			}
+		} else {
+			res.HTML = appendHTMLBeforeBodyClose(res.HTML, imgBlocks.String())
 		}
 	}
+
 	if res.Text == "" && res.HTML != "" {
 		res.Text = HTMLToPlainText(res.HTML)
 	}
 	return res
 }
 
-func walkMIMEEntity(e *message.Entity, out *ParsedBody, partIdx int) {
+func walkMIMEEntity(e *message.Entity, out *ParsedBody, candidates *[]mimePartCandidate, partIdx int, inRelated bool) {
+	ct, params, _ := e.Header.ContentType()
+	ct = strings.ToLower(strings.TrimSpace(ct))
+
 	if mr := e.MultipartReader(); mr != nil {
+		childRelated := inRelated || ct == "multipart/related"
 		idx := 0
 		for {
 			p, err := mr.NextPart()
@@ -158,14 +256,12 @@ func walkMIMEEntity(e *message.Entity, out *ParsedBody, partIdx int) {
 			}
 			if p != nil {
 				idx++
-				walkMIMEEntity(p, out, partIdx*100+idx)
+				walkMIMEEntity(p, out, candidates, partIdx*100+idx, childRelated)
 			}
 		}
 		return
 	}
 
-	ct, params, _ := e.Header.ContentType()
-	ct = strings.ToLower(strings.TrimSpace(ct))
 	if ct == "" {
 		ct = "text/plain"
 	}
@@ -177,31 +273,25 @@ func walkMIMEEntity(e *message.Entity, out *ParsedBody, partIdx int) {
 		filename = DecodeHeader(params["name"])
 	}
 	cid := strings.Trim(strings.TrimSpace(e.Header.Get("Content-ID")), "<>")
+	cloc := strings.TrimSpace(e.Header.Get("Content-Location"))
 
 	data, _ := io.ReadAll(io.LimitReader(e.Body, 12<<20)) // 单 part 保护上限 12 MiB
 
-	if disp == "attachment" || (filename != "" && ct != "text/plain" && ct != "text/html") {
-		att := Attachment{
-			ID:          fmt.Sprintf("part-%d", partIdx),
-			Filename:    filename,
-			ContentType: ct,
-			Size:        int64(len(data)),
-			ContentID:   cid,
-			Inline:      disp == "inline" && cid != "",
-		}
-		if att.Filename == "" {
-			att.Filename = "附件-" + att.ID
-		}
-		if att.Inline && strings.HasPrefix(ct, "image/") && len(data) <= 12<<20 {
-			out.InlineData[cid] = fmt.Sprintf("data:%s;base64,%s", ct, base64.StdEncoding.EncodeToString(data))
-		} else {
-			out.Attachments = append(out.Attachments, att)
-		}
-		return
-	}
-
-	if cid != "" && strings.HasPrefix(ct, "image/") && len(data) <= 12<<20 {
-		out.InlineData[cid] = fmt.Sprintf("data:%s;base64,%s", ct, base64.StdEncoding.EncodeToString(data))
+	isAttachmentOrResource := disp == "attachment" ||
+		(filename != "" && ct != "text/plain" && ct != "text/html") ||
+		strings.HasPrefix(ct, "image/") ||
+		(cid != "" && ct != "text/plain" && ct != "text/html")
+	if isAttachmentOrResource {
+		*candidates = append(*candidates, mimePartCandidate{
+			partIdx:         partIdx,
+			filename:        filename,
+			contentType:     ct,
+			disposition:     disp,
+			contentID:       cid,
+			contentLocation: cloc,
+			inRelated:       inRelated,
+			data:            data,
+		})
 		return
 	}
 
@@ -215,6 +305,119 @@ func walkMIMEEntity(e *message.Entity, out *ParsedBody, partIdx int) {
 			out.HTML = strings.TrimSpace(string(data))
 		}
 	}
+}
+
+// resolveImageContentType 返回有效的 image/* MIME 类型，兼容部分客户端将内嵌图片标为 application/octet-stream 的情况。
+func resolveImageContentType(ct, filename string) string {
+	ct = strings.ToLower(strings.TrimSpace(ct))
+	if strings.HasPrefix(ct, "image/") {
+		return ct
+	}
+	if ct != "" && ct != "application/octet-stream" {
+		return ""
+	}
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(filename)))
+	switch ext {
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".png":
+		return "image/png"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	case ".bmp":
+		return "image/bmp"
+	case ".svg":
+		return "image/svg+xml"
+	case ".avif":
+		return "image/avif"
+	}
+	return ""
+}
+
+// replaceCIDInHTML 在 HTML 中大小写不敏感地替换 cid:<id> 引用（兼容 URL 编码与常见属性边界）。
+func replaceCIDInHTML(htmlStr, cid, dataURI string) (string, bool) {
+	cid = strings.Trim(strings.TrimSpace(cid), "<>")
+	if htmlStr == "" || cid == "" {
+		return htmlStr, false
+	}
+	seen := map[string]bool{}
+	var variants []string
+	addVariant := func(v string) {
+		if v == "" || seen[v] {
+			return
+		}
+		seen[v] = true
+		variants = append(variants, regexp.QuoteMeta(v))
+	}
+	addVariant(cid)
+	addVariant(url.PathEscape(cid))
+	addVariant(url.QueryEscape(cid))
+
+	pattern := `(?i)cid:(?:` + strings.Join(variants, "|") + `)(?:["'\s)>]|$)`
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return htmlStr, false
+	}
+	locs := re.FindAllStringIndex(htmlStr, -1)
+	if len(locs) == 0 {
+		return htmlStr, false
+	}
+	var sb strings.Builder
+	sb.Grow(len(htmlStr) + len(locs)*len(dataURI))
+	last := 0
+	for _, loc := range locs {
+		start, end := loc[0], loc[1]
+		// 若末尾包含分隔符（引号/空白/右括号/右尖括号），将其保留在替换之后
+		replaceEnd := end
+		if end > start {
+			tail := htmlStr[end-1]
+			if tail == '"' || tail == '\'' || tail == ')' || tail == '>' || tail == ' ' || tail == '\t' || tail == '\r' || tail == '\n' {
+				replaceEnd = end - 1
+			}
+		}
+		sb.WriteString(htmlStr[last:start])
+		sb.WriteString(dataURI)
+		last = replaceEnd
+	}
+	sb.WriteString(htmlStr[last:])
+	return sb.String(), true
+}
+
+// replaceLocationInHTML 替换 HTML 中通过 Content-Location 引用的内嵌图片地址。
+func replaceLocationInHTML(htmlStr, location, dataURI string) (string, bool) {
+	location = strings.TrimSpace(location)
+	if htmlStr == "" || location == "" {
+		return htmlStr, false
+	}
+	re, err := regexp.Compile(`(?i)(src\s*=\s*)(["'])` + regexp.QuoteMeta(location) + `(["'])`)
+	if err != nil {
+		return htmlStr, false
+	}
+	locs := re.FindAllStringSubmatchIndex(htmlStr, -1)
+	if len(locs) == 0 {
+		return htmlStr, false
+	}
+	var sb strings.Builder
+	sb.Grow(len(htmlStr) + len(locs)*len(dataURI))
+	last := 0
+	for _, m := range locs {
+		// m[0]:m[1] 整体匹配；m[2]:m[3] src=；m[4]:m[5] 开引号；m[6]:m[7] 闭引号
+		sb.WriteString(htmlStr[last:m[5]])
+		sb.WriteString(dataURI)
+		last = m[6]
+	}
+	sb.WriteString(htmlStr[last:])
+	return sb.String(), true
+}
+
+func appendHTMLBeforeBodyClose(htmlStr, fragment string) string {
+	lower := strings.ToLower(htmlStr)
+	if idx := strings.LastIndex(lower, "</body>"); idx >= 0 {
+		return htmlStr[:idx] + fragment + htmlStr[idx:]
+	}
+	return htmlStr + fragment
 }
 
 var (

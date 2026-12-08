@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"math"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,6 +50,11 @@ func Run(opts RunOptions) error {
 	}
 	mygo.App.SetName("Plume")
 
+	// 单实例保护：窗口隐藏后台常驻期间再次点击桌面图标时，直接唤起已有窗口而不是重复启动进程。
+	if !mygo.App.RequestSingleInstanceLock() {
+		return nil
+	}
+
 	engine, err := mail.NewEngine(st)
 	if err != nil {
 		return err
@@ -81,14 +87,48 @@ func Run(opts RunOptions) error {
 		applyPlatformAppIcon(dark)
 	}
 
+	// quitting 为 true 时才允许窗口真正关闭并退出进程；常规点击关闭按钮/Cmd+W 仅隐藏窗口到后台常驻。
+	var quitting atomic.Bool
+	var (
+		trayMu  sync.Mutex
+		appTray *mygo.Tray
+	)
+
+	showMainWindow := func() {
+		win := model.win
+		if win == nil || win.IsDestroyed() {
+			return
+		}
+		if win.IsMinimized() {
+			win.Restore()
+		}
+		win.Show()
+		win.Focus()
+		if runtime.GOOS == "darwin" {
+			mygo.App.Focus()
+		}
+	}
+
 	upMgr := newUpdateManager(func() {
 		mygo.RunOnMain(func() {
 			log.Printf("[updater] 正在重启以应用新版本")
+			quitting.Store(true)
 			armRelaunchWatchdog()
 			mygo.App.Relaunch()
 		})
 	})
 	model.bindUpdater(upMgr)
+
+	// 注册 OnWindowAllClosed 防止最后窗口隐藏或关闭时自动退出；Cmd+Q / Ctrl+Q / 托盘退出才结束进程。
+	mygo.App.OnWindowAllClosed(func() {})
+	// macOS 点击 Dock 图标或 Spotlight 重新激活应用时，立刻恢复隐藏的主窗口。
+	mygo.App.OnActivate(func(_ bool) {
+		showMainWindow()
+	})
+	// Windows / macOS 再次启动应用图标时，把后台隐藏的主窗口唤起到前台。
+	mygo.App.OnSecondInstance(func(_ []string, _ string) {
+		showMainWindow()
+	})
 
 	mygo.App.OnReady(func() {
 		model.notifySysSupported.Set(mygo.NotificationsSupported())
@@ -139,7 +179,84 @@ func Run(opts RunOptions) error {
 		win.OnResize(func() { captureAndScheduleSave(false) })
 		win.OnMaximize(func() { captureAndScheduleSave(false) })
 		win.OnUnmaximize(func() { captureAndScheduleSave(false) })
-		win.OnClose(func(_ *mygo.CloseEvent) { captureAndScheduleSave(true) })
+		win.OnClose(func(e *mygo.CloseEvent) {
+			captureAndScheduleSave(true)
+			// 非显式退出（Cmd+Q / Ctrl+Q / 托盘退出 / 更新重启 / 系统注销）时，拦截关闭并隐藏到后台常驻。
+			if !quitting.Load() {
+				e.PreventDefault()
+				if win.IsFullScreen() {
+					win.SetFullScreen(false)
+				}
+				win.Hide()
+			}
+		})
+
+		// Windows（及非 macOS 桌面平台）隐藏窗口后会离开任务栏，需常驻系统托盘图标供随时唤起或退出。
+		if runtime.GOOS != "darwin" {
+			trayMenu := mygo.NewMenu([]*mygo.MenuItem{
+				{
+					ID:    "plume-tray-show",
+					Label: "显示 Plume",
+					Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+						showMainWindow()
+					},
+				},
+				{
+					ID:    "plume-tray-compose",
+					Label: "写邮件",
+					Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+						showMainWindow()
+						model.dispatch(func() {
+							model.OpenCompose("", "", "")
+						})
+					},
+				},
+				{
+					ID:    "plume-tray-sync",
+					Label: "立即同步",
+					Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+						model.dispatch(func() {
+							model.RefreshInbox()
+						})
+					},
+				},
+				mygo.Separator(),
+				{
+					ID:          "plume-tray-quit",
+					Label:       "退出 Plume",
+					Accelerator: "Ctrl+Q",
+					Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+						mygo.App.Quit()
+					},
+				},
+			})
+			initTrayIcon := embeddedIconLight
+			if mygo.Theme.IsDark() {
+				initTrayIcon = embeddedIconDark
+			}
+			if t, terr := mygo.NewTray(mygo.TrayOptions{
+				ID:      "plume-main-tray",
+				Icon:    initTrayIcon,
+				ToolTip: "Plume 邮件客户端",
+				Menu:    trayMenu,
+			}); terr == nil {
+				trayMu.Lock()
+				appTray = t
+				trayMu.Unlock()
+				t.OnClick(func() {
+					showMainWindow()
+				})
+				t.OnAppearanceChange(func() {
+					icon := embeddedIconLight
+					if t.Dark() {
+						icon = embeddedIconDark
+					}
+					_ = t.SetIcon(icon, false)
+				})
+			} else {
+				log.Printf("[ui] 创建系统托盘图标失败: %v", terr)
+			}
+		}
 
 		// 创建窗口级单例原生 WKWebView 复用渲染 HTML 邮件（ScrollToContainer 避免双滚动条）
 		if wv, werr := win.NewWebView(mygo.WebViewOptions{
@@ -294,7 +411,7 @@ func Run(opts RunOptions) error {
 				})
 				n.OnClick(func() {
 					mygo.RunOnMain(func() {
-						win.Show()
+						showMainWindow()
 						model.OpenNewMailFromPopup(first)
 					})
 				})
@@ -313,10 +430,22 @@ func Run(opts RunOptions) error {
 		upMgr.StartBackground(model.stopCh)
 	})
 
+	mygo.App.OnQuitCanceled(func() {
+		quitting.Store(false)
+	})
+
 	mygo.App.OnBeforeQuit(func(_ *mygo.QuitEvent) {
+		quitting.Store(true)
 		if model.win != nil && !model.win.IsDestroyed() && !model.win.IsMinimized() && !model.win.IsFullScreen() {
 			b := model.win.Bounds()
 			model.RecordWindowBounds(b.X, b.Y, b.Width, b.Height, model.win.IsMaximized())
+		}
+		trayMu.Lock()
+		t := appTray
+		appTray = nil
+		trayMu.Unlock()
+		if t != nil {
+			t.Destroy()
 		}
 		select {
 		case <-model.stopCh:

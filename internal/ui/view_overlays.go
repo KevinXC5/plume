@@ -155,6 +155,23 @@ func renderOverlays(m *MailModel) {
 			m.PermanentDeleteMessages(msg)
 		},
 	})
+	renderAttachmentContextMenuOverlay(m.attachContextMenu, AttachmentContextMenuActions{
+		OnOpen: func(msg mail.Message, att mail.Attachment) {
+			m.OpenAttachment(msg, att)
+		},
+		OnRevealInFolder: func(msg mail.Message, att mail.Attachment) {
+			m.RevealAttachmentInFolder(msg, att)
+		},
+		OnCopy: func(msg mail.Message, att mail.Attachment) {
+			m.CopyAttachment(msg, att)
+		},
+		OnSaveAs: func(msg mail.Message, att mail.Attachment) {
+			m.SaveAttachmentAs(msg, att)
+		},
+		OnSaveToDownloads: func(msg mail.Message, att mail.Attachment) {
+			m.SaveAttachmentToDownloads(msg, att)
+		},
+	})
 	renderUpdateFloatingCard(m)
 	renderArcToastViewport(m)
 }

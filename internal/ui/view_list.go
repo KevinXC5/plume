@@ -487,7 +487,6 @@ func renderEmailRow(m *MailModel, item *myui.Store[mail.Message]) {
 	acctID := snap.AccountID
 	fallbackLabel := snap.AccountLabel
 	fallbackColorHex := snap.AccountColorHex
-	hasAttach := snap.HasAttach
 	timeShort, _, _ := mail.FormatMessageTimes(snap.Date)
 
 	isSelected := myui.NewMemo(func() bool {
@@ -503,6 +502,7 @@ func renderEmailRow(m *MailModel, item *myui.Store[mail.Message]) {
 	})
 	isUnread := item.Select(func(e *mail.Message) bool { return e.Unread })
 	isStarred := item.Select(func(e *mail.Message) bool { return e.Starred })
+	hasAttach := item.Select(func(e *mail.Message) bool { return e.HasAttach })
 	hasAcctBadge := myui.NewMemo(func() bool {
 		lbl, _ := m.AccountBadgeFor(acctID, fallbackLabel, fallbackColorHex)
 		return lbl != ""
@@ -617,8 +617,6 @@ func renderEmailRow(m *MailModel, item *myui.Store[mail.Message]) {
 							s.Radius(3),
 							s.NoShrink(true),
 							s.Background(colAccentBlue),
-							s.Exit(s.Opacity(0), s.Scale(0.2)),
-							myui.Animate(trTactile),
 						)
 					})
 					myui.Text(func() string {
@@ -649,9 +647,9 @@ func renderEmailRow(m *MailModel, item *myui.Store[mail.Message]) {
 						s.TextColor(colTextPrimary),
 						s.SingleLine(true),
 					)
-					if hasAttach {
+					myui.Show(hasAttach, func() {
 						myui.Icon(icoPaperclip).Style(s.Width(12), s.Height(12), s.NoShrink(true), s.TextColor(colTextMuted))
-					}
+					})
 				})
 				myui.Show(hasAcctBadge, func() {
 					myui.Row().Style(

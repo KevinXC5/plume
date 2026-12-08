@@ -3,18 +3,11 @@
 package ui
 
 import (
-	_ "embed"
 	"sync"
 	"unsafe"
 
 	"github.com/ebitengine/purego/objc"
 )
-
-//go:embed assets/icon-light.png
-var embeddedIconLight []byte
-
-//go:embed assets/icon-dark.png
-var embeddedIconDark []byte
 
 var (
 	dockIconOnce sync.Once

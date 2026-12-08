@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 )
@@ -97,6 +98,16 @@ func BuildAppView(m *MailModel) func() {
 				m.CloseSettings()
 			} else {
 				m.settingsOpen.Set(true)
+			}
+		})
+		myui.Shortcut(myui.Cmd, myui.KeyW, func() {
+			if m.win != nil && !m.win.IsDestroyed() {
+				m.win.Close()
+			}
+		})
+		myui.Shortcut(myui.Cmd, myui.KeyQ, func() {
+			if m.win != nil && !m.win.IsDestroyed() {
+				mygo.App.Quit()
 			}
 		})
 		myui.Shortcut(0, myui.KeyEscape, func() {

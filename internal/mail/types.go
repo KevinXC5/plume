@@ -2,6 +2,7 @@ package mail
 
 import (
 	"context"
+	"strings"
 	"time"
 )
 
@@ -144,9 +145,26 @@ func (m Message) HasHTML() bool {
 	return m.BodyHTML != "" || m.BodyHTMLRef != ""
 }
 
-// NeedsFullBody 判断该邮件在打开阅读时是否需要按 UID 补拉完整远端正文（用于修复 512 KiB 截断导致的大图/内联图残缺）。
+// HasEmbeddedImageAttachment 检测旧版缓存中是否残留被误归类为普通附件的 cid 内嵌图片。
+func (m Message) HasEmbeddedImageAttachment() bool {
+	for _, att := range m.Attachments {
+		if att.ContentID != "" && !att.Inline && strings.HasPrefix(strings.ToLower(strings.TrimSpace(att.ContentType)), "image/") {
+			return true
+		}
+	}
+	return false
+}
+
+// NeedsFullBody 判断该邮件在打开阅读时是否需要按 UID 补拉完整远端正文（用于修复 512 KiB 截断或旧版内嵌图误归类）。
 func (m Message) NeedsFullBody() bool {
-	if m.Provider == ProviderDemo || m.RemoteID == "" || m.BodyFullLoaded {
+	if m.Provider == ProviderDemo || m.RemoteID == "" {
+		return false
+	}
+	// 旧版缓存可能将带 Content-ID 的内嵌图片误归类为普通附件，触发一次补拉重解析即可自动修复为正文直显
+	if m.HasEmbeddedImageAttachment() {
+		return true
+	}
+	if m.BodyFullLoaded {
 		return false
 	}
 	if m.BodyTruncated {

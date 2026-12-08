@@ -1030,7 +1030,7 @@ func (e *Engine) recordAccountError(accountID, msg string) {
 }
 
 func preserveFullBody(prev, next Message) Message {
-	if prev.BodyFullLoaded && next.BodyTruncated {
+	if prev.BodyFullLoaded && !prev.HasEmbeddedImageAttachment() && next.BodyTruncated {
 		next.BodyText = prev.BodyText
 		next.BodyHTML = prev.BodyHTML
 		next.BodyHTMLRef = prev.BodyHTMLRef
@@ -1160,7 +1160,65 @@ func mergeMessages(existing, incoming []Message) []Message {
 	return mergeFolderMessages(existing, incoming)
 }
 
+// SetReadLocal 立即同步更新引擎内存与本地缓存中的已读状态及对应目录未读计数，
+// 防止在远端 IMAP 标记完成前被补拉正文或后台同步回滚为未读。
+func (e *Engine) SetReadLocal(accountID, remoteID string, read bool) {
+	if accountID == "" || remoteID == "" {
+		return
+	}
+	e.mu.Lock()
+	list := e.messages[accountID]
+	changed := false
+	var affectedFolders []string
+	var delta int
+	next := make([]Message, len(list))
+	copy(next, list)
+	for i := range next {
+		if next[i].RemoteID == remoteID {
+			wantUnread := !read
+			if next[i].Unread != wantUnread {
+				if wantUnread {
+					delta = 1
+				} else {
+					delta = -1
+				}
+				next[i].Unread = wantUnread
+				affectedFolders = append(affectedFolders, next[i].FolderIDs...)
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		e.mu.Unlock()
+		return
+	}
+	e.messages[accountID] = next
+	if delta != 0 && len(affectedFolders) > 0 {
+		folders := append([]Folder(nil), e.folders[accountID]...)
+		for i := range folders {
+			if slices.Contains(affectedFolders, folders[i].ID) {
+				folders[i].Unread += delta
+				if folders[i].Unread < 0 {
+					folders[i].Unread = 0
+				}
+			}
+		}
+		e.folders[accountID] = folders
+	}
+	cached := cachedAccountData{
+		Folders:  append([]Folder(nil), e.folders[accountID]...),
+		Messages: next,
+		SyncedAt: time.Now(),
+	}
+	e.mu.Unlock()
+	if e.store != nil {
+		_ = e.store.SaveJSONCompact(cachePath(accountID), cached)
+	}
+}
+
 func (e *Engine) SetRead(ctx context.Context, accountID, remoteID string, read bool) error {
+	// 先乐观落入引擎缓存，避免与并发补拉正文或后台同步产生竞态回滚
+	e.SetReadLocal(accountID, remoteID, read)
 	prov, _, err := e.providerFor(accountID)
 	if err != nil {
 		return err
@@ -1168,10 +1226,6 @@ func (e *Engine) SetRead(ctx context.Context, accountID, remoteID string, read b
 	if err := prov.SetRead(ctx, remoteID, read); err != nil {
 		return err
 	}
-	e.updateCachedMessage(accountID, remoteID, func(m *Message) bool {
-		m.Unread = !read
-		return true
-	})
 	return nil
 }
 
@@ -1585,10 +1639,9 @@ func (e *Engine) EnsureFullMessage(ctx context.Context, accountID, messageID str
 		updatedMsg.BodyHTMLRef = ""
 		updatedMsg.BodyHTMLBytes = len(parsed.HTML)
 	}
-	if len(parsed.Attachments) > 0 {
-		updatedMsg.Attachments = parsed.Attachments
-		updatedMsg.HasAttach = true
-	}
+	// 以完整正文重新解析得到的附件列表为准（若旧缓存曾把内嵌图片误列为附件，此处会自动清空）
+	updatedMsg.Attachments = parsed.Attachments
+	updatedMsg.HasAttach = len(parsed.Attachments) > 0
 	updatedMsg.Snippet = BuildSnippet(updatedMsg.Snippet, updatedMsg.BodyText, updatedMsg.BodyHTML)
 	updatedMsg.BodyTruncated = false
 	updatedMsg.BodyFullLoaded = true

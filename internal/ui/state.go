@@ -2,6 +2,9 @@ package ui
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -122,6 +125,7 @@ type MailModel struct {
 	aggregatedSenders   *myui.Signal[map[string]bool]
 
 	// AI 助手配置与摘要缓存
+	aiSettingsSubTab  *myui.Signal[string] // "provider" | "general"
 	aiProvider        *myui.Signal[string]
 	aiBaseURL         *myui.Signal[string]
 	aiModel           *myui.Signal[string]
@@ -154,6 +158,7 @@ type MailModel struct {
 	aiModelsState     *myui.Signal[ActionBtnState]
 	aiTestState       *myui.Signal[ActionBtnState]
 	aiSaveState       *myui.Signal[ActionBtnState]
+	aiPromptSaveState *myui.Signal[ActionBtnState]
 	imapTestState     *myui.Signal[ActionBtnState]
 	imapSaveState     *myui.Signal[ActionBtnState]
 	imapAddState      *myui.Signal[ActionBtnState]
@@ -259,10 +264,13 @@ type MailModel struct {
 	aiMarkdownOpts         markdown.Options
 
 	// ⌘K 命令面板、Toast 与右上角实时新邮件通知卡片
-	palette      *command.State
-	toastSig     *myui.Signal[toastEvent]
-	newMailPopup *myui.Signal[*NewMailPopupItem]
-	newMailSeq   uint64
+	palette           *command.State
+	toastSig          *myui.Signal[toastEvent]
+	newMailPopup      *myui.Signal[*NewMailPopupItem]
+	newMailSeq        uint64
+	attachContextMenu *myui.Signal[AttachmentContextMenuState]
+	savedAttachMu     sync.Mutex
+	savedAttachPaths  map[string]string
 
 	// 外部钩子（真机运行时注入）
 	onThemeModeChange func(mode string)
@@ -494,6 +502,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		winY:                   prefs.WindowY,
 		winHasPos:              prefs.WindowHasPos,
 		winMaxed:               prefs.WindowMaximized,
+		aiSettingsSubTab:       myui.NewSignal("provider"),
 		aiProvider:             myui.NewSignal(initAIProvider),
 		aiBaseURL:              myui.NewSignal(initAIBaseURL),
 		aiModel:                myui.NewSignal(initAIModel),
@@ -515,6 +524,8 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		aiSummaryLoading:       myui.NewSignal(false),
 		aiSummaryErr:           myui.NewSignal(""),
 		contextMenu:            newMailContextMenuState(),
+		attachContextMenu:      newAttachmentContextMenuState(),
+		savedAttachPaths:       map[string]string{},
 		hoveredMessageID:       myui.NewSignal(""),
 		toolbarHoveredID:       myui.NewSignal(""),
 		toolbarConfirmID:       myui.NewSignal(""),
@@ -522,6 +533,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		aiModelsState:          myui.NewSignal(ActionIdle),
 		aiTestState:            myui.NewSignal(ActionIdle),
 		aiSaveState:            myui.NewSignal(ActionIdle),
+		aiPromptSaveState:      myui.NewSignal(ActionIdle),
 		imapTestState:          myui.NewSignal(ActionIdle),
 		imapSaveState:          myui.NewSignal(ActionIdle),
 		imapAddState:           myui.NewSignal(ActionIdle),
@@ -1345,8 +1357,19 @@ func (m *MailModel) RegenerateAISummary() {
 func (m *MailModel) OpenAISettings() {
 	m.aiTestMsg.Set("")
 	m.aiTestErr.Set("")
+	if !m.aiKeyConfigured.Peek() {
+		m.aiSettingsSubTab.Set("provider")
+	}
 	m.settingsTab.Set("ai")
 	m.settingsOpen.Set(true)
+}
+
+// SaveAICustomPrompt 持久化 AI 通用设置中的自定义补充指令。
+func (m *MailModel) SaveAICustomPrompt() {
+	m.aiCustomPrompt.Set(strings.TrimSpace(m.aiCustomPrompt.Peek()))
+	m.SavePrefs()
+	m.flashActionState(m.aiPromptSaveState, ActionSuccess, 1600*time.Millisecond)
+	m.Notify("已保存补充指令")
 }
 
 // SelectAIProvider 切换 AI 供应商预设并自动填入默认接口地址和模型名称。
@@ -1648,27 +1671,28 @@ func (m *MailModel) SelectMessage(id string) {
 	m.ClearMultiSelection()
 	m.selectionAnchorID = id
 	m.selectedID.Set(id)
-	m.ensureFullBodyForID(id)
 
+	// 先完成本地与引擎缓存的乐观已读标记（包含同会话聚合成员与跨目录同 MessageID 副本），
+	// 再触发按需完整正文补拉，彻底避免补拉返回时把未读圆点回滚。
 	if m.markReadOnOpen.Peek() {
-		var target *mail.Message
-		m.mutateMessage(id, func(e *mail.Message) {
-			if e.Unread {
-				e.Unread = false
-				cp := *e
-				target = &cp
-			}
-		})
-		if target != nil && m.engine != nil && target.Provider != mail.ProviderDemo {
-			go func(acctID, remoteID string) {
-				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				defer cancel()
-				if err := m.engine.SetRead(ctx, acctID, remoteID, true); err != nil {
-					log.Printf("[mail] 远端标记已读失败: %v", err)
+		readTargets := m.markMessageAndPeersRead(id)
+		if len(readTargets) > 0 && m.engine != nil {
+			go func(items []mail.Message) {
+				for _, it := range items {
+					if it.Provider == mail.ProviderDemo {
+						continue
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+					if err := m.engine.SetRead(ctx, it.AccountID, it.RemoteID, true); err != nil {
+						log.Printf("[mail] 远端标记已读失败: %v", err)
+					}
+					cancel()
 				}
-			}(target.AccountID, target.RemoteID)
+			}(readTargets)
 		}
 	}
+
+	m.ensureFullBodyForID(id)
 
 	if changed && m.aiKeyConfigured.Peek() {
 		if m.aiAutoSummary.Peek() && !m.aiSummaryOpen.Peek() {
@@ -1680,6 +1704,67 @@ func (m *MailModel) SelectMessage(id string) {
 			}
 		}
 	}
+}
+
+// markMessageAndPeersRead 立即把目标邮件及其跨目录同 MessageID 副本（开启会话聚合时含同会话未读邮件）
+// 标记为已读，并同步落入引擎本地缓存，确保列表未读圆点与侧边栏未读数零延迟消除且不被后台刷新回滚。
+func (m *MailModel) markMessageAndPeersRead(id string) []mail.Message {
+	cur := m.messages.Peek()
+	var primary *mail.Message
+	for i := range cur {
+		if cur[i].ID == id {
+			cp := cur[i]
+			primary = &cp
+			break
+		}
+	}
+	if primary == nil {
+		return nil
+	}
+
+	groupThread := m.groupByThread.Peek()
+	primaryMsgID := strings.TrimSpace(primary.MessageID)
+	primaryNormSub := ""
+	if groupThread {
+		primaryNormSub = normalizeThreadSubject(primary.Subject)
+	}
+
+	next := make([]mail.Message, len(cur))
+	copy(next, cur)
+	var changedTargets []mail.Message
+	for i := range next {
+		e := &next[i]
+		if !e.Unread {
+			continue
+		}
+		match := e.ID == id
+		if !match && primaryMsgID != "" && e.AccountID == primary.AccountID && strings.TrimSpace(e.MessageID) == primaryMsgID {
+			match = true
+		}
+		if !match && groupThread && primaryNormSub != "" &&
+			e.AccountID == primary.AccountID &&
+			!e.Deleted && e.FolderRole != mail.RoleTrash && e.FolderRole != mail.RoleSpam &&
+			normalizeThreadSubject(e.Subject) == primaryNormSub {
+			match = true
+		}
+		if match {
+			e.Unread = false
+			changedTargets = append(changedTargets, *e)
+		}
+	}
+	if len(changedTargets) == 0 {
+		return nil
+	}
+
+	m.messages.Set(next)
+	if m.engine != nil {
+		for _, t := range changedTargets {
+			if t.Provider != mail.ProviderDemo {
+				m.engine.SetReadLocal(t.AccountID, t.RemoteID, true)
+			}
+		}
+	}
+	return changedTargets
 }
 
 // ensureFullBodyForID 在打开被 512 KiB 截断的大体积邮件（如含高清内嵌海报）时，
@@ -3128,6 +3213,13 @@ func (m *MailModel) MarkAllCurrentRead() {
 		}
 	}
 	m.messages.Set(list)
+	if m.engine != nil {
+		for _, it := range targets {
+			if it.Provider != mail.ProviderDemo {
+				m.engine.SetReadLocal(it.AccountID, it.RemoteID, true)
+			}
+		}
+	}
 	m.Notify(fmt.Sprintf("已将 %d 封邮件设为已读", len(targets)))
 
 	if m.engine != nil {
@@ -3899,38 +3991,299 @@ func (m *MailModel) appendLocalSent(acctID, label, colorHex string, to []string,
 	m.messages.Set(next)
 }
 
-// DownloadAndOpenAttachment 下载真实附件至 ~/Downloads 并提示用户打开。
+// DownloadAndOpenAttachment 兼容保留：直接保存附件至用户下载目录。
 func (m *MailModel) DownloadAndOpenAttachment(msg mail.Message, att mail.Attachment) {
-	if m.engine == nil || msg.Provider == mail.ProviderDemo {
-		m.Notify("演示附件：" + att.Filename + "（连接真实邮箱后可一键下载保存）")
+	m.SaveAttachmentToDownloads(msg, att)
+}
+
+func sanitizeAttachmentFilename(raw string) string {
+	name := filepath.Base(strings.TrimSpace(raw))
+	if name == "" || name == "." || name == ".." {
+		return "plume-attachment"
+	}
+	replacer := strings.NewReplacer(
+		"/", "_",
+		"\\", "_",
+		":", "_",
+		"*", "_",
+		"?", "_",
+		`"`, "_",
+		"<", "_",
+		">", "_",
+		"|", "_",
+	)
+	clean := strings.TrimSpace(replacer.Replace(name))
+	if clean == "" || clean == "." {
+		return "plume-attachment"
+	}
+	return clean
+}
+
+func defaultDownloadsDir() string {
+	home, _ := os.UserHomeDir()
+	dlDir := filepath.Join(home, "Downloads")
+	_ = os.MkdirAll(dlDir, 0o755)
+	return dlDir
+}
+
+func uniqueFilePath(dir, filename string) string {
+	safe := sanitizeAttachmentFilename(filename)
+	candidate := filepath.Join(dir, safe)
+	if _, err := os.Stat(candidate); os.IsNotExist(err) {
+		return candidate
+	}
+	ext := filepath.Ext(safe)
+	stem := strings.TrimSuffix(safe, ext)
+	for i := 1; i < 1000; i++ {
+		next := filepath.Join(dir, fmt.Sprintf("%s (%d)%s", stem, i, ext))
+		if _, err := os.Stat(next); os.IsNotExist(err) {
+			return next
+		}
+	}
+	return filepath.Join(dir, fmt.Sprintf("%s-%d%s", stem, time.Now().Unix(), ext))
+}
+
+func (m *MailModel) attachmentKey(msg mail.Message, att mail.Attachment) string {
+	return msg.ID + "\x00" + att.ID + "\x00" + att.Filename
+}
+
+func (m *MailModel) recordSavedAttachmentPath(msg mail.Message, att mail.Attachment, path string) {
+	if path == "" {
 		return
 	}
-	m.Notify("正在下载附件：" + att.Filename)
+	m.savedAttachMu.Lock()
+	if m.savedAttachPaths == nil {
+		m.savedAttachPaths = map[string]string{}
+	}
+	m.savedAttachPaths[m.attachmentKey(msg, att)] = path
+	m.savedAttachMu.Unlock()
+}
+
+func (m *MailModel) lookupSavedAttachmentPath(msg mail.Message, att mail.Attachment) string {
+	m.savedAttachMu.Lock()
+	p := m.savedAttachPaths[m.attachmentKey(msg, att)]
+	m.savedAttachMu.Unlock()
+	if p == "" {
+		return ""
+	}
+	if _, err := os.Stat(p); err == nil {
+		return p
+	}
+	return ""
+}
+
+func (m *MailModel) attachmentCacheDir(msg mail.Message, att mail.Attachment) string {
+	sum := sha1.Sum([]byte(m.attachmentKey(msg, att)))
+	hash := hex.EncodeToString(sum[:8])
+	base := ""
+	if m.engine != nil && m.engine.Store() != nil {
+		base = filepath.Join(m.engine.Store().RootDir(), "attachments", hash)
+	} else {
+		base = filepath.Join(os.TempDir(), "plume-attachments", hash)
+	}
+	return base
+}
+
+// ensureAttachmentCached 下载并缓存附件到本地，已命中同大小有效缓存时直接复用，避免重复拉取大附件。
+func (m *MailModel) ensureAttachmentCached(ctx context.Context, msg mail.Message, att mail.Attachment) (string, error) {
+	safeName := sanitizeAttachmentFilename(att.Filename)
+	cacheDir := m.attachmentCacheDir(msg, att)
+	cachePath := filepath.Join(cacheDir, safeName)
+	if info, err := os.Stat(cachePath); err == nil && !info.IsDir() {
+		if att.Size <= 0 || info.Size() == att.Size {
+			return cachePath, nil
+		}
+	}
+	if m.engine == nil || msg.Provider == mail.ProviderDemo {
+		return "", errors.New("演示模式暂不支持下载真实附件")
+	}
+	data, err := m.engine.DownloadAttachment(ctx, msg.AccountID, msg.RemoteID, att.ID)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(cachePath, data, 0o644); err != nil {
+		return "", err
+	}
+	return cachePath, nil
+}
+
+// SaveAttachmentAs 弹出系统原生「另存为」对话框选择目标位置并保存附件（默认点击行为）。
+func (m *MailModel) SaveAttachmentAs(msg mail.Message, att mail.Attachment) {
+	if m.engine == nil || msg.Provider == mail.ProviderDemo {
+		m.Notify("演示附件：" + att.Filename + "（连接真实邮箱后可选择位置保存）")
+		return
+	}
+	safeName := sanitizeAttachmentFilename(att.Filename)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		target, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
+			Parent:            m.win,
+			Title:             "保存附件",
+			DefaultPath:       filepath.Join(defaultDownloadsDir(), safeName),
+			CreateDirectories: true,
+		})
+		if err != nil {
+			if errors.Is(err, mygo.ErrCanceled) {
+				return
+			}
+			m.dispatch(func() { m.Notify("打开保存对话框失败：" + err.Error()) })
+			return
+		}
+		target = strings.TrimSpace(target)
+		if target == "" {
+			return
+		}
+		m.dispatch(func() { m.Notify("正在保存附件：" + safeName) })
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
-		data, err := m.engine.DownloadAttachment(ctx, msg.AccountID, msg.RemoteID, att.ID)
+		cached, err := m.ensureAttachmentCached(ctx, msg, att)
 		if err != nil {
 			m.dispatch(func() { m.Notify("下载附件失败：" + err.Error()) })
 			return
 		}
-		home, _ := os.UserHomeDir()
-		dlDir := filepath.Join(home, "Downloads")
-		_ = os.MkdirAll(dlDir, 0o755)
-		safeName := filepath.Base(strings.TrimSpace(att.Filename))
-		if safeName == "" || safeName == "." {
-			safeName = "plume-attachment"
+		data, err := os.ReadFile(cached)
+		if err != nil {
+			m.dispatch(func() { m.Notify("读取附件缓存失败：" + err.Error()) })
+			return
 		}
-		target := filepath.Join(dlDir, safeName)
 		if err := os.WriteFile(target, data, 0o644); err != nil {
 			m.dispatch(func() { m.Notify("保存附件失败：" + err.Error()) })
 			return
 		}
+		m.recordSavedAttachmentPath(msg, att, target)
+		savedBase := filepath.Base(target)
 		m.dispatch(func() {
-			m.NotifyWithAction("已保存至下载目录："+safeName, "打开", func() {
+			m.NotifyWithAction("已保存附件："+savedBase, "打开", func() {
 				go func() { _ = mygo.Shell.OpenPath(target) }()
 			})
 		})
+	}()
+}
+
+// SaveAttachmentToDownloads 不弹窗直接将附件保存至用户「下载」目录（遇重名自动追加序号）。
+func (m *MailModel) SaveAttachmentToDownloads(msg mail.Message, att mail.Attachment) {
+	if m.engine == nil || msg.Provider == mail.ProviderDemo {
+		m.Notify("演示附件：" + att.Filename + "（连接真实邮箱后可保存至下载目录）")
+		return
+	}
+	safeName := sanitizeAttachmentFilename(att.Filename)
+	m.Notify("正在保存至下载目录：" + safeName)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		cached, err := m.ensureAttachmentCached(ctx, msg, att)
+		if err != nil {
+			m.dispatch(func() { m.Notify("下载附件失败：" + err.Error()) })
+			return
+		}
+		data, err := os.ReadFile(cached)
+		if err != nil {
+			m.dispatch(func() { m.Notify("读取附件缓存失败：" + err.Error()) })
+			return
+		}
+		target := uniqueFilePath(defaultDownloadsDir(), safeName)
+		if err := os.WriteFile(target, data, 0o644); err != nil {
+			m.dispatch(func() { m.Notify("保存附件失败：" + err.Error()) })
+			return
+		}
+		m.recordSavedAttachmentPath(msg, att, target)
+		savedBase := filepath.Base(target)
+		m.dispatch(func() {
+			m.NotifyWithAction("已保存至「下载」："+savedBase, "打开", func() {
+				go func() { _ = mygo.Shell.OpenPath(target) }()
+			})
+		})
+	}()
+}
+
+// CopyAttachment 将附件下载到本地缓存并作为真实文件写入系统剪贴板（可直接粘贴到访达/资源管理器/聊天软件）。
+func (m *MailModel) CopyAttachment(msg mail.Message, att mail.Attachment) {
+	if m.engine == nil || msg.Provider == mail.ProviderDemo {
+		m.Notify("演示附件：" + att.Filename + "（连接真实邮箱后可复制文件）")
+		return
+	}
+	safeName := sanitizeAttachmentFilename(att.Filename)
+	m.Notify("正在准备复制附件：" + safeName)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		localPath := m.lookupSavedAttachmentPath(msg, att)
+		if localPath == "" {
+			var err error
+			localPath, err = m.ensureAttachmentCached(ctx, msg, att)
+			if err != nil {
+				m.dispatch(func() { m.Notify("复制附件失败：" + err.Error()) })
+				return
+			}
+		}
+		if err := mygo.Clipboard.WriteFiles(localPath); err != nil {
+			m.dispatch(func() { m.Notify("写入系统剪贴板失败：" + err.Error()) })
+			return
+		}
+		m.dispatch(func() { m.Notify("已复制附件「" + safeName + "」，可直接粘贴") })
+	}()
+}
+
+// OpenAttachment 使用系统默认应用直接打开附件（未缓存时自动下载）。
+func (m *MailModel) OpenAttachment(msg mail.Message, att mail.Attachment) {
+	if m.engine == nil || msg.Provider == mail.ProviderDemo {
+		m.Notify("演示附件：" + att.Filename + "（连接真实邮箱后可直接打开）")
+		return
+	}
+	safeName := sanitizeAttachmentFilename(att.Filename)
+	m.Notify("正在打开附件：" + safeName)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		localPath := m.lookupSavedAttachmentPath(msg, att)
+		if localPath == "" {
+			var err error
+			localPath, err = m.ensureAttachmentCached(ctx, msg, att)
+			if err != nil {
+				m.dispatch(func() { m.Notify("打开附件失败：" + err.Error()) })
+				return
+			}
+		}
+		if err := mygo.Shell.OpenPath(localPath); err != nil {
+			m.dispatch(func() { m.Notify("无法使用默认应用打开：" + err.Error()) })
+		}
+	}()
+}
+
+// RevealAttachmentInFolder 在访达/资源管理器中打开附件所在目录；若尚未保存到本地，则先保存至「下载」再定位选中。
+func (m *MailModel) RevealAttachmentInFolder(msg mail.Message, att mail.Attachment) {
+	if m.engine == nil || msg.Provider == mail.ProviderDemo {
+		m.Notify("演示附件：" + att.Filename + "（连接真实邮箱后可打开所在目录）")
+		return
+	}
+	if existing := m.lookupSavedAttachmentPath(msg, att); existing != "" {
+		go mygo.Shell.ShowItemInFolder(existing)
+		return
+	}
+	safeName := sanitizeAttachmentFilename(att.Filename)
+	m.Notify("正在保存并定位附件：" + safeName)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		cached, err := m.ensureAttachmentCached(ctx, msg, att)
+		if err != nil {
+			m.dispatch(func() { m.Notify("下载附件失败：" + err.Error()) })
+			return
+		}
+		data, err := os.ReadFile(cached)
+		if err != nil {
+			m.dispatch(func() { m.Notify("读取附件缓存失败：" + err.Error()) })
+			return
+		}
+		target := uniqueFilePath(defaultDownloadsDir(), safeName)
+		if err := os.WriteFile(target, data, 0o644); err != nil {
+			m.dispatch(func() { m.Notify("保存附件失败：" + err.Error()) })
+			return
+		}
+		m.recordSavedAttachmentPath(msg, att, target)
+		mygo.Shell.ShowItemInFolder(target)
 	}()
 }
 
@@ -4279,6 +4632,11 @@ func (m *MailModel) SetMessagesRead(targets []mail.Message, read bool) {
 	}
 	m.messages.Set(next)
 	if m.engine != nil {
+		for _, t := range targets {
+			if t.Provider != mail.ProviderDemo {
+				m.engine.SetReadLocal(t.AccountID, t.RemoteID, read)
+			}
+		}
 		cpTargets := append([]mail.Message(nil), targets...)
 		go func() {
 			for _, t := range cpTargets {

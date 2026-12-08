@@ -532,3 +532,134 @@ func renderMailContextMenuDivider() {
 			s.Background(colBorderSubtle),
 		)
 }
+
+const (
+	attachContextMenuWidth     float32 = 188
+	attachContextMenuEstHeight float32 = 196
+)
+
+// AttachmentContextMenuState 描述附件右键/更多菜单的开关状态、窗口坐标与目标附件快照。
+type AttachmentContextMenuState struct {
+	Open bool
+	X    float32
+	Y    float32
+	Msg  mail.Message
+	Att  mail.Attachment
+}
+
+func newAttachmentContextMenuState() *myui.Signal[AttachmentContextMenuState] {
+	return myui.NewSignalFunc(AttachmentContextMenuState{}, func(a, b AttachmentContextMenuState) bool {
+		return a.Open == b.Open &&
+			a.X == b.X &&
+			a.Y == b.Y &&
+			a.Msg.ID == b.Msg.ID &&
+			a.Att.ID == b.Att.ID &&
+			a.Att.Filename == b.Att.Filename
+	})
+}
+
+func openAttachmentContextMenu(state *myui.Signal[AttachmentContextMenuState], x, y float32, msg mail.Message, att mail.Attachment) {
+	if state == nil {
+		return
+	}
+	state.Set(AttachmentContextMenuState{
+		Open: true,
+		X:    x,
+		Y:    y,
+		Msg:  msg,
+		Att:  att,
+	})
+}
+
+// AttachmentContextMenuActions 定义附件右键菜单各项业务回调。
+type AttachmentContextMenuActions struct {
+	OnOpen            func(msg mail.Message, att mail.Attachment)
+	OnRevealInFolder  func(msg mail.Message, att mail.Attachment)
+	OnCopy            func(msg mail.Message, att mail.Attachment)
+	OnSaveAs          func(msg mail.Message, att mail.Attachment)
+	OnSaveToDownloads func(msg mail.Message, att mail.Attachment)
+}
+
+// renderAttachmentContextMenuOverlay 渲染附件右键/更多操作菜单浮层。
+func renderAttachmentContextMenuOverlay(state *myui.Signal[AttachmentContextMenuState], actions AttachmentContextMenuActions) {
+	if state == nil {
+		return
+	}
+
+	winSize := myui.Current().Size()
+	isOpen := myui.NewMemo(func() bool {
+		return state.Get().Open
+	})
+
+	closeMenu := func() {
+		cur := state.Peek()
+		if !cur.Open {
+			return
+		}
+		cur.Open = false
+		state.Set(cur)
+	}
+
+	invoke := func(fn func(mail.Message, mail.Attachment)) {
+		st := state.Peek()
+		closeMenu()
+		if fn != nil {
+			fn(st.Msg, st.Att)
+		}
+	}
+
+	myui.Show(isOpen, func() {
+		menuPos := myui.NewMemo(func() myui.Point {
+			st := state.Get()
+			sz := winSize.Get()
+			x, y := clampContextMenuPos(st.X, st.Y, sz.Width, sz.Height, attachContextMenuWidth, attachContextMenuEstHeight)
+			return myui.Point{X: x, Y: y}
+		})
+
+		myui.Overlay(func() {
+			myui.Box().Style(
+				s.Position(s.Absolute),
+				s.Top(0),
+				s.Right(0),
+				s.Bottom(0),
+				s.Left(0),
+				s.Background(s.Transparent),
+			).OnPointer(func(ev myui.PointerEvent) {
+				if ev.Kind == myui.PointerPress {
+					closeMenu()
+				}
+			})
+
+			myui.Column().
+				Role(myui.RoleMenu).
+				Label("附件操作菜单").
+				Style(
+					styleMailContextMenuPanel,
+					s.Width(attachContextMenuWidth),
+					s.Left(func() float32 { return menuPos.Get().X }),
+					s.Top(func() float32 { return menuPos.Get().Y }),
+				).
+				OverlayShortcut(0, myui.KeyEscape, closeMenu).
+				Children(func() {
+					renderMailContextMenuItem(icoExternalLink, colTextSecondary, "打开", false, nil, func() {
+						invoke(actions.OnOpen)
+					})
+					renderMailContextMenuItem(icoFolderOpen, colTextSecondary, "打开所在目录", false, nil, func() {
+						invoke(actions.OnRevealInFolder)
+					})
+					renderMailContextMenuItem(icoCopy, colTextSecondary, "复制", false, nil, func() {
+						invoke(actions.OnCopy)
+					})
+
+					renderMailContextMenuDivider()
+
+					renderMailContextMenuItem(icoDownload, colTextSecondary, "保存…", false, nil, func() {
+						invoke(actions.OnSaveAs)
+					})
+					renderMailContextMenuItem(icoFolder, colTextSecondary, "保存至「下载」", false, nil, func() {
+						invoke(actions.OnSaveToDownloads)
+					})
+				})
+		})
+	})
+}
