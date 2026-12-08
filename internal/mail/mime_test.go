@@ -1,6 +1,7 @@
 package mail
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -225,5 +226,94 @@ func TestParseMIMEBody_InlineImagesEmbeddedNotAttachments(t *testing.T) {
 	}
 	if !strings.Contains(parsedInline.HTML, "这是现场照片：") || !strings.Contains(parsedInline.HTML, "data:image/png;base64,") {
 		t.Fatalf("纯文本 + inline 图片应生成包含图片的 HTML 正文: %s", parsedInline.HTML)
+	}
+}
+
+// TestBuildReplyQuoteHTMLAndMultipartAlternative 验证回复/转发含复杂表格与样式的原 HTML 邮件时：
+// 1. 完整保留原 <style> 与 <table> 表格结构并剔除危险脚本；
+// 2. BuildRFC2822Message 封装为标准 multipart/alternative（含附件时嵌套在 multipart/mixed 中）；
+// 3. ParseMIMEBody 往返解析能完整还原正文文本、表格 HTML 与附件。
+func TestBuildReplyQuoteHTMLAndMultipartAlternative(t *testing.T) {
+	origHTML := `<!doctype html><html><head><style>table.report{border-collapse:collapse;}td{border:1px solid #999;}</style></head>` +
+		`<body><script>alert(1)</script><table class="report"><tr><th>指标</th><th>收入(万)</th></tr><tr><td>工业数转</td><td>593.61</td></tr></table></body></html>`
+
+	quotedHTML := BuildReplyQuoteHTML("收到，已核对指标。\n辛苦！", "在 2026年12月5日 21:40，发件人 <a@example.com> 写道：", "", origHTML, false)
+	if !strings.Contains(quotedHTML, "table.report") || !strings.Contains(quotedHTML, `<table class="report">`) || !strings.Contains(quotedHTML, "593.61") {
+		t.Fatalf("回复 HTML 应完整保留原邮件样式与表格结构，实际=%s", quotedHTML)
+	}
+	if strings.Contains(strings.ToLower(quotedHTML), "<script") {
+		t.Fatalf("回复 HTML 应剔除危险脚本标签，实际=%s", quotedHTML)
+	}
+	if !strings.Contains(quotedHTML, "收到，已核对指标。<br>") {
+		t.Fatalf("回复 HTML 应保留用户回复正文及换行，实际=%s", quotedHTML)
+	}
+
+	// 1. 无附件：标准 multipart/alternative
+	rawAlt := BuildRFC2822Message("测试发件人", "me@example.com", SendRequest{
+		To:       []string{"peer@example.com"},
+		Subject:  "Re: 周报",
+		BodyText: "收到，已核对指标。",
+		BodyHTML: quotedHTML,
+	})
+	if !strings.Contains(string(rawAlt), "multipart/alternative") {
+		t.Fatalf("带 BodyHTML 的邮件应封装 multipart/alternative，实际头=%s", string(rawAlt[:min(300, len(rawAlt))]))
+	}
+	parsedAlt := ParseMIMEBody(rawAlt)
+	if !strings.Contains(parsedAlt.Text, "收到，已核对指标。") {
+		t.Fatalf("multipart/alternative 纯文本兜底段解析异常: %q", parsedAlt.Text)
+	}
+	if !strings.Contains(parsedAlt.HTML, `<table class="report">`) || !strings.Contains(parsedAlt.HTML, "593.61") {
+		t.Fatalf("multipart/alternative HTML 段应完整保留原表格: %q", parsedAlt.HTML)
+	}
+
+	// 2. 带附件：multipart/mixed 内嵌 multipart/alternative
+	tmpFile := t.TempDir() + "/summary.txt"
+	if err := os.WriteFile(tmpFile, []byte("attachment-data"), 0o600); err != nil {
+		t.Fatalf("write temp attachment failed: %v", err)
+	}
+	rawMixed := BuildRFC2822Message("测试发件人", "me@example.com", SendRequest{
+		To:          []string{"peer@example.com"},
+		Subject:     "Fwd: 周报",
+		BodyText:    "请查收附件与原表格。",
+		BodyHTML:    quotedHTML,
+		Attachments: []OutgoingAttachment{{Path: tmpFile, Filename: "summary.txt", MIMEType: "text/plain"}},
+	})
+	if !strings.Contains(string(rawMixed), "multipart/mixed") || !strings.Contains(string(rawMixed), "multipart/alternative") {
+		t.Fatalf("带 BodyHTML 与附件的邮件应封装 multipart/mixed + multipart/alternative")
+	}
+	parsedMixed := ParseMIMEBody(rawMixed)
+	if !strings.Contains(parsedMixed.HTML, `<table class="report">`) || len(parsedMixed.Attachments) != 1 || parsedMixed.Attachments[0].Filename != "summary.txt" {
+		t.Fatalf("带附件往返解析应同时保留原表格 HTML 与附件，html=%q atts=%+v", parsedMixed.HTML, parsedMixed.Attachments)
+	}
+}
+
+// TestBuildComposedEmailHTMLSignatureDivider 验证所有带签名场景（新建、回复纯文本、回复 HTML 表格）
+// 均生成跨收件端稳定渲染的标准 <hr> 水平细线，且通过 multipart/alternative 发信绝不把 "--" 暴露给收件人。
+func TestBuildComposedEmailHTMLSignatureDivider(t *testing.T) {
+	sig := "Alex Chen\n研发部"
+
+	// 1. 新建邮件带签名（无引用原文）
+	newHTML := BuildComposedEmailHTML("你好，请查收方案。", sig, "", "", "", "", false)
+	if !strings.Contains(newHTML, "<hr ") || !strings.Contains(newHTML, "Alex Chen") || strings.Contains(newHTML, "--\n") {
+		t.Fatalf("新建带签名邮件应渲染标准 <hr> 水平细线且不含 --，实际=%q", newHTML)
+	}
+	raw := BuildRFC2822Message("Alex", "alex@example.com", SendRequest{
+		To:       []string{"peer@example.com"},
+		Subject:  "方案确认",
+		BodyText: "你好，请查收方案。\n\n──────────\n" + sig,
+		BodyHTML: newHTML,
+	})
+	if !strings.Contains(string(raw), "multipart/alternative") {
+		t.Fatalf("带签名的邮件应自动封装 multipart/alternative，确保收件端优先渲染 HTML 分割线")
+	}
+	parsed := ParseMIMEBody(raw)
+	if !strings.Contains(parsed.HTML, "<hr ") || strings.Contains(parsed.HTML, "--") || strings.Contains(parsed.Text, "--") {
+		t.Fatalf("收件端解析结果应包含真实 <hr> 分割线且不应出现 --，html=%q text=%q", parsed.HTML, parsed.Text)
+	}
+
+	// 2. 回复纯文本邮件带签名（无 HTML 原文时自动保留纯文本引用）
+	replyPlainHTML := BuildComposedEmailHTML("收到，明天对齐。", sig, "在 2026年12月5日，同事 <b@example.com> 写道：", "", "", "请确认下周排期。", false)
+	if !strings.Contains(replyPlainHTML, "<hr ") || !strings.Contains(replyPlainHTML, "<blockquote") || !strings.Contains(replyPlainHTML, "请确认下周排期。") {
+		t.Fatalf("回复纯文本邮件带签名时 HTML 应同时包含 <hr> 签名线与引用原文，实际=%q", replyPlainHTML)
 	}
 }

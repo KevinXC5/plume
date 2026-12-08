@@ -2,6 +2,7 @@ package ui
 
 import (
 	"strconv"
+	"strings"
 
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
@@ -91,6 +92,8 @@ func newMailContextMenuState() *myui.Signal[MailContextMenuState] {
 			a.Msg.ID == b.Msg.ID &&
 			a.Msg.Unread == b.Msg.Unread &&
 			a.Msg.Starred == b.Msg.Starred &&
+			a.Msg.Deleted == b.Msg.Deleted &&
+			a.Msg.FolderRole == b.Msg.FolderRole &&
 			a.Msg.Subject == b.Msg.Subject &&
 			a.Msg.FromEmail == b.Msg.FromEmail
 	})
@@ -112,6 +115,8 @@ type MailContextMenuActions struct {
 	OnArchive         func(msg mail.Message)
 	OnMarkPromotion   func(msg mail.Message)
 	OnMarkSpam        func(msg mail.Message)
+	RestoreLabel      func(msg mail.Message) string
+	OnRestore         func(msg mail.Message)
 	OnTrash           func(msg mail.Message)
 	OnPermanentDelete func(msg mail.Message)
 }
@@ -218,6 +223,21 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 		})
 		isStarred := myui.NewMemo(func() bool {
 			return state.Get().Msg.Starred
+		})
+		isInTrash := myui.NewMemo(func() bool {
+			msg := state.Get().Msg
+			return msg.Deleted || msg.FolderRole == mail.RoleTrash
+		})
+		notInTrash := myui.NewMemo(func() bool {
+			return !isInTrash.Get()
+		})
+		restoreLabel := myui.NewMemo(func() string {
+			if actions.RestoreLabel != nil {
+				if lbl := strings.TrimSpace(actions.RestoreLabel(state.Get().Msg)); lbl != "" {
+					return lbl
+				}
+			}
+			return "移回收件箱"
 		})
 		isSenderAgg := myui.NewMemo(func() bool {
 			if actions.IsSenderAggregated == nil {
@@ -434,8 +454,21 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 								s.TextColor(colTextMuted),
 							)
 						})
-					renderMailContextMenuItem(icoTrash, colAccentRed, "移至废纸篓", true, closeSubmenu, func() {
-						invoke(actions.OnTrash)
+					myui.Show(isInTrash, func() {
+						renderMailContextMenuDynamicItem(
+							func() *myui.SVG { return icoInbox },
+							nil,
+							func() string { return restoreLabel.Get() },
+							closeSubmenu,
+							func() {
+								invoke(actions.OnRestore)
+							},
+						)
+					})
+					myui.Show(notInTrash, func() {
+						renderMailContextMenuItem(icoTrash, colAccentRed, "移至废纸篓", true, closeSubmenu, func() {
+							invoke(actions.OnTrash)
+						})
 					})
 					renderMailContextMenuItem(icoClose, colAccentRed, "彻底删除", true, closeSubmenu, func() {
 						invoke(actions.OnPermanentDelete)

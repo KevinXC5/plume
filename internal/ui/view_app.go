@@ -117,6 +117,40 @@ func BuildAppView(m *MailModel) func() {
 			}
 		})
 
+		// 撰写/回复弹窗内附带 HTML 原文时按需加载至独立原生 WebView，完整保留表格与富文本排版
+		type composeQuoteKey struct {
+			open     bool
+			include  bool
+			dark     bool
+			blockImg bool
+			htmlLen  int
+			htmlHead string
+		}
+		myui.Watch(func() composeQuoteKey {
+			raw := m.composeQuotedHTML.Get()
+			head := raw
+			if len(head) > 128 {
+				head = head[:128]
+			}
+			return composeQuoteKey{
+				open:     m.composeOpen.Get(),
+				include:  m.composeIncludeQuote.Get(),
+				dark:     m.darkMode.Get(),
+				blockImg: m.blockRemoteImages.Get(),
+				htmlLen:  len(raw),
+				htmlHead: head,
+			}
+		}, func(next, prev composeQuoteKey) {
+			if next == prev || m.onLoadComposeQuoteHTML == nil {
+				return
+			}
+			if !next.open || !next.include || next.htmlLen == 0 {
+				m.onLoadComposeQuoteHTML("", next.dark)
+				return
+			}
+			m.onLoadComposeQuoteHTML(m.composeQuotedHTML.Peek(), next.dark)
+		})
+
 		// 全局快捷键
 		myui.Shortcut(myui.Cmd, myui.KeyK, func() {
 			m.palette.Open.Set(!m.palette.Open.Peek())
@@ -147,8 +181,11 @@ func BuildAppView(m *MailModel) func() {
 				mygo.App.Quit()
 			}
 		})
+		myui.Shortcut(myui.Cmd, myui.KeyA, func() {
+			m.SelectAllFiltered()
+		})
 		myui.Shortcut(0, myui.KeyEscape, func() {
-			if len(m.selectedIDs.Peek()) > 0 {
+			if m.IsMultiSelectActive() {
 				m.ClearMultiSelection()
 			}
 		})

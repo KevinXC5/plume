@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	mailDBSchemaVersion        = 2
+	mailDBSchemaVersion        = 3
 	sqliteBodyRefPrefix        = "sqlite:"
 	inlineImageRefPrefix       = "plume-img://"
 	inlineImageMinExtractBytes = 128
@@ -141,23 +141,25 @@ func (m *MailDB) initSchema() error {
 
 	var curVersion int
 	_ = m.db.QueryRow(`PRAGMA user_version;`).Scan(&curVersion)
-	if curVersion > 0 && curVersion < mailDBSchemaVersion {
-		// 本地缓存库可完全重同步，版本演进时直接重建正文与图片表避免旧列冲突。
+	if curVersion > 0 && curVersion < 2 {
+		// v1 -> v2 重建正文与图片表避免旧列冲突；v2 -> v3 仅对 folders 做无损加列迁移，保留全部本地缓存。
 		_, _ = m.db.Exec(`DROP TABLE IF EXISTS message_images;`)
 		_, _ = m.db.Exec(`DROP TABLE IF EXISTS message_bodies;`)
 	}
 
 	ddl := []string{
 		`CREATE TABLE IF NOT EXISTS folders (
-			account_id TEXT NOT NULL,
-			id         TEXT NOT NULL,
-			name       TEXT NOT NULL DEFAULT '',
-			role       TEXT NOT NULL DEFAULT '',
-			unread     INTEGER NOT NULL DEFAULT 0,
-			total      INTEGER NOT NULL DEFAULT 0,
-			color_hex  TEXT NOT NULL DEFAULT '',
-			sort_order INTEGER NOT NULL DEFAULT 0,
-			updated_at INTEGER NOT NULL DEFAULT 0,
+			account_id     TEXT NOT NULL,
+			id             TEXT NOT NULL,
+			name           TEXT NOT NULL DEFAULT '',
+			role           TEXT NOT NULL DEFAULT '',
+			unread         INTEGER NOT NULL DEFAULT 0,
+			total          INTEGER NOT NULL DEFAULT 0,
+			color_hex      TEXT NOT NULL DEFAULT '',
+			sort_order     INTEGER NOT NULL DEFAULT 0,
+			updated_at     INTEGER NOT NULL DEFAULT 0,
+			uid_validity   INTEGER NOT NULL DEFAULT 0,
+			last_synced_at INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (account_id, id)
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_folders_account_sort
@@ -227,6 +229,15 @@ func (m *MailDB) initSchema() error {
 		`CREATE INDEX IF NOT EXISTS idx_message_images_hash
 			ON message_images (content_hash);`,
 
+		`CREATE TABLE IF NOT EXISTS trash_origins (
+			account_id  TEXT NOT NULL,
+			match_key   TEXT NOT NULL,
+			folder_id   TEXT NOT NULL,
+			folder_name TEXT NOT NULL DEFAULT '',
+			deleted_at  INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (account_id, match_key)
+		);`,
+
 		`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 			message_id UNINDEXED,
 			account_id UNINDEXED,
@@ -245,6 +256,45 @@ func (m *MailDB) initSchema() error {
 		if _, err := m.db.Exec(stmt); err != nil {
 			return fmt.Errorf("初始化 SQLite 表结构失败: %w", err)
 		}
+	}
+	// 无损迁移旧版 folders 表：补充 uid_validity 与 last_synced_at 列，不丢失任何已缓存邮件。
+	if err := m.ensureTableColumn("folders", "uid_validity", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := m.ensureTableColumn("folders", "last_synced_at", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ensureTableColumn 幂等检查并追加缺失的表列，保证老版本本地数据库平滑无损升级。
+func (m *MailDB) ensureTableColumn(table, column, colDef string) error {
+	rows, err := m.db.Query(fmt.Sprintf(`PRAGMA table_info(%s);`, table))
+	if err != nil {
+		return fmt.Errorf("检查表结构 %s 失败: %w", table, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			return err
+		}
+		if strings.EqualFold(name, column) {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if _, err := m.db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s;`, table, column, colDef)); err != nil {
+		return fmt.Errorf("迁移表 %s 新增列 %s 失败: %w", table, column, err)
 	}
 	return nil
 }
@@ -459,7 +509,7 @@ func (m *MailDB) LoadAccountCache(accountID string) ([]Folder, []Message, error)
 	}
 
 	fRows, err := m.db.Query(`
-		SELECT id, account_id, name, role, unread, total, color_hex
+		SELECT id, account_id, name, role, unread, total, color_hex, uid_validity, last_synced_at
 		FROM folders
 		WHERE account_id = ?
 		ORDER BY sort_order ASC, id ASC
@@ -471,11 +521,19 @@ func (m *MailDB) LoadAccountCache(accountID string) ([]Folder, []Message, error)
 	for fRows.Next() {
 		var f Folder
 		var role string
-		if err := fRows.Scan(&f.ID, &f.AccountID, &f.Name, &role, &f.Unread, &f.Total, &f.ColorHex); err != nil {
+		var uidValidity int64
+		var lastSyncedNs int64
+		if err := fRows.Scan(&f.ID, &f.AccountID, &f.Name, &role, &f.Unread, &f.Total, &f.ColorHex, &uidValidity, &lastSyncedNs); err != nil {
 			_ = fRows.Close()
 			return nil, nil, err
 		}
 		f.Role = FolderRole(role)
+		if uidValidity > 0 {
+			f.UIDValidity = uint32(uidValidity)
+		}
+		if lastSyncedNs > 0 {
+			f.LastSyncedAt = time.Unix(0, lastSyncedNs)
+		}
 		folders = append(folders, f)
 	}
 	if err := fRows.Err(); err != nil {
@@ -604,23 +662,46 @@ func (m *MailDB) ReplaceAccountFolders(accountID string, folders []Folder) error
 }
 
 func replaceAccountFoldersTx(tx *sql.Tx, accountID string, folders []Folder, now int64) error {
+	// 先读取已有文件夹的同步元数据，防止纯 LIST 刷新把其他目录的 uid_validity / last_synced_at / total 覆盖清零。
+	type folderSyncMeta struct {
+		total        int
+		uidValidity  int64
+		lastSyncedNs int64
+	}
+	prevMeta := make(map[string]folderSyncMeta)
+	if rows, err := tx.Query(`SELECT id, total, uid_validity, last_synced_at FROM folders WHERE account_id = ?`, accountID); err == nil {
+		for rows.Next() {
+			var id string
+			var meta folderSyncMeta
+			if rows.Scan(&id, &meta.total, &meta.uidValidity, &meta.lastSyncedNs) == nil {
+				prevMeta[id] = meta
+			}
+		}
+		_ = rows.Close()
+	}
+
 	if _, err := tx.Exec(`DELETE FROM folders WHERE account_id = ?`, accountID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM trash_origins WHERE account_id = ?`, accountID); err != nil {
 		return err
 	}
 	if len(folders) == 0 {
 		return nil
 	}
 	stmt, err := tx.Prepare(`
-		INSERT INTO folders (account_id, id, name, role, unread, total, color_hex, sort_order, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO folders (account_id, id, name, role, unread, total, color_hex, sort_order, updated_at, uid_validity, last_synced_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, id) DO UPDATE SET
-			name       = excluded.name,
-			role       = excluded.role,
-			unread     = excluded.unread,
-			total      = excluded.total,
-			color_hex  = excluded.color_hex,
-			sort_order = excluded.sort_order,
-			updated_at = excluded.updated_at
+			name           = excluded.name,
+			role           = excluded.role,
+			unread         = excluded.unread,
+			total          = excluded.total,
+			color_hex      = excluded.color_hex,
+			sort_order     = excluded.sort_order,
+			updated_at     = excluded.updated_at,
+			uid_validity   = excluded.uid_validity,
+			last_synced_at = excluded.last_synced_at
 	`)
 	if err != nil {
 		return err
@@ -632,11 +713,54 @@ func replaceAccountFoldersTx(tx *sql.Tx, accountID string, folders []Folder, now
 		if acctID == "" {
 			acctID = accountID
 		}
-		if _, err := stmt.Exec(acctID, f.ID, f.Name, string(f.Role), f.Unread, f.Total, f.ColorHex, i, now); err != nil {
+		total := f.Total
+		uidValidity := int64(f.UIDValidity)
+		var lastSyncedNs int64
+		if !f.LastSyncedAt.IsZero() {
+			lastSyncedNs = f.LastSyncedAt.UnixNano()
+		}
+		if prev, ok := prevMeta[f.ID]; ok {
+			if uidValidity == 0 && prev.uidValidity > 0 {
+				uidValidity = prev.uidValidity
+			}
+			if lastSyncedNs == 0 && prev.lastSyncedNs > 0 {
+				lastSyncedNs = prev.lastSyncedNs
+				if total == 0 && prev.total > 0 {
+					total = prev.total
+				}
+			}
+		}
+		if _, err := stmt.Exec(acctID, f.ID, f.Name, string(f.Role), f.Unread, total, f.ColorHex, i, now, uidValidity, lastSyncedNs); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// UpdateFolderSyncState 单独更新指定文件夹的远端总数、UIDVALIDITY 与最近成功同步时间。
+func (m *MailDB) UpdateFolderSyncState(accountID, folderID string, total int, uidValidity uint32, syncedAt time.Time) error {
+	if m == nil || accountID == "" || folderID == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.db == nil {
+		return sql.ErrConnDone
+	}
+	var syncedNs int64
+	if !syncedAt.IsZero() {
+		syncedNs = syncedAt.UnixNano()
+	}
+	now := time.Now().UnixNano()
+	_, err := m.db.Exec(`
+		UPDATE folders
+		SET total = ?,
+		    uid_validity = CASE WHEN ? > 0 THEN ? ELSE uid_validity END,
+		    last_synced_at = CASE WHEN ? > 0 THEN ? ELSE last_synced_at END,
+		    updated_at = ?
+		WHERE account_id = ? AND id = ?
+	`, total, int64(uidValidity), int64(uidValidity), syncedNs, syncedNs, now, accountID, folderID)
+	return err
 }
 
 // UpsertMessages 在单个事务内批量写入或更新邮件元数据、压缩 HTML 正文、内嵌图索引与 FTS5 索引。
@@ -1230,6 +1354,9 @@ func (m *MailDB) DeleteAccountData(accountID string) error {
 	if _, err := tx.Exec(`DELETE FROM folders WHERE account_id = ?`, accountID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM trash_origins WHERE account_id = ?`, accountID); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -1283,6 +1410,7 @@ func (m *MailDB) ClearAll() error {
 		`DELETE FROM message_bodies;`,
 		`DELETE FROM messages;`,
 		`DELETE FROM folders;`,
+		`DELETE FROM trash_origins;`,
 	} {
 		if _, err := tx.Exec(q); err != nil {
 			_ = tx.Rollback()
@@ -1298,6 +1426,78 @@ func (m *MailDB) ClearAll() error {
 		_ = os.RemoveAll(m.partsDir)
 	}
 	return nil
+}
+
+// TrashOriginRecord 记录移入废纸篓前邮件的原始文件夹，便于在废纸篓中一键还原回原目录。
+type TrashOriginRecord struct {
+	MatchKey   string
+	FolderID   string
+	FolderName string
+}
+
+// SaveTrashOrigin 持久化一封邮件移入废纸篓前的原目录信息。
+func (m *MailDB) SaveTrashOrigin(accountID, matchKey, folderID, folderName string) error {
+	if m == nil || accountID == "" || matchKey == "" || folderID == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.db == nil {
+		return sql.ErrConnDone
+	}
+	_, err := m.db.Exec(`
+		INSERT INTO trash_origins (account_id, match_key, folder_id, folder_name, deleted_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(account_id, match_key) DO UPDATE SET
+			folder_id   = excluded.folder_id,
+			folder_name = excluded.folder_name,
+			deleted_at  = excluded.deleted_at
+	`, accountID, matchKey, folderID, folderName, time.Now().UnixNano())
+	return err
+}
+
+// DeleteTrashOrigin 移除已还原或已彻底删除邮件的原目录记录。
+func (m *MailDB) DeleteTrashOrigin(accountID, matchKey string) error {
+	if m == nil || accountID == "" || matchKey == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.db == nil {
+		return sql.ErrConnDone
+	}
+	_, err := m.db.Exec(`DELETE FROM trash_origins WHERE account_id = ? AND match_key = ?`, accountID, matchKey)
+	return err
+}
+
+// LoadTrashOrigins 读取指定账号记录的废纸篓邮件原目录映射。
+func (m *MailDB) LoadTrashOrigins(accountID string) ([]TrashOriginRecord, error) {
+	if m == nil || accountID == "" {
+		return nil, nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.closed || m.db == nil {
+		return nil, sql.ErrConnDone
+	}
+	rows, err := m.db.Query(`
+		SELECT match_key, folder_id, folder_name
+		FROM trash_origins
+		WHERE account_id = ?
+	`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TrashOriginRecord
+	for rows.Next() {
+		var r TrashOriginRecord
+		if err := rows.Scan(&r.MatchKey, &r.FolderID, &r.FolderName); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 // SearchLocalIDs 基于 SQLite 索引与 FTS5 执行本地毫秒级搜索，返回按时间倒序排列的邮件 ID 列表。

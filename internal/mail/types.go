@@ -69,13 +69,15 @@ type AccountSecrets struct {
 
 // Folder 表示单个邮箱账号下的文件夹或 Gmail 标签。
 type Folder struct {
-	ID        string     `json:"id"` // 远端唯一标识（Gmail LabelID 或 IMAP 路径）
-	AccountID string     `json:"accountId"`
-	Name      string     `json:"name"` // 展示名称
-	Role      FolderRole `json:"role"`
-	Unread    int        `json:"unread"`
-	Total     int        `json:"total"`
-	ColorHex  string     `json:"colorHex,omitempty"`
+	ID           string     `json:"id"` // 远端唯一标识（Gmail LabelID 或 IMAP 路径）
+	AccountID    string     `json:"accountId"`
+	Name         string     `json:"name"` // 展示名称
+	Role         FolderRole `json:"role"`
+	Unread       int        `json:"unread"`
+	Total        int        `json:"total"`
+	ColorHex     string     `json:"colorHex,omitempty"`
+	UIDValidity  uint32     `json:"uidValidity,omitempty"`  // IMAP UIDVALIDITY，用于校验 UID 增量同步有效性
+	LastSyncedAt time.Time  `json:"lastSyncedAt,omitempty"` // 最近一次成功同步该文件夹的时间（跨重启持久化）
 }
 
 // Attachment 描述一封邮件中的附件。
@@ -176,12 +178,15 @@ func (m Message) NeedsFullBody() bool {
 
 // SyncOptions 控制同步范围与分页。
 type SyncOptions struct {
-	FolderID   string                 // 为空则默认同步主视图（INBOX + 最近重要邮件）
-	Query      string                 // 可选远端搜索关键字
-	MaxResults int                    // 单次最大拉取封数（默认 50）
-	PageToken  string                 // 分页游标
-	BeforeSeq  uint32                 // 分页拉取更早历史邮件时的上界序号：0 表示拉最新一批；>1 表示拉取序号 < BeforeSeq 的历史邮件
-	OnBatch    func(batch []Message)  // 流式批次回调：每从 IMAP 拉回一小批并解析完成即刻触发
+	FolderID          string                // 为空则默认同步主视图（INBOX + 最近重要邮件）
+	Query             string                // 可选远端搜索关键字
+	MaxResults        int                   // 单次最大拉取封数（默认 50）
+	PageToken         string                // 分页游标
+	BeforeSeq         uint32                // 分页拉取更早历史邮件时的上界序号：0 表示拉最新一批；>1 表示拉取序号 < BeforeSeq 的历史邮件
+	OnBatch           func(batch []Message) // 流式批次回调：每从 IMAP 拉回一小批并解析完成即刻触发
+	CachedUIDs        map[uint32]Message    // 目标文件夹本地已缓存邮件（按 IMAP UID 索引），用于轻量 UID+FLAGS 增量同步
+	CachedUIDValidity uint32                // 本地记录的目标文件夹 IMAP UIDVALIDITY（0 表示尚无记录）
+	Priority          bool                  // 为 true 时表示前台交互优先拉取：主连接繁忙时自动走独立优先短连接，不被后台预同步阻塞
 }
 
 // SyncResult 返回同步后的文件夹、邮件列表、分页信息与下一页游标。
@@ -193,6 +198,9 @@ type SyncResult struct {
 	TotalMessages uint32    `json:"totalMessages,omitempty"` // 远端文件夹总邮件数
 	OldestSeq     uint32    `json:"oldestSeq,omitempty"`     // 本次拉取到达的最小序号，用于下一次继续向前翻页
 	HasMore       bool      `json:"hasMore,omitempty"`       // 是否还有更早的历史邮件（OldestSeq > 1）
+	UIDValidity   uint32    `json:"uidValidity,omitempty"`   // 本次 SELECT 返回的 IMAP UIDVALIDITY
+	ReusedCount   int       `json:"reusedCount,omitempty"`   // 本次增量同步直接复用的本地缓存邮件数
+	FetchedCount  int       `json:"fetchedCount,omitempty"`  // 本次从远端实际新拉取正文的邮件数
 }
 
 // OutgoingAttachment 表示发信时附带的本地文件。
@@ -210,6 +218,7 @@ type SendRequest struct {
 	Cc          []string
 	Subject     string
 	BodyText    string
+	BodyHTML    string // 可选富文本 HTML 正文（回复/转发含表格或富文本原文时自动封装 multipart/alternative）
 	InReplyTo   string
 	References  string
 	ThreadID    string

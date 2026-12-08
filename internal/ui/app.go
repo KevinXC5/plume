@@ -271,13 +271,16 @@ func Run(opts RunOptions) error {
 		// 兜底补刷一次，确保初始化期间发生的未读变动也立即同步到托盘
 		tc.UpdateUnread(model.unreadCount.Peek())
 
-		// 创建窗口级单例原生 WKWebView 复用渲染 HTML 邮件（ScrollToContainer 避免双滚动条）
-		if wv, werr := win.NewWebView(mygo.WebViewOptions{
-			BackgroundColor:   "light-dark(#FFFFFF, #1A1B1E)",
-			Transparent:       false,
-			ScrollToContainer: true,
-		}); werr == nil {
-			model.htmlView = wv
+		// 创建窗口级单例原生 WKWebView 复用渲染 HTML 邮件正文与回复/转发附带原文（ScrollToContainer 避免双滚动条）
+		setupAutoHeightWebView := func(heightSig *myui.Signal[float32], initHeight float32) (*mygo.WebView, func(rawHTML string, dark bool), error) {
+			wv, werr := win.NewWebView(mygo.WebViewOptions{
+				BackgroundColor:   "light-dark(#FFFFFF, #1A1B1E)",
+				Transparent:       false,
+				ScrollToContainer: true,
+			})
+			if werr != nil {
+				return nil, nil, werr
+			}
 			pg := wv.Page()
 			pg.SetWindowOpenHandler(func(req mygo.WindowOpenRequest) *mygo.WindowOptions {
 				if isExternalHTTP(req.URL) {
@@ -301,7 +304,7 @@ func Run(opts RunOptions) error {
 				clamped := float32(math.Min(math.Max(float64(rawH)+16, 120), 12000))
 				model.dispatch(func() {
 					if htmlLoadSeq.Load() == seq {
-						model.htmlBodyHeight.Set(clamped)
+						heightSig.Set(clamped)
 					}
 				})
 			}
@@ -359,13 +362,23 @@ func Run(opts RunOptions) error {
 				seq := htmlLoadSeq.Load()
 				go measureHTMLHeight(seq)
 			})
-			model.onLoadHTML = func(rawHTML string, dark bool) {
+			loader := func(rawHTML string, dark bool) {
 				seq := htmlLoadSeq.Add(1)
-				// 初始占位设为 540px 避免切邮件瞬间正文被腰斩，ResizeObserver 会在 ~15ms 内精准收敛到真实高度
-				model.htmlBodyHeight.Set(540)
+				if strings.TrimSpace(rawHTML) == "" {
+					heightSig.Set(initHeight)
+					pg.LoadHTML("<!doctype html><html><body style=\"margin:0;background:transparent;\"></body></html>", "https://plume.local/")
+					return
+				}
+				heightSig.Set(initHeight)
 				wrapped := mail.WrapEmailHTMLWithOptions(rawHTML, dark, seq, model.blockRemoteImages.Peek())
 				pg.LoadHTML(wrapped, "https://plume.local/")
 			}
+			return wv, loader, nil
+		}
+
+		if wv, loader, werr := setupAutoHeightWebView(model.htmlBodyHeight, 540); werr == nil {
+			model.htmlView = wv
+			model.onLoadHTML = loader
 			// 若首封默认选中邮件即含 HTML（内联或外置按需加载），立即渲染一次；若被截断则后台补拉完整正文
 			if cur := model.selectedMessage.Peek(); cur != nil {
 				if cur.HasHTML() && !model.preferPlainText.Peek() {
@@ -377,6 +390,13 @@ func Run(opts RunOptions) error {
 			}
 		} else {
 			log.Printf("[ui] 创建原生 HTML 阅读视图失败，将回退纯文本渲染: %v", werr)
+		}
+
+		if qwv, qloader, qwerr := setupAutoHeightWebView(model.composeQuoteHeight, 360); qwerr == nil {
+			model.composeQuoteView = qwv
+			model.onLoadComposeQuoteHTML = qloader
+		} else {
+			log.Printf("[ui] 创建撰写原文 HTML 预览视图失败，将回退纯文本渲染: %v", qwerr)
 		}
 
 		win.Show()

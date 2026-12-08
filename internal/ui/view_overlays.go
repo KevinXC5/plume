@@ -154,6 +154,12 @@ func renderOverlays(m *MailModel) {
 		OnMarkSpam: func(msg mail.Message) {
 			m.MarkMessagesSpam(msg)
 		},
+		RestoreLabel: func(msg mail.Message) string {
+			return m.RestoreMenuLabel(msg)
+		},
+		OnRestore: func(msg mail.Message) {
+			m.RestoreMessages(msg)
+		},
 		OnTrash: func(msg mail.Message) {
 			m.DeleteMessages(msg)
 		},
@@ -215,7 +221,8 @@ func renderAdaptiveDialog(open *myui.Signal[bool], padY, padX float32, fn func(p
 func renderComposeDialog(m *MailModel) {
 	renderAdaptiveDialog(m.composeOpen, 64, 108, func(panel myui.Element) {
 		hasQuote := myui.NewMemo(func() bool {
-			return strings.TrimSpace(m.composeQuotedBody.Get()) != ""
+			return strings.TrimSpace(m.composeQuotedBody.Get()) != "" ||
+				strings.TrimSpace(m.composeQuotedHTML.Get()) != ""
 		})
 		hasAttachments := myui.NewMemo(func() bool {
 			return len(m.composeAttachments.Get()) > 0
@@ -602,7 +609,10 @@ func renderComposeDialog(m *MailModel) {
 				s.Padding(14, 22, 28, 22),
 				s.Gap(12),
 			).Children(func() {
-				// 动态估算正文高度：有原文时紧贴 4~5 行起步（无大片死黑空白），随输入行数自然延展
+				// 动态估算正文高度：有原文或签名时保持紧凑舒适的输入起步高度，随输入行数自然延展
+				showSigBlock := myui.NewMemo(func() bool {
+					return m.composeSigEnabled.Get() && strings.TrimSpace(m.composeSigText.Get()) != ""
+				})
 				bodyHeight := myui.NewMemo(func() float32 {
 					txt := m.composeBody.Get()
 					lines := 1
@@ -614,6 +624,10 @@ func renderComposeDialog(m *MailModel) {
 					if hasQuote.Get() && m.composeIncludeQuote.Get() {
 						if h < 104 {
 							h = 104
+						}
+					} else if showSigBlock.Get() {
+						if h < 180 {
+							h = 180
 						}
 					} else {
 						if h < 340 {
@@ -679,9 +693,36 @@ func renderComposeDialog(m *MailModel) {
 					})
 				})
 
-				// 附带原邮件内容：直接平铺在正文下方，仅配极细左侧引导线，随整页单一滚动条通读到底
+				// 独立签名块：以精致的 1px 水平分割线取代生硬的 "--"，保持正文编辑区纯净
+				myui.Show(showSigBlock, func() {
+					myui.Column().Style(
+						s.Width(s.Fill),
+						s.Padding(2, 0, 6, 0),
+						s.Gap(10),
+					).Children(func() {
+						myui.Box().Style(
+							s.Width(56),
+							s.Height(1),
+							s.Background(colBorderStrong),
+						)
+						myui.Text(m.composeSigText).Style(
+							s.Width(s.Fill),
+							s.FontSize(13),
+							s.LineHeight(1.68),
+							s.TextColor(colTextSecondary),
+						)
+					})
+				})
+
+				// 附带原邮件内容：HTML 原文使用原生 WebView 完整保留表格与富排版，纯文本原文沿用简洁竖线引用
 				showQuote := myui.NewMemo(func() bool {
 					return hasQuote.Get() && m.composeIncludeQuote.Get()
+				})
+				hasQuotedHTML := myui.NewMemo(func() bool {
+					return m.composeQuoteView != nil && strings.TrimSpace(m.composeQuotedHTML.Get()) != ""
+				})
+				hasQuotedMeta := myui.NewMemo(func() bool {
+					return hasQuotedHTML.Get() && strings.TrimSpace(m.composeQuotedMeta.Get()) != ""
 				})
 				myui.Show(showQuote, func() {
 					myui.Column().Style(
@@ -702,12 +743,47 @@ func renderComposeDialog(m *MailModel) {
 									s.FontWeight(s.Medium),
 									s.TextColor(colAccentIndigo),
 								)
-								myui.Text(m.composeQuotedBody).Style(
-									s.Width(s.Fill),
-									s.FontSize(13.5),
-									s.LineHeight(1.72),
-									s.TextColor(colTextSecondary),
-								)
+								myui.Show(hasQuotedMeta, func() {
+									myui.Box().Style(
+										s.Width(s.Fill),
+										s.Padding(8, 12),
+										s.Radius(8),
+										s.Background(colSubtleBg),
+										s.BorderWidth(1),
+										s.BorderColor(colBorderSubtle),
+									).Children(func() {
+										myui.Text(m.composeQuotedMeta).Style(
+											s.Width(s.Fill),
+											s.FontSize(12),
+											s.LineHeight(1.6),
+											s.TextColor(colTextSecondary),
+										)
+									})
+								})
+								myui.Show(hasQuotedHTML, func() {
+									myui.Box().Style(
+										s.Width(s.Fill),
+										s.Height(func() s.Length {
+											h := m.composeQuoteHeight.Get()
+											if h < 140 {
+												h = 140
+											}
+											return s.Px(h)
+										}),
+										s.Radius(10),
+										s.Overflow(s.Clip),
+										s.Background(colMainBg),
+									).Children(func() {
+										myui.WebView(m.composeQuoteView).Style(s.Width(s.Fill), s.Height(s.Fill))
+									})
+								}, func() {
+									myui.Text(m.composeQuotedBody).Style(
+										s.Width(s.Fill),
+										s.FontSize(13.5),
+										s.LineHeight(1.72),
+										s.TextColor(colTextSecondary),
+									)
+								})
 							})
 						})
 					})
@@ -2739,25 +2815,47 @@ func renderSettingsAITab(m *MailModel) {
 }
 
 func renderSettingsAIProviderPane(m *MailModel) {
-	// 过滤远端拉取或当前预设推荐的模型清单
+	// 仅展示点击「获取模型」后从远端拉取到的模型清单，初始保持干净为空，且不截断数量。
+	hasFetchedModels := myui.NewMemo(func() bool {
+		return len(m.aiAvailableModels.Get()) > 0
+	})
 	visibleModels := myui.NewMemoFunc(func() []string {
 		fetched := m.aiAvailableModels.Get()
-		source := fetched
-		if len(source) == 0 {
-			source = ai.PresetByID(m.aiProvider.Get()).SuggestedModels
+		if len(fetched) == 0 {
+			return nil
 		}
 		q := strings.ToLower(strings.TrimSpace(m.aiModelFilter.Get()))
-		var out []string
-		for _, id := range source {
-			if q == "" || strings.Contains(strings.ToLower(id), q) {
+		if q == "" {
+			return fetched
+		}
+		out := make([]string, 0, len(fetched))
+		for _, id := range fetched {
+			if strings.Contains(strings.ToLower(id), q) {
 				out = append(out, id)
-				if len(out) >= 36 {
-					break
-				}
 			}
 		}
 		return out
 	}, slices.Equal)
+	hasVisibleModels := myui.NewMemo(func() bool {
+		return len(visibleModels.Get()) > 0
+	})
+	hasModelFilter := myui.NewMemo(func() bool {
+		return strings.TrimSpace(m.aiModelFilter.Get()) != ""
+	})
+	modelListHeight := myui.NewMemo(func() float32 {
+		n := len(visibleModels.Get())
+		if n == 0 {
+			return 92
+		}
+		h := float32(n)*38 + 12
+		if h > 220 {
+			return 220
+		}
+		if h < 64 {
+			return 64
+		}
+		return h
+	})
 
 	myui.Column().Style(
 		s.Width(s.Fill), s.Gap(16),
@@ -2817,90 +2915,97 @@ func renderSettingsAIProviderPane(m *MailModel) {
 				myui.TextInputBase(m.aiBaseURL).
 					Placeholder("https://api.deepseek.com/v1").
 					Style(
-						s.Width(s.Fill), s.Height(35), s.Padding(0, 10), s.Radius(8),
+						s.Width(s.Fill), s.Height(36), s.Padding(0, 10), s.Radius(8),
 						s.Background(colCardBg), s.BorderWidth(1), s.BorderColor(colBorder),
 						s.FontSize(13), s.TextColor(colTextPrimary),
 					)
 			})
 
-			// API Key（带显示/隐藏切换）
+			// API Key（眼睛图标内嵌于输入框右侧）
 			myui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-				myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-					myui.Text("API Key").Style(s.FontSize(12), s.TextColor(colTextSecondary))
-					myui.Row().Style(
-						s.Height(22), s.Padding(0, 8), s.Radius(999), centerBoth, s.Cursor(s.CursorPointer),
-						s.Background(s.Transparent),
-						s.BorderWidth(1),
-						s.BorderColor(s.Transparent),
-						s.Hover(
-							s.Background(colExpandPillBg),
-							s.BorderColor(colExpandPillBorder),
-							s.Y(-0.5),
-							s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}),
-						),
-						s.Pressed(s.Scale(0.94), s.Y(0.5)),
-						myui.Animate(trTactile),
-					).OnClick(func() {
-						m.aiShowAPIKey.Set(!m.aiShowAPIKey.Peek())
-					}).Children(func() {
-						myui.Text(func() string {
-							if m.aiShowAPIKey.Get() {
-								return "隐藏密钥"
-							}
-							return "显示密钥"
-						}).Style(s.FontSize(11.5), s.TextColor(colTextMuted))
+				myui.Text("API Key").Style(s.FontSize(12), s.TextColor(colTextSecondary))
+				myui.Row().Style(
+					s.Width(s.Fill), s.Height(36), s.Padding(0, 5, 0, 10), s.Radius(8),
+					s.Background(colCardBg), s.BorderWidth(1), s.BorderColor(colBorder),
+					s.Align(s.Center), s.Gap(6),
+				).Children(func() {
+					myui.Row().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.Align(s.Center)).Children(func() {
+						myui.DynamicOn(m.aiShowAPIKey.Get, func(show bool) {
+							myui.TextInputBase(m.aiAPIKeyInput).
+								Password(!show).
+								Placeholder(func() string {
+									if !ai.PresetByID(m.aiProvider.Get()).RequiresKey {
+										return "本地模型无需填写 API Key"
+									}
+									if m.aiKeyConfigured.Get() {
+										return "已加密保存，留空保持不变"
+									}
+									if ph := ai.PresetByID(m.aiProvider.Get()).PlaceholderKey; ph != "" {
+										return ph
+									}
+									return "输入 API Key"
+								}).
+								Style(
+									s.Width(s.Fill), s.Height(32), s.Padding(0),
+									s.Background(s.Transparent),
+									s.FontSize(13), s.TextColor(colTextPrimary),
+								)
+						})
 					})
-				})
-				myui.DynamicOn(m.aiShowAPIKey.Get, func(show bool) {
-					myui.TextInputBase(m.aiAPIKeyInput).
-						Password(!show).
-						Placeholder(func() string {
-							if !ai.PresetByID(m.aiProvider.Get()).RequiresKey {
-								return "本地模型无需填写 API Key"
+
+					myui.Row().Style(
+						s.Width(28), s.Height(26), s.Radius(6), centerBoth, s.NoShrink(true),
+						s.Cursor(s.CursorPointer),
+						s.Background(s.Transparent),
+						s.Hover(s.Background(colRowHover)),
+						s.Pressed(s.Scale(0.92)),
+						myui.Animate(trTactile),
+					).Tooltip(func() string {
+						if m.aiShowAPIKey.Get() {
+							return "隐藏密钥"
+						}
+						return "显示密钥"
+					}).OnClick(func() {
+						m.ToggleAIShowAPIKey()
+					}).Children(func() {
+						myui.DynamicOn(m.aiShowAPIKey.Get, func(show bool) {
+							ico := icoEye
+							if show {
+								ico = icoEyeOff
 							}
-							if m.aiKeyConfigured.Get() {
-								return "已加密保存，留空保持不变"
-							}
-							if ph := ai.PresetByID(m.aiProvider.Get()).PlaceholderKey; ph != "" {
-								return ph
-							}
-							return "输入 API Key"
-						}).
-						Style(
-							s.Width(s.Fill), s.Height(35), s.Padding(0, 10), s.Radius(8),
-							s.Background(colCardBg), s.BorderWidth(1), s.BorderColor(colBorder),
-							s.FontSize(13), s.TextColor(colTextPrimary),
-						)
+							myui.Icon(ico).Style(s.Width(14.5), s.Height(14.5), s.TextColor(colTextMuted))
+						})
+					})
 				})
 			})
 
-			// 模型名称 + 一键「获取模型」按钮
+			// 模型选择（极简标题行展示当前已选模型 + 右侧「获取模型」，拉取后展开可搜索单选列表）
+			hasSelectedModel := myui.NewMemo(func() bool {
+				return strings.TrimSpace(m.aiModel.Get()) != ""
+			})
 			myui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-				myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-					myui.Text("当前模型").Style(s.FontSize(12), s.TextColor(colTextSecondary))
-					myui.Text(func() string {
-						n := len(m.aiAvailableModels.Get())
-						if n > 0 {
-							return "远端共 " + strconv.Itoa(n) + " 个可用模型"
-						}
-						return "可手动输入或点击右侧拉取远端模型"
-					}).Style(s.FontSize(11), s.TextColor(colTextMuted))
-				})
-				myui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
-					myui.TextInputBase(m.aiModel).
-						Placeholder("例如：deepseek-chat / gpt-4o-mini").
-						Style(
-							s.Grow(1), s.MinWidth(0), s.Height(35), s.Padding(0, 10), s.Radius(8),
-							s.Background(colCardBg), s.BorderWidth(1), s.BorderColor(colBorder),
-							s.FontSize(13), s.TextColor(colTextPrimary),
-						)
+				myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+					myui.Row().Style(s.Align(s.Center), s.Gap(8), s.MinWidth(0)).Children(func() {
+						myui.Text("模型").Style(s.FontSize(12), s.TextColor(colTextSecondary), s.NoShrink(true))
+						myui.Show(hasSelectedModel, func() {
+							myui.Row().Style(
+								s.Height(24), s.Padding(0, 9), s.Radius(999), centerBoth, s.Gap(5),
+								s.Background(colCardBg), s.BorderWidth(1), s.BorderColor(colBorder),
+							).Children(func() {
+								myui.Box().Style(s.Width(6), s.Height(6), s.Radius(999), s.Background(colArcControlOn), s.NoShrink(true))
+								myui.Text(m.aiModel).Style(
+									s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(colTextPrimary), s.SingleLine(true),
+								)
+							})
+						})
+					})
 					renderArcActionButton(ArcActionButtonSpec{
 						State:        m.aiModelsState,
 						Variant:      ArcBtnSecondary,
-						Height:       35,
-						PaddingX:     15,
-						FontSize:     12.5,
-						IconSize:     13,
+						Height:       30,
+						PaddingX:     13,
+						FontSize:     12,
+						IconSize:     12.5,
 						IdleIcon:     icoRefresh,
 						IdleLabel:    "获取模型",
 						PendingLabel: "获取中…",
@@ -2917,26 +3022,171 @@ func renderSettingsAIProviderPane(m *MailModel) {
 					myui.Text(m.aiModelsErr).Style(s.FontSize(11.5), s.TextColor(colAccentRed))
 				})
 
-				// 模型快速筛选与一键点选胶囊列表（支持远端拉取的大量模型实时过滤）
-				myui.Show(func() bool { return len(m.aiAvailableModels.Get()) > 6 }, func() {
-					myui.Row().Style(
-						s.Width(s.Fill), s.Height(30), s.Padding(0, 9), s.Radius(7),
-						s.Background(colCardBg), s.BorderWidth(1), s.BorderColor(colBorderSubtle),
-						s.Align(s.Center), s.Gap(6),
+				// 点击获取模型后展开：内置快速搜索条 + 定高可滚动全量模型单选面板
+				myui.Show(hasFetchedModels, func() {
+					myui.Column().Style(
+						s.Width(s.Fill), s.Radius(10), s.Overflow(s.Clip),
+						s.Background(colCardBg), s.BorderWidth(1), s.BorderColor(colBorder),
+						s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 8, Color: colSecBtnShadow}),
+						s.Enter(s.Opacity(0), s.Y(-4)),
+						myui.Animate(trExpandPanel),
 					).Children(func() {
-						myui.Icon(icoSearch).Style(s.Width(12), s.Height(12), s.TextColor(colTextMuted))
-						myui.TextInputBase(m.aiModelFilter).
-							Placeholder("筛选模型名称…").
-							Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.TextColor(colTextPrimary), s.Background(s.Transparent))
-					})
-				})
+						// 顶部快速搜索栏 + 命中计数徽标
+						myui.Row().Style(
+							s.Width(s.Fill), s.Height(38), s.Padding(0, 10, 0, 12),
+							s.Background(colMetaCardBg),
+							s.BorderWidth(0, 0, 1, 0), s.BorderColor(colBorderSubtle),
+							s.Align(s.Center), s.Gap(8),
+						).Children(func() {
+							myui.Icon(icoSearch).Style(s.Width(13), s.Height(13), s.TextColor(colTextMuted), s.NoShrink(true))
+							myui.TextInputBase(m.aiModelFilter).
+								Placeholder("搜索模型…").
+								Style(
+									s.Grow(1), s.MinWidth(0), s.Height(28), s.Padding(0),
+									s.FontSize(12.5), s.TextColor(colTextPrimary), s.Background(s.Transparent),
+								)
+							myui.Show(hasModelFilter, func() {
+								myui.Row().Style(
+									s.Width(20), s.Height(20), s.Radius(999), centerBoth, s.NoShrink(true),
+									s.Cursor(s.CursorPointer),
+									s.Background(colSubtleBg),
+									s.Hover(s.Background(colRowHover)),
+									s.Pressed(s.Scale(0.9)),
+									myui.Animate(trTactile),
+								).Tooltip("清空搜索").OnClick(func() {
+									m.aiModelFilter.Set("")
+								}).Children(func() {
+									myui.Icon(icoClose).Style(s.Width(10.5), s.Height(10.5), s.TextColor(colTextMuted))
+								})
+							})
+							myui.Row().Style(
+								s.Height(21), s.Padding(0, 8), s.Radius(999), centerBoth, s.NoShrink(true),
+								s.Background(colCardBg), s.BorderWidth(1), s.BorderColor(colBorderSubtle),
+							).Children(func() {
+								myui.Text(func() string {
+									total := len(m.aiAvailableModels.Get())
+									shown := len(visibleModels.Get())
+									if strings.TrimSpace(m.aiModelFilter.Get()) != "" {
+										return strconv.Itoa(shown) + " / " + strconv.Itoa(total)
+									}
+									return strconv.Itoa(total) + " 个模型"
+								}).Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(colTextMuted))
+							})
+						})
 
-				myui.Show(func() bool { return len(visibleModels.Get()) > 0 }, func() {
-					myui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
-						myui.For(visibleModels, func(id string) string { return id }, func(modelID string) {
-							mid := modelID
-							renderArcChip(mid, func() bool { return strings.TrimSpace(m.aiModel.Get()) == mid }, func() {
-								m.aiModel.Set(mid)
+						// 定高可滚动模型单选列表
+						myui.Show(hasVisibleModels, func() {
+							myui.ScrollView().Style(
+								s.Width(s.Fill),
+								s.Height(func() s.Length { return s.Px(modelListHeight.Get()) }),
+								s.Background(colCardBg),
+							).Children(func() {
+								myui.Column().Style(s.Width(s.Fill), s.Padding(6), s.Gap(2)).Children(func() {
+									myui.For(visibleModels, func(id string) string { return id }, func(modelID string) {
+										mid := modelID
+										isSelected := myui.NewMemo(func() bool {
+											return strings.TrimSpace(m.aiModel.Get()) == mid
+										})
+										myui.Row().Style(
+											s.Width(s.Fill), s.Height(36), s.Padding(0, 10), s.Radius(7),
+											s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10),
+											s.Cursor(s.CursorPointer),
+											s.Background(func() s.Color {
+												if isSelected.Get() {
+													return colRowSelected
+												}
+												return s.Transparent
+											}),
+											s.BorderWidth(1),
+											s.BorderColor(func() s.Color {
+												if isSelected.Get() {
+													return colBorder
+												}
+												return s.Transparent
+											}),
+											s.Hover(s.Background(colRowHover)),
+											myui.Animate(trTactile),
+										).OnClick(func() {
+											m.aiModel.Set(mid)
+										}).Children(func() {
+											myui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(10)).Children(func() {
+												// 精致单选指示环（选中时填充主题单色圆点与反色勾）
+												myui.Row().Style(
+													s.Width(16), s.Height(16), s.Radius(999), centerBoth, s.NoShrink(true),
+													s.Background(func() s.Color {
+														if isSelected.Get() {
+															return colArcControlOn
+														}
+														return s.Transparent
+													}),
+													s.BorderWidth(1.25),
+													s.BorderColor(func() s.Color {
+														if isSelected.Get() {
+															return colArcControlOn
+														}
+														return colBorderStrong
+													}),
+													myui.Animate(trTactile),
+												).Children(func() {
+													myui.Show(isSelected, func() {
+														myui.Icon(icoCheck).Style(s.Width(10), s.Height(10), s.TextColor(colArcControlGlyph))
+													})
+												})
+
+												myui.Text(mid).Style(
+													s.Grow(1), s.MinWidth(0), s.SingleLine(true),
+													s.FontSize(12.5),
+													s.FontWeight(func() s.Weight {
+														if isSelected.Get() {
+															return s.Semibold
+														}
+														return s.Regular
+													}),
+													s.TextColor(colTextPrimary),
+												)
+											})
+
+											myui.Show(isSelected, func() {
+												myui.Row().Style(
+													s.Height(20), s.Padding(0, 7), s.Radius(999), centerBoth, s.NoShrink(true),
+													s.Background(colCardBg), s.BorderWidth(1), s.BorderColor(colBorder),
+												).Children(func() {
+													myui.Text("当前").Style(s.FontSize(10.5), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
+												})
+											})
+										})
+									})
+								})
+							})
+						}, func() {
+							// 无搜索命中空态（支持一键采用输入值或清空筛选）
+							myui.Column().Style(
+								s.Width(s.Fill), s.Height(100), centerBoth, s.Gap(10),
+								s.Background(colCardBg),
+							).Children(func() {
+								myui.Text("未找到匹配的模型").Style(s.FontSize(12.5), s.TextColor(colTextMuted))
+								myui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+									myui.Show(hasModelFilter, func() {
+										myui.Row().Style(
+											styleSecondaryBtn, s.Height(26), s.Padding(0, 11), s.Radius(999), centerBoth,
+											s.Cursor(s.CursorPointer),
+										).OnClick(func() {
+											if custom := strings.TrimSpace(m.aiModelFilter.Peek()); custom != "" {
+												m.aiModel.Set(custom)
+											}
+										}).Children(func() {
+											myui.Text("使用该模型名").Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+										})
+									})
+									myui.Row().Style(
+										styleSecondaryBtn, s.Height(26), s.Padding(0, 10), s.Radius(999), centerBoth,
+										s.Cursor(s.CursorPointer),
+									).OnClick(func() {
+										m.aiModelFilter.Set("")
+									}).Children(func() {
+										myui.Text("清空搜索").Style(s.FontSize(11.5), s.TextColor(colTextSecondary))
+									})
+								})
 							})
 						})
 					})
@@ -3128,11 +3378,22 @@ func renderSettingsStorageTab(m *MailModel) {
 		// 1. 本地磁盘占用概览与一键清理
 		renderSettingsCard(func() {
 			renderSettingsRow("本地邮件缓存", "离线加速阅读缓存，清理后不删除远端邮件，可随时重新同步", func() {
-				myui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
+				myui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 					myui.Text(func() string {
 						st := m.storageStats.Get()
 						return mail.FormatByteSize(st.CacheBytes)
 					}).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
+					myui.Row().Style(
+						styleSecondaryBtn,
+						s.Height(30),
+						s.Padding(0, 11),
+						s.Gap(5),
+					).OnClick(func() {
+						m.OpenLocalCacheDir()
+					}).Children(func() {
+						myui.Icon(icoFolder).Style(s.Width(12.5), s.Height(12.5), s.TextColor(colTextSecondary))
+						myui.Text("打开目录").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+					})
 					renderArcActionButton(ArcActionButtonSpec{
 						State:        m.cacheClearState,
 						Variant:      ArcBtnSecondary,
@@ -3150,11 +3411,22 @@ func renderSettingsStorageTab(m *MailModel) {
 			})
 			renderSettingsDivider()
 			renderSettingsRow("运行日志", "清理本机历史调试与诊断日志文件", func() {
-				myui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
+				myui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 					myui.Text(func() string {
 						st := m.storageStats.Get()
 						return mail.FormatByteSize(st.LogBytes)
 					}).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
+					myui.Row().Style(
+						styleSecondaryBtn,
+						s.Height(30),
+						s.Padding(0, 11),
+						s.Gap(5),
+					).OnClick(func() {
+						m.OpenLocalLogsDir()
+					}).Children(func() {
+						myui.Icon(icoFolder).Style(s.Width(12.5), s.Height(12.5), s.TextColor(colTextSecondary))
+						myui.Text("打开目录").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+					})
 					renderArcActionButton(ArcActionButtonSpec{
 						State:        m.logClearState,
 						Variant:      ArcBtnSecondary,

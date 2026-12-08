@@ -782,7 +782,7 @@ func renderSidebarAccountTree(m *MailModel, acct sidebarAccountItem) {
 							if msg.AccountID != acctID {
 								continue
 							}
-							if !matchAccountFolder(msg, folderID) {
+							if !matchAccountFolder(msg, folderID, folderRole) {
 								continue
 							}
 							hasLocal = true

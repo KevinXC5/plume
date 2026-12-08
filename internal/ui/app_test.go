@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -762,30 +763,33 @@ func TestPerAccountSignaturesAndComposeSync(t *testing.T) {
 	}
 	m.settingsOpen.Set(false)
 
-	// 2. 使用账号 A 打开写邮件弹窗，应默认开启并自动附加账号 A 签名
+	// 2. 使用账号 A 打开写邮件弹窗，应默认开启独立签名块且正文框保持纯净不含 "--"
 	m.activeAccountID.Set(acctA.ID)
 	m.OpenCompose("partner@example.com", "合作推进", "你好，请查收附件。")
 	tt.Advance(250 * time.Millisecond)
-	if !m.composeSigEnabled.Peek() || !strings.Contains(m.composeBody.Peek(), "Alex Chen\n中移物联网") {
-		t.Fatalf("账号 A 写邮件应默认开启并附加专属签名，sigOn=%v body=%q", m.composeSigEnabled.Peek(), m.composeBody.Peek())
+	if !m.composeSigEnabled.Peek() || m.composeSigText.Peek() != "Alex Chen\n中移物联网" {
+		t.Fatalf("账号 A 写邮件应默认开启独立签名块，sigOn=%v sig=%q", m.composeSigEnabled.Peek(), m.composeSigText.Peek())
+	}
+	if strings.Contains(m.composeBody.Peek(), "--") {
+		t.Fatalf("正文输入区不应混入原始 -- 分割符，body=%q", m.composeBody.Peek())
 	}
 
-	// 3. 撰写窗内临时关闭签名应精准移除签名块，且不修改账号 A 的全局默认开启设置
+	// 3. 撰写窗内临时关闭签名应精准隐藏独立签名块，且不修改账号 A 的全局默认开启设置
 	m.ToggleComposeSignatureInline()
 	tt.Advance(150 * time.Millisecond)
-	if m.composeSigEnabled.Peek() || strings.Contains(m.composeBody.Peek(), "Alex Chen") {
-		t.Fatalf("临时关闭签名后应干净移除签名块，sigOn=%v body=%q", m.composeSigEnabled.Peek(), m.composeBody.Peek())
+	if m.composeSigEnabled.Peek() || m.composeSigText.Peek() != "" {
+		t.Fatalf("临时关闭签名后应隐藏独立签名块，sigOn=%v sig=%q", m.composeSigEnabled.Peek(), m.composeSigText.Peek())
 	}
 	if cfgAgain, _ := m.AccountSignatureFor(acctA.ID); !cfgAgain.Enabled {
 		t.Fatal("单封邮件临时关闭签名不应污染账号全局默认开启状态")
 	}
 	// 再切回开启
 	m.ToggleComposeSignatureInline()
-	if !m.composeSigEnabled.Peek() || !strings.Contains(m.composeBody.Peek(), "Alex Chen\n中移物联网") {
-		t.Fatalf("重新开启签名应恢复附加账号 A 签名，body=%q", m.composeBody.Peek())
+	if !m.composeSigEnabled.Peek() || m.composeSigText.Peek() != "Alex Chen\n中移物联网" {
+		t.Fatalf("重新开启签名应恢复账号 A 独立签名块，sig=%q", m.composeSigText.Peek())
 	}
 
-	// 4. 点击撰写窗内的发件人下拉触发器应弹出账号选择菜单，选择未配置签名的账号 B 后自动剥离旧签名并收起菜单
+	// 4. 点击撰写窗内的发件人下拉触发器应弹出账号选择菜单，选择未配置签名的账号 B 后自动关闭签名并收起菜单
 	if err := tt.Click(acctA.Email); err != nil {
 		t.Fatalf("点击发件人下拉触发器失败: %v", err)
 	}
@@ -803,11 +807,26 @@ func TestPerAccountSignaturesAndComposeSync(t *testing.T) {
 	if m.composeFromID.Peek() != acctB.ID {
 		t.Fatalf("切换发件账号后应为 %s，实际=%s", acctB.ID, m.composeFromID.Peek())
 	}
-	if m.composeSigEnabled.Peek() || strings.Contains(m.composeBody.Peek(), "Alex Chen") {
-		t.Fatalf("切到未配置签名的账号 B 后应剥离旧签名，sigOn=%v body=%q", m.composeSigEnabled.Peek(), m.composeBody.Peek())
+	if m.composeSigEnabled.Peek() || m.composeSigText.Peek() != "" {
+		t.Fatalf("切到未配置签名的账号 B 后应隐藏旧签名块，sigOn=%v sig=%q", m.composeSigEnabled.Peek(), m.composeSigText.Peek())
 	}
 
-	// 5. 未配置签名的账号点击撰写窗签名按钮，应直接跳转设置页并选中账号 B
+	// 5. 切回账号 A 并发送新建邮件：校验发出的 HTML 包含跨客户端 <hr> 分割线，纯文本兜底不含 "--"
+	m.SelectComposeAccount(acctA.ID)
+	tt.Advance(100 * time.Millisecond)
+	m.SendComposedEmail(false)
+	tt.Advance(150 * time.Millisecond)
+	sentMsgs := m.messages.Peek()
+	if len(sentMsgs) == 0 || !strings.Contains(sentMsgs[0].BodyHTML, "<hr ") || !strings.Contains(sentMsgs[0].BodyHTML, "Alex Chen") {
+		t.Fatalf("带签名发出的新建邮件应自动生成含 <hr> 分割线的 HTML，实际=%q", sentMsgs[0].BodyHTML)
+	}
+	if strings.Contains(sentMsgs[0].BodyText, "--") {
+		t.Fatalf("纯文本兜底段不应包含生硬的 --，实际=%q", sentMsgs[0].BodyText)
+	}
+
+	// 6. 未配置签名的账号 B 打开撰写并点击签名按钮，应直接跳转设置页并选中账号 B
+	m.OpenCompose("partner@example.com", "测试", "")
+	m.SelectComposeAccount(acctB.ID)
 	m.ToggleComposeSignatureInline()
 	tt.Advance(200 * time.Millisecond)
 	if !m.settingsOpen.Peek() || m.settingsTab.Peek() != "compose" || m.sigEditAccountID.Peek() != acctB.ID {
@@ -1267,4 +1286,404 @@ func TestNewMailNotifyChannelRoutingAndMacOSPlacement(t *testing.T) {
 		t.Fatalf("Windows 下应用内新邮件弹窗应位于窗口上半区（右上角），实际 Y=%.1f (winH=%.1f)", rectWin.Y, winH)
 	}
 	assertZeroSignalViolations(t, ttWin)
+}
+
+// TestActiveFolderSyncingIsolationAndEmptyPrompt 验证列表空态「正在同步该文件夹邮件…」严格绑定当前选中目录，
+// 后台其他文件夹或账号正在同步时，不会误伤当前已为空的文件夹显示。
+func TestActiveFolderSyncingIsolationAndEmptyPrompt(t *testing.T) {
+	m := NewMailModel(nil, true)
+	m.isDemoMode.Set(false)
+	m.accounts.Set([]mail.AccountConfig{
+		{ID: "acct-work", Provider: mail.ProviderIMAP, Email: "work@example.com", Label: "工作"},
+	})
+	m.foldersByAcct.Set(map[string][]mail.Folder{
+		"acct-work": {
+			{ID: "INBOX", AccountID: "acct-work", Name: "收件箱", Role: mail.RoleInbox},
+			{ID: "专网服务", AccountID: "acct-work", Name: "专网服务", Role: mail.RoleCustom},
+			{ID: "员工服务", AccountID: "acct-work", Name: "员工服务", Role: mail.RoleCustom},
+		},
+	})
+	m.messages.Set(nil)
+
+	tt := myui.NewTester(BuildAppView(m), 1280, 820)
+	tt.Advance(100 * time.Millisecond)
+
+	// 模拟后台正在同步「专网服务」
+	m.beginFolderSyncOp("acct-work", "专网服务")
+	// 用户当前切到「员工服务」（空列表），不应被「专网服务」的同步态串台误导
+	m.SelectAccountFolder("acct-work", "员工服务", "员工服务", mail.RoleCustom)
+	tt.Advance(100 * time.Millisecond)
+
+	if !m.syncing.Peek() {
+		t.Fatal("全局 m.syncing 应为 true（后台有其他文件夹正在同步）")
+	}
+	if m.activeFolderSyncing.Peek() {
+		t.Fatal("当前停留在「员工服务」时 activeFolderSyncing 不应受「专网服务」同步影响")
+	}
+	if _, ok := tt.Find("正在同步该文件夹邮件…"); ok {
+		t.Fatal("其他文件夹同步期间，当前空目录不应误显示「正在同步该文件夹邮件…」")
+	}
+	if _, ok := tt.Find("该文件夹暂无邮件"); !ok {
+		t.Fatal("未在同步的空目录应显示「该文件夹暂无邮件」")
+	}
+
+	// 切到真正正在同步中的「专网服务」，此时才应显示「正在同步该文件夹邮件…」
+	m.SelectAccountFolder("acct-work", "专网服务", "专网服务", mail.RoleCustom)
+	tt.Advance(100 * time.Millisecond)
+
+	if !m.activeFolderSyncing.Peek() {
+		t.Fatal("切到正在同步的「专网服务」后 activeFolderSyncing 应为 true")
+	}
+	if _, ok := tt.Find("正在同步该文件夹邮件…"); !ok {
+		t.Fatal("正在同步且列表尚为空的当前目录应显示「正在同步该文件夹邮件…」")
+	}
+
+	m.endFolderSyncOp("acct-work", "专网服务", true)
+	tt.Advance(100 * time.Millisecond)
+
+	if m.syncing.Peek() || m.activeFolderSyncing.Peek() {
+		t.Fatal("同步结束后全局与当前目录同步状态均应复位为 false")
+	}
+	assertZeroSignalViolations(t, tt)
+}
+
+// TestDeleteMessagesVisibleInBothQuickTrashAndAccountTrash 验证将邮件移入废纸篓后：
+// 1. 原账号文件夹立即消失；
+// 2. 顶部快捷视图「已删除」与该账号下的「已删除」文件夹均立即 0ms 可见。
+func TestDeleteMessagesVisibleInBothQuickTrashAndAccountTrash(t *testing.T) {
+	m := NewMailModel(nil, true)
+	m.isDemoMode.Set(false)
+	m.accounts.Set([]mail.AccountConfig{
+		{ID: "acct-work", Provider: mail.ProviderIMAP, Email: "work@example.com", Label: "工作"},
+	})
+	m.foldersByAcct.Set(map[string][]mail.Folder{
+		"acct-work": {
+			{ID: "INBOX", AccountID: "acct-work", Name: "收件箱", Role: mail.RoleInbox},
+			{ID: "已删除", AccountID: "acct-work", Name: "已删除", Role: mail.RoleTrash},
+			{ID: "综合部", AccountID: "acct-work", Name: "综合部", Role: mail.RoleCustom},
+		},
+	})
+	m1 := mail.Message{
+		ID:         "acct-work:综合部:1",
+		AccountID:  "acct-work",
+		RemoteID:   "综合部\x001",
+		Provider:   mail.ProviderDemo,
+		Subject:    "综合部待删邮件 1",
+		Date:       time.Now(),
+		FolderRole: mail.RoleCustom,
+		FolderIDs:  []string{"综合部"},
+	}
+	m2 := mail.Message{
+		ID:         "acct-work:综合部:2",
+		AccountID:  "acct-work",
+		RemoteID:   "综合部\x002",
+		Provider:   mail.ProviderDemo,
+		Subject:    "综合部待删邮件 2",
+		Date:       time.Now().Add(-time.Minute),
+		FolderRole: mail.RoleCustom,
+		FolderIDs:  []string{"综合部"},
+	}
+	m.messages.Set([]mail.Message{m1, m2})
+
+	m.SelectAccountFolder("acct-work", "综合部", "综合部", mail.RoleCustom)
+	if got := len(m.filteredMessages.Peek()); got != 2 {
+		t.Fatalf("删除前综合部应有 2 封邮件，实际=%d", got)
+	}
+
+	// 多选两封邮件并移至废纸篓
+	m.selectedIDs.Set(map[string]bool{m1.ID: true, m2.ID: true})
+	m.DeleteMessages(m1)
+
+	if got := len(m.filteredMessages.Peek()); got != 0 {
+		t.Fatalf("删除后原目录「综合部」应立即清空，实际剩余=%d", got)
+	}
+
+	// 1. 切到账号下的「已删除」文件夹应立即看到 2 封
+	m.SelectAccountFolder("acct-work", "已删除", "已删除", mail.RoleTrash)
+	if got := len(m.filteredMessages.Peek()); got != 2 {
+		t.Fatalf("账号下「已删除」目录应立即显示刚移入的 2 封邮件，实际=%d", got)
+	}
+
+	// 2. 切到顶部快捷视图「已删除」也应立即看到 2 封
+	m.SelectQuickView(ViewTrash)
+	if got := len(m.filteredMessages.Peek()); got != 2 {
+		t.Fatalf("顶部快捷视图「已删除」应立即显示刚移入的 2 封邮件，实际=%d", got)
+	}
+}
+
+// TestTrashContextMenuShowsRestoreInsteadOfMoveToTrash 验证废纸篓中右键菜单将「移至废纸篓」替换为「移回收件箱」，
+// 且点击后能立即还原回收件箱并保持零信号违规。
+func TestTrashContextMenuShowsRestoreInsteadOfMoveToTrash(t *testing.T) {
+	m := NewMailModel(nil, true)
+	m.isDemoMode.Set(false)
+	m.accounts.Set([]mail.AccountConfig{
+		{ID: "acct-work", Provider: mail.ProviderIMAP, Email: "work@example.com", Label: "工作"},
+	})
+	m.foldersByAcct.Set(map[string][]mail.Folder{
+		"acct-work": {
+			{ID: "INBOX", AccountID: "acct-work", Name: "收件箱", Role: mail.RoleInbox},
+			{ID: "已删除", AccountID: "acct-work", Name: "已删除", Role: mail.RoleTrash},
+		},
+	})
+	trashMsg := mail.Message{
+		ID:         "acct-work:已删除:1",
+		AccountID:  "acct-work",
+		RemoteID:   "已删除\x001",
+		Provider:   mail.ProviderDemo,
+		FromName:   "测试发件人",
+		FromEmail:  "tester@example.com",
+		Subject:    "废纸篓测试邮件",
+		Date:       time.Now(),
+		Deleted:    true,
+		FolderRole: mail.RoleTrash,
+		FolderIDs:  []string{"已删除"},
+	}
+	m.messages.Set([]mail.Message{trashMsg})
+	m.SelectAccountFolder("acct-work", "已删除", "已删除", mail.RoleTrash)
+
+	tt := myui.NewTester(BuildAppView(m), 1280, 820)
+	tt.Advance(100 * time.Millisecond)
+
+	m.contextMenu.Set(MailContextMenuState{
+		Open:        true,
+		X:           320,
+		Y:           220,
+		Msg:         trashMsg,
+		TargetCount: 1,
+	})
+	tt.Advance(200 * time.Millisecond)
+
+	if _, ok := tt.Find("移至废纸篓"); ok {
+		t.Fatal("废纸篓中的邮件右键菜单不应再出现「移至废纸篓」")
+	}
+	if _, ok := tt.Find("移回收件箱"); !ok {
+		t.Fatal("废纸篓中的邮件右键菜单应显示「移回收件箱」")
+	}
+	if _, ok := tt.Find("彻底删除"); !ok {
+		t.Fatal("废纸篓中的邮件右键菜单应继续保留「彻底删除」")
+	}
+
+	m.RestoreMessages(trashMsg)
+	tt.Advance(100 * time.Millisecond)
+
+	if got := len(m.filteredMessages.Peek()); got != 0 {
+		t.Fatalf("还原后废纸篓应清空，实际剩余=%d", got)
+	}
+	m.SelectAccountFolder("acct-work", "INBOX", "收件箱", mail.RoleInbox)
+	if got := len(m.filteredMessages.Peek()); got != 1 {
+		t.Fatalf("还原后收件箱应立即出现该邮件，实际=%d", got)
+	}
+	assertZeroSignalViolations(t, tt)
+}
+
+// TestSelectAllShortcutInFolderAndModalGuard 验证在文件夹内按 Cmd+A（或触发 selectAll 编辑菜单命令）
+// 可一键全选当前列表邮件，按 Esc 清空多选，且弹窗打开时不会误触发列表全选。
+func TestSelectAllShortcutInFolderAndModalGuard(t *testing.T) {
+	m := NewMailModel(nil, true)
+	m.isDemoMode.Set(false)
+	m.accounts.Set([]mail.AccountConfig{
+		{ID: "acct-work", Provider: mail.ProviderIMAP, Email: "work@example.com", Label: "工作"},
+	})
+	m.foldersByAcct.Set(map[string][]mail.Folder{
+		"acct-work": {
+			{ID: "INBOX", AccountID: "acct-work", Name: "收件箱", Role: mail.RoleInbox},
+			{ID: "学习发展", AccountID: "acct-work", Name: "学习发展", Role: mail.RoleCustom},
+		},
+	})
+	now := time.Now()
+	m.messages.Set([]mail.Message{
+		{ID: "acct-work:学习发展:1", AccountID: "acct-work", Provider: mail.ProviderDemo, Subject: "课程通知 1", Date: now, FolderRole: mail.RoleCustom, FolderIDs: []string{"学习发展"}},
+		{ID: "acct-work:学习发展:2", AccountID: "acct-work", Provider: mail.ProviderDemo, Subject: "课程通知 2", Date: now.Add(-time.Minute), FolderRole: mail.RoleCustom, FolderIDs: []string{"学习发展"}},
+		{ID: "acct-work:学习发展:3", AccountID: "acct-work", Provider: mail.ProviderDemo, Subject: "课程通知 3", Date: now.Add(-2 * time.Minute), FolderRole: mail.RoleCustom, FolderIDs: []string{"学习发展"}},
+		{ID: "acct-work:INBOX:9", AccountID: "acct-work", Provider: mail.ProviderDemo, Subject: "收件箱其他邮件", Date: now, FolderRole: mail.RoleInbox, FolderIDs: []string{"INBOX"}},
+	})
+	m.SelectAccountFolder("acct-work", "学习发展", "学习发展", mail.RoleCustom)
+
+	tt := myui.NewTester(BuildAppView(m), 1280, 820)
+	tt.Advance(100 * time.Millisecond)
+
+	// 1. 按 Cmd+A 全选当前「学习发展」文件夹中的 3 封邮件（不波及收件箱）
+	tt.Key(myui.Cmd, myui.KeyA)
+	tt.Advance(100 * time.Millisecond)
+	if got := len(m.selectedIDs.Peek()); got != 3 {
+		t.Fatalf("Cmd+A 后应全选当前文件夹的 3 封邮件，实际=%d", got)
+	}
+	if _, ok := tt.Find("已选 3 封"); !ok {
+		t.Fatal("Cmd+A 全选后应显示顶部多选工具栏「已选 3 封」")
+	}
+
+	// 2. 按 Esc 清空多选
+	tt.Key(0, myui.KeyEscape)
+	tt.Advance(100 * time.Millisecond)
+	if got := len(m.selectedIDs.Peek()); got != 0 {
+		t.Fatalf("按 Esc 后应清空多选，实际剩余=%d", got)
+	}
+
+	// 3. 打开设置弹窗期间按 Cmd+A 不应误触发列表全选
+	m.settingsOpen.Set(true)
+	tt.Advance(100 * time.Millisecond)
+	tt.Key(myui.Cmd, myui.KeyA)
+	tt.Advance(100 * time.Millisecond)
+	if got := len(m.selectedIDs.Peek()); got != 0 {
+		t.Fatalf("弹窗打开时 Cmd+A 不应误触发列表全选，实际=%d", got)
+	}
+	m.settingsOpen.Set(false)
+	tt.Advance(100 * time.Millisecond)
+
+	// 4. 开启显式多选模式后，普通左键单击邮件应切换勾选并同步右侧预览，且不退出多选模式
+	m.ToggleMultiSelectMode()
+	tt.Advance(100 * time.Millisecond)
+	if !m.IsMultiSelectActive() {
+		t.Fatal("ToggleMultiSelectMode 应进入多选模式")
+	}
+	if _, ok := tt.Find("请选择邮件"); !ok {
+		t.Fatal("刚开启多选模式未勾选邮件时应显示「请选择邮件」")
+	}
+	// 直接左键单击第 2 封邮件行：既被勾选又同步右侧预览
+	if err := tt.Click("课程通知 2"); err != nil {
+		t.Fatalf("应能左键点击「课程通知 2」邮件行: %v", err)
+	}
+	tt.Advance(100 * time.Millisecond)
+	if !m.selectedIDs.Peek()["acct-work:学习发展:2"] || m.selectedID.Peek() != "acct-work:学习发展:2" {
+		t.Fatalf("多选态下左键单击应勾选并同步预览，selectedIDs=%v selectedID=%s", m.selectedIDs.Peek(), m.selectedID.Peek())
+	}
+	// 再左键单击第 3 封邮件行：累加勾选并切换右侧预览到第 3 封
+	if err := tt.Click("课程通知 3"); err != nil {
+		t.Fatalf("应能左键点击「课程通知 3」邮件行: %v", err)
+	}
+	tt.Advance(100 * time.Millisecond)
+	if len(m.selectedIDs.Peek()) != 2 || m.selectedID.Peek() != "acct-work:学习发展:3" {
+		t.Fatalf("多选态下继续左键单击应累加勾选并预览，selectedIDs=%v selectedID=%s", m.selectedIDs.Peek(), m.selectedID.Peek())
+	}
+	// 再点击第 3 封取消勾选，仍应留在多选模式
+	if err := tt.Click("课程通知 3"); err != nil {
+		t.Fatalf("应能再次左键点击「课程通知 3」取消勾选: %v", err)
+	}
+	tt.Advance(100 * time.Millisecond)
+	if !m.IsMultiSelectActive() || len(m.selectedIDs.Peek()) != 1 {
+		t.Fatalf("多选态下取消勾选不应意外退出多选模式，active=%v selectedIDs=%v", m.IsMultiSelectActive(), m.selectedIDs.Peek())
+	}
+	// 点击多选条中的「全选」按钮应选中全部 3 封
+	m.ToggleSelectAllFiltered()
+	tt.Advance(100 * time.Millisecond)
+	if len(m.selectedIDs.Peek()) != 3 {
+		t.Fatalf("ToggleSelectAllFiltered 应全选 3 封，实际=%d", len(m.selectedIDs.Peek()))
+	}
+	// 验证「设置 -> 存储与清理」展示「打开目录」按钮
+	m.OpenSettingsTab("storage")
+	tt.Advance(150 * time.Millisecond)
+	if _, ok := tt.Find("打开目录"); !ok {
+		t.Fatal("设置 -> 存储与清理页面应展示「打开目录」按钮")
+	}
+	m.CloseSettings()
+	tt.Advance(100 * time.Millisecond)
+
+	assertZeroSignalViolations(t, tt)
+}
+
+// TestReplyComposePreservesHTMLTableQuoteAndLoadsPreview 验证回复含表格的 HTML 邮件时：
+// 1. composeQuotedHTML 完整保留原始表格 HTML（不拍平、不截断）；
+// 2. 打开撰写弹窗且开启附带原文时，自动触发 onLoadComposeQuoteHTML 渲染原 HTML；
+// 3. 发送后生成的邮件同时保留完整表格 HTML，且零信号违规。
+func TestReplyComposePreservesHTMLTableQuoteAndLoadsPreview(t *testing.T) {
+	m := NewMailModel(nil, true)
+	tableHTML := `<html><head><style>table{border-collapse:collapse;}</style></head><body><table><tr><th>指标</th><th>数值</th></tr><tr><td>工业数转</td><td>593.61</td></tr></table></body></html>`
+	orig := mail.Message{
+		ID:         "demo-table-1",
+		AccountID:  "demo-1",
+		Provider:   mail.ProviderDemo,
+		FromName:   "产品团队",
+		FromEmail:  "team@example.com",
+		To:         []string{"me@example.com"},
+		Subject:    "周报表格",
+		BodyText:   "指标\n数值\n工业数转\n593.61",
+		BodyHTML:   tableHTML,
+		Date:       time.Now(),
+		FolderRole: mail.RoleInbox,
+		FolderIDs:  []string{"INBOX"},
+	}
+	m.messages.Set([]mail.Message{orig})
+	m.SelectMessage(orig.ID)
+
+	var loadedQuoteHTML string
+	m.onLoadComposeQuoteHTML = func(raw string, _ bool) {
+		loadedQuoteHTML = raw
+	}
+
+	tt := myui.NewTester(BuildAppView(m), 1280, 820)
+	tt.Advance(100 * time.Millisecond)
+
+	m.OpenReplyCompose("回复全部", "收到，已核对。")
+	tt.Advance(150 * time.Millisecond)
+
+	if !strings.Contains(m.composeQuotedHTML.Peek(), "<table>") || !strings.Contains(m.composeQuotedHTML.Peek(), "593.61") {
+		t.Fatalf("回复弹窗应完整保留原始表格 HTML，实际=%q", m.composeQuotedHTML.Peek())
+	}
+	if !strings.Contains(loadedQuoteHTML, "<table>") {
+		t.Fatalf("打开回复弹窗时应触发 onLoadComposeQuoteHTML 加载原始表格 HTML，实际=%q", loadedQuoteHTML)
+	}
+
+	// 发送演示回复，校验生成的已发送邮件保留了完整表格 HTML
+	m.SendComposedEmail(false)
+	tt.Advance(150 * time.Millisecond)
+
+	msgs := m.messages.Peek()
+	if len(msgs) == 0 || !strings.Contains(msgs[0].BodyHTML, "<table>") || !strings.Contains(msgs[0].BodyHTML, "收到，已核对。") {
+		t.Fatalf("发送后的回复邮件应同时包含回复正文与原始表格 HTML，实际=%+v", msgs[0].BodyHTML)
+	}
+	assertZeroSignalViolations(t, tt)
+}
+
+func TestAISettingsModelPickerAndKeyToggle(t *testing.T) {
+	m := NewMailModel(nil, true)
+	tt := myui.NewTester(BuildAppView(m), 1280, 860)
+	tt.Advance(100 * time.Millisecond)
+
+	m.settingsTab.Set("ai")
+	m.settingsOpen.Set(true)
+	tt.Advance(200 * time.Millisecond)
+
+	// 1. 初始不应出现旧版外置「显示密钥」文本按钮，也不应展示预设推荐模型胶囊
+	if err := tt.Click("显示密钥"); err == nil {
+		t.Fatal("API Key 密钥切换已改为文本框内嵌眼睛图标，不应再存在外置「显示密钥」按钮")
+	}
+	if err := tt.Click("deepseek-reasoner"); err == nil {
+		t.Fatal("未点击获取模型前列表应初始为空，不应预先展示预设模型胶囊")
+	}
+
+	// 2. 模拟远端拉取 48 个模型（超过旧版 36 个硬截断）
+	models := make([]string, 0, 48)
+	for i := 1; i <= 47; i++ {
+		models = append(models, fmt.Sprintf("vendor/model-%02d", i))
+	}
+	models = append(models, "deepseek-v4-flash")
+	m.aiAvailableModels.Set(models)
+	tt.Advance(200 * time.Millisecond)
+
+	// 3. 搜索过滤第 48 个模型并单选
+	m.aiModelFilter.Set("v4-flash")
+	tt.Advance(150 * time.Millisecond)
+	if err := tt.Click("deepseek-v4-flash"); err != nil {
+		t.Fatalf("搜索后应展示并可单选拉取到的第 48 个模型: %v", err)
+	}
+	tt.Advance(120 * time.Millisecond)
+	if m.aiModel.Peek() != "deepseek-v4-flash" {
+		t.Fatalf("单选模型后应同步回填 aiModel，实际=%q", m.aiModel.Peek())
+	}
+
+	// 4. 搜索无命中时展示空态并支持清空搜索
+	m.aiModelFilter.Set("not-exists-xyz")
+	tt.Advance(150 * time.Millisecond)
+	if err := tt.Click("清空搜索"); err != nil {
+		t.Fatalf("无匹配时应支持点击「清空搜索」: %v", err)
+	}
+	tt.Advance(120 * time.Millisecond)
+	if m.aiModelFilter.Peek() != "" {
+		t.Fatalf("点击清空搜索后筛选词应为空，实际=%q", m.aiModelFilter.Peek())
+	}
+
+	// 5. 切换深色主题检查零信号违规
+	tt.SetDark(true)
+	tt.Advance(200 * time.Millisecond)
+	assertZeroSignalViolations(t, tt)
 }

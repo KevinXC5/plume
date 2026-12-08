@@ -135,7 +135,7 @@ func (p *IMAPProvider) runIdleSession(ctx context.Context, reconnected bool, onC
 	var closeOnce sync.Once
 	closeClient := func() {
 		closeOnce.Do(func() {
-			_ = c.Close()
+			closeIMAPClientSafe(c, conn)
 		})
 	}
 	go func() {

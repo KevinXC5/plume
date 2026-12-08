@@ -422,10 +422,14 @@ func appendHTMLBeforeBodyClose(htmlStr, fragment string) string {
 
 var (
 	reMultiBlank = regexp.MustCompile(`\n{3,}`)
-	reMultiSpace = regexp.MustCompile(`[ \t]{2,}`)
-	reScriptTag  = regexp.MustCompile(`(?is)<(script|iframe|object|embed|form)[^>]*>.*?</(script|iframe|object|embed|form)>`)
-	reSelfScript = regexp.MustCompile(`(?is)<(script|iframe|object|embed|meta\s+http-equiv=["']?refresh)[^>]*/?>`)
-	reOnEvent    = regexp.MustCompile(`(?i)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)`)
+	reMultiSpace  = regexp.MustCompile(`[ \t]{2,}`)
+	reScriptTag   = regexp.MustCompile(`(?is)<(script|iframe|object|embed|form)[^>]*>.*?</(script|iframe|object|embed|form)>`)
+	reSelfScript  = regexp.MustCompile(`(?is)<(script|iframe|object|embed|meta\s+http-equiv=["']?refresh)[^>]*/?>`)
+	reOnEvent     = regexp.MustCompile(`(?i)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)`)
+	reStyleBlock  = regexp.MustCompile(`(?is)<style[^>]*>.*?</style>`)
+	reBodyExtract = regexp.MustCompile(`(?is)<body[^>]*>(.*)</body>`)
+	reHeadBlock   = regexp.MustCompile(`(?is)<head[^>]*>.*?</head>`)
+	reHTMLShell   = regexp.MustCompile(`(?is)<!doctype[^>]*>|</?html[^>]*>|</?body[^>]*>`)
 )
 
 // SanitizeHTML 清理潜在危险脚本、iframe 与事件属性，保留邮件原有美观排版。
@@ -496,6 +500,7 @@ func WrapEmailHTMLWithOptions(rawHTML string, dark bool, seq uint64, blockRemote
 			darkOverrideCSS = `
   #plume-mail-root a { color: #60A5FA; }
   #plume-mail-root img { filter: brightness(0.92); }
+  #plume-mail-root hr { border-top-color: #3A3F4B; }
 `
 		} else {
 			darkOverrideCSS = `
@@ -504,6 +509,7 @@ func WrapEmailHTMLWithOptions(rawHTML string, dark bool, seq uint64, blockRemote
     background-color: transparent !important;
   }
   #plume-mail-root a { color: #60A5FA !important; }
+  #plume-mail-root hr { border-top-color: #3A3F4B !important; }
 `
 		}
 	}
@@ -861,7 +867,146 @@ func BuildLocalSummary(msg *Message) (points []string, replies []string) {
 	return points, replies
 }
 
-// BuildRFC2822Message 构造符合标准 RFC 2822 的 UTF-8 邮件原始字节（无附件走单段纯文本，有附件自动封装 multipart/mixed）。
+// ExtractEmailHTMLFragment 清理脚本并剥离外层 <!doctype>/<html>/<head>/<body> 壳，
+// 同时完整保留原邮件的 <style> 样式块与正文 DOM（含复杂表格、合并单元格与列表排版），便于无损嵌入回复/转发 HTML。
+func ExtractEmailHTMLFragment(rawHTML string) (styles string, body string) {
+	clean := strings.TrimSpace(SanitizeHTML(rawHTML))
+	if clean == "" {
+		return "", ""
+	}
+	styleMatches := reStyleBlock.FindAllString(clean, -1)
+	if len(styleMatches) > 0 {
+		styles = strings.Join(styleMatches, "\n")
+	}
+	if m := reBodyExtract.FindStringSubmatch(clean); len(m) == 2 {
+		body = strings.TrimSpace(m[1])
+		// 移除 body 内部重复的 <style>（已统一提取到 styles）
+		body = strings.TrimSpace(reStyleBlock.ReplaceAllString(body, ""))
+		return styles, body
+	}
+	body = reHeadBlock.ReplaceAllString(clean, "")
+	body = reStyleBlock.ReplaceAllString(body, "")
+	body = strings.TrimSpace(reHTMLShell.ReplaceAllString(body, ""))
+	return styles, body
+}
+
+// HasPlainDividerLine 判断纯文本正文中是否包含独立一行的水平分割线标记（--- / *** / ___）。
+func HasPlainDividerLine(text string) bool {
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	for _, line := range strings.Split(normalized, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+			return true
+		}
+	}
+	return false
+}
+
+// plainTextToHTMLFragment 将用户输入的纯文本安全转义为保留换行、空格与水平分割线的 HTML 片段。
+func plainTextToHTMLFragment(text string) string {
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	lines := strings.Split(normalized, "\n")
+	var b strings.Builder
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+			b.WriteString(`<hr size="1" noshade="noshade" color="#D1D5DB" style="border:none;border-top:1px solid #D1D5DB;height:1px;margin:14px 0;background:transparent;">`)
+			continue
+		}
+		escaped := html.EscapeString(line)
+		escaped = strings.ReplaceAll(escaped, "  ", "&nbsp;&nbsp;")
+		escaped = strings.ReplaceAll(escaped, "\t", "&nbsp;&nbsp;&nbsp;&nbsp;")
+		b.WriteString(escaped)
+		if i < len(lines)-1 {
+			b.WriteString("<br>\n")
+		}
+	}
+	return b.String()
+}
+
+// BuildReplyQuoteHTML 将用户的回复/转发正文与原始 HTML 邮件无损拼装为完整的 UTF-8 HTML 邮件。
+func BuildReplyQuoteHTML(replyPlain, quoteHeader, forwardMeta, origHTML string, isForward bool) string {
+	return BuildComposedEmailHTML(replyPlain, "", quoteHeader, forwardMeta, origHTML, "", isForward)
+}
+
+// BuildComposedEmailHTML 将用户正文、独立签名块（使用跨客户端 100% 兼容的标准 <hr> 水平细线而非 "--"）
+// 与可选原始邮件（优先保留原始 HTML 表格与样式，无 HTML 时兜底纯文本原文）拼装为标准 UTF-8 HTML 邮件。
+func BuildComposedEmailHTML(replyPlain, signatureText, quoteHeader, forwardMeta, origHTML, origPlain string, isForward bool) string {
+	sig := strings.TrimSpace(signatureText)
+	styles, origBody := ExtractEmailHTMLFragment(origHTML)
+	if origBody == "" {
+		if plain := strings.TrimSpace(origPlain); plain != "" {
+			origBody = plainTextToHTMLFragment(plain)
+		}
+	}
+	hasQuote := origBody != "" || strings.TrimSpace(forwardMeta) != ""
+	if !hasQuote && sig == "" && !HasPlainDividerLine(replyPlain) {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("<!doctype html><html><head><meta charset=\"utf-8\">")
+	if styles != "" {
+		b.WriteString("\n")
+		b.WriteString(styles)
+		b.WriteString("\n")
+	}
+	b.WriteString("</head><body style=\"margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;font-size:14px;line-height:1.65;color:#171717;\">")
+
+	if reply := strings.TrimSpace(replyPlain); reply != "" {
+		b.WriteString("<div style=\"margin:0 0 16px 0;\">")
+		b.WriteString(plainTextToHTMLFragment(replyPlain))
+		b.WriteString("</div>")
+	}
+
+	if sig != "" {
+		b.WriteString("<div style=\"margin:16px 0 18px 0;\">")
+		b.WriteString(`<hr align="left" width="56" size="1" noshade="noshade" color="#D1D5DB" style="border:none;border-top:1px solid #D1D5DB;height:1px;width:56px;margin:0 0 10px 0;text-align:left;background:transparent;">`)
+		b.WriteString("<div style=\"font-size:13px;line-height:1.68;color:#595959;\">")
+		b.WriteString(plainTextToHTMLFragment(sig))
+		b.WriteString("</div></div>")
+	}
+
+	if hasQuote {
+		if isForward {
+			b.WriteString("<div style=\"margin-top:16px;padding-top:12px;border-top:1px solid #E5E7EB;\">")
+			if hdr := strings.TrimSpace(quoteHeader); hdr != "" {
+				b.WriteString("<div style=\"font-size:12.5px;font-weight:600;color:#4F46E5;margin-bottom:6px;\">")
+				b.WriteString(html.EscapeString(hdr))
+				b.WriteString("</div>")
+			}
+			if meta := strings.TrimSpace(forwardMeta); meta != "" {
+				b.WriteString("<div style=\"font-size:12.5px;color:#595959;background:#F8F9FB;padding:10px 12px;border-radius:8px;margin-bottom:14px;line-height:1.6;\">")
+				b.WriteString(plainTextToHTMLFragment(meta))
+				b.WriteString("</div>")
+			}
+			if origBody != "" {
+				b.WriteString("<div>")
+				b.WriteString(origBody)
+				b.WriteString("</div>")
+			}
+			b.WriteString("</div>")
+		} else {
+			b.WriteString("<div style=\"margin-top:16px;\">")
+			if hdr := strings.TrimSpace(quoteHeader); hdr != "" {
+				b.WriteString("<div style=\"font-size:12.5px;color:#4F46E5;margin-bottom:8px;\">")
+				b.WriteString(html.EscapeString(hdr))
+				b.WriteString("</div>")
+			}
+			b.WriteString("<blockquote style=\"margin:0;padding:0 0 0 12px;border-left:2px solid #C7D2FE;\">")
+			b.WriteString(origBody)
+			b.WriteString("</blockquote></div>")
+		}
+	}
+	b.WriteString("</body></html>")
+	return b.String()
+}
+
+// BuildRFC2822Message 构造符合标准 RFC 2822 的 UTF-8 邮件原始字节：
+// - 仅纯文本且无附件时走单段 text/plain；
+// - 含 BodyHTML 时自动封装 multipart/alternative（text/plain + text/html）；
+// - 含附件时自动外层封装 multipart/mixed（有 HTML 时内嵌 multipart/alternative）。
 func BuildRFC2822Message(fromName, fromEmail string, req SendRequest) []byte {
 	var b bytes.Buffer
 	fromHeader := fromEmail
@@ -893,6 +1038,20 @@ func BuildRFC2822Message(fromName, fromEmail string, req SendRequest) []byte {
 		}
 	}
 
+	writeAlternativeBody := func(dst *bytes.Buffer, altBoundary, plainText, htmlText string) {
+		fmt.Fprintf(dst, "--%s\r\n", altBoundary)
+		fmt.Fprintf(dst, "Content-Type: text/plain; charset=UTF-8\r\n")
+		fmt.Fprintf(dst, "Content-Transfer-Encoding: base64\r\n\r\n")
+		writeBase64Lines(dst, []byte(plainText))
+		fmt.Fprintf(dst, "\r\n--%s\r\n", altBoundary)
+		fmt.Fprintf(dst, "Content-Type: text/html; charset=UTF-8\r\n")
+		fmt.Fprintf(dst, "Content-Transfer-Encoding: base64\r\n\r\n")
+		writeBase64Lines(dst, []byte(htmlText))
+		fmt.Fprintf(dst, "\r\n--%s--\r\n", altBoundary)
+	}
+
+	hasHTML := strings.TrimSpace(req.BodyHTML) != ""
+
 	// 读取有效本地附件
 	type loadedAttach struct {
 		filename string
@@ -920,7 +1079,7 @@ func BuildRFC2822Message(fromName, fromEmail string, req SendRequest) []byte {
 		loaded = append(loaded, loadedAttach{filename: fname, mimeType: mt, data: raw})
 	}
 
-	if len(loaded) == 0 {
+	if len(loaded) == 0 && !hasHTML {
 		fmt.Fprintf(&b, "Content-Type: text/plain; charset=UTF-8\r\n")
 		fmt.Fprintf(&b, "Content-Transfer-Encoding: base64\r\n")
 		fmt.Fprintf(&b, "\r\n")
@@ -928,15 +1087,28 @@ func BuildRFC2822Message(fromName, fromEmail string, req SendRequest) []byte {
 		return b.Bytes()
 	}
 
+	if len(loaded) == 0 && hasHTML {
+		altBoundary := multipart.NewWriter(&bytes.Buffer{}).Boundary()
+		fmt.Fprintf(&b, "Content-Type: multipart/alternative; boundary=%q\r\n\r\n", altBoundary)
+		writeAlternativeBody(&b, altBoundary, req.BodyText, req.BodyHTML)
+		return b.Bytes()
+	}
+
 	mw := multipart.NewWriter(&b)
 	boundary := mw.Boundary()
 	fmt.Fprintf(&b, "Content-Type: multipart/mixed; boundary=%q\r\n\r\n", boundary)
 
-	// 第一部分：UTF-8 正文
+	// 第一部分：正文（纯文本或内嵌 multipart/alternative）
 	fmt.Fprintf(&b, "--%s\r\n", boundary)
-	fmt.Fprintf(&b, "Content-Type: text/plain; charset=UTF-8\r\n")
-	fmt.Fprintf(&b, "Content-Transfer-Encoding: base64\r\n\r\n")
-	writeBase64Lines(&b, []byte(req.BodyText))
+	if hasHTML {
+		altBoundary := multipart.NewWriter(&bytes.Buffer{}).Boundary()
+		fmt.Fprintf(&b, "Content-Type: multipart/alternative; boundary=%q\r\n\r\n", altBoundary)
+		writeAlternativeBody(&b, altBoundary, req.BodyText, req.BodyHTML)
+	} else {
+		fmt.Fprintf(&b, "Content-Type: text/plain; charset=UTF-8\r\n")
+		fmt.Fprintf(&b, "Content-Transfer-Encoding: base64\r\n\r\n")
+		writeBase64Lines(&b, []byte(req.BodyText))
+	}
 
 	// 其余部分：本地文件附件
 	for _, att := range loaded {
