@@ -183,7 +183,7 @@ func renderEmailListPane(m *MailModel) {
 			).Children(func() {
 				myui.Icon(icoSearch).Style(s.Width(13.5), s.Height(13.5), s.NoShrink(true), s.TextColor(colTextMuted))
 				myui.TextInputBase(m.searchQuery).
-					Placeholder("搜索邮件（自动搜云端）").
+					Placeholder("搜索邮件").
 					OnSubmit(func() {
 						m.SearchRemote()
 					}).
