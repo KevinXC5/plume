@@ -2,7 +2,6 @@ package ui
 
 import (
 	"fmt"
-	"runtime"
 	"strings"
 
 	"github.com/egoist/mygo"
@@ -749,40 +748,6 @@ func renderUpdateSettingsSection(m *MailModel) {
 				})
 			})
 		})
-
-		// 5. 分类：应用与运行环境信息
-		myui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-			renderAboutGroupHeader("应用信息", "")
-			myui.Column().Style(
-				s.Width(s.Fill),
-				s.Padding(4, 16),
-				s.Radius(12),
-				s.Background(colMetaCardBg),
-				s.BorderWidth(1),
-				s.BorderColor(colBorder),
-			).Children(func() {
-				commitShort := strings.TrimSpace(version.Commit)
-				if len(commitShort) > 8 {
-					commitShort = commitShort[:8]
-				}
-				if commitShort == "" {
-					commitShort = "none"
-				}
-				buildDate := strings.TrimSpace(version.BuildDate)
-				if buildDate == "" {
-					buildDate = "unknown"
-				}
-				renderAboutInfoRow("当前版本", "v"+currentVer, false)
-				renderAboutInfoRow("构建提交", commitShort, true)
-				renderAboutInfoRow("构建日期", buildDate, true)
-				renderAboutInfoRow("运行平台", runtime.GOOS+"/"+runtime.GOARCH, true)
-				renderAboutInfoRow("开源协议", "MIT License", true)
-			})
-			myui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Padding(2, 4)).Children(func() {
-				myui.Text("Plume · Built with Go & MyGo").Style(s.FontSize(11.5), s.TextColor(colTextMuted))
-				myui.Text("© KevinXC5").Style(s.FontSize(11.5), s.TextColor(colTextSubtle))
-			})
-		})
 	})
 }
 
@@ -900,23 +865,6 @@ func renderAboutLinkRow(icon *myui.SVG, title, subtitle, actionLabel string, ext
 				myui.Icon(icoChevronRt).Style(s.Width(13), s.Height(13), s.TextColor(colTextMuted))
 			}
 		})
-	})
-}
-
-func renderAboutInfoRow(label, value string, topDivider bool) {
-	rowStyle := []s.Attr{
-		s.Width(s.Fill),
-		s.Padding(10, 0),
-		s.Align(s.Center),
-		s.Justify(s.SpaceBetween),
-		s.Gap(12),
-	}
-	if topDivider {
-		rowStyle = append(rowStyle, s.BorderWidth(1, 0, 0, 0), s.BorderColor(colBorderSubtle))
-	}
-	myui.Row().Style(rowStyle...).Children(func() {
-		myui.Text(label).Style(s.FontSize(12.5), s.TextColor(colTextSecondary))
-		myui.Text(value).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
 	})
 }
 

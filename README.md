@@ -8,6 +8,10 @@
   <strong>轻盈如羽，信达瞬息</strong>
 </p>
 
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License: GPL-3.0" /></a>
+</p>
+
 Plume 是一款基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建的原生桌面邮件客户端，支持 macOS 与 Windows。它不依赖 Electron 与 Chromium，在保持极低内存与静置零 CPU 占用的同时，提供清晰克制的读写体验、多邮箱统一管理、空间清理与内置 AI 摘要。
 
 ---
@@ -95,3 +99,9 @@ make build-macos
 # 交叉编译 Windows amd64 安装包与更新包
 make build-win
 ```
+
+---
+
+## 开源协议
+
+本项目基于 [GNU General Public License v3.0](LICENSE)（GPL-3.0）协议开源。你可以自由使用、学习与修改本项目源码；若对外分发修改后的版本或衍生作品，须同样遵循 GPL-3.0 协议并公开对应源代码。
