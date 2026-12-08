@@ -246,20 +246,30 @@ type ArcExpandingAction struct {
 	AnchorRef            *myui.Element // 可选：传出元素引用供 Popover 锚定
 }
 
-// estimateExpandedPillWidth 根据当前可见文案的真实字宽精确计算胶囊展开宽度，做到不截字也不多留空白。
+// estimateExpandedPillWidth 根据当前可见文案的真实字宽精确计算默认内边距（5px）下的胶囊展开宽度。
 func estimateExpandedPillWidth(label string) float32 {
+	return estimateExpandedPillWidthWithPad(label, 5)
+}
+
+// estimateExpandedPillWidthWithPad 根据当前可见文案的真实字宽与左内边距精确计算胶囊展开宽度，做到不截字也不多留空白。
+func estimateExpandedPillWidthWithPad(label string, iconPadX float32) float32 {
 	var textW float32
 	for _, r := range label {
-		if r <= 0x7F {
-			textW += 7.2
-		} else {
-			textW += 12.2
+		switch {
+		case r == ' ' || r == '·' || r == '.' || r == ',':
+			textW += 3.6
+		case r == 'I' || r == 'i' || r == 'l' || r == '1' || r == '|':
+			textW += 3.6
+		case r <= 0x7F:
+			textW += 6.8
+		default:
+			textW += 11.8
 		}
 	}
-	// 左内边距 5 + 图标 16 + 间距 5 + 文字宽 + 右内边距 9 + 边框 2
-	w := 37 + textW
-	if w < 52 {
-		w = 52
+	// 左内边距 iconPadX + 图标 16 + 间距 5 + 文字宽 + 右内边距 7 + 边框 2
+	w := 30 + iconPadX + textW
+	if w < 50 {
+		w = 50
 	}
 	return w
 }
@@ -459,7 +469,7 @@ func renderArcExpandingButtonGroup(
 						if item.ExpandedWidth > 0 && !isConfirm.Get() {
 							return s.Px(item.ExpandedWidth)
 						}
-						return s.Px(estimateExpandedPillWidth(currentLabel()))
+						return s.Px(estimateExpandedPillWidthWithPad(currentLabel(), iconPadX))
 					}
 					return s.Px(collapsedW)
 				}),
