@@ -91,6 +91,7 @@ func Run(opts RunOptions) error {
 	model.bindUpdater(upMgr)
 
 	mygo.App.OnReady(func() {
+		model.notifySysSupported.Set(mygo.NotificationsSupported())
 		applyThemeMode(model.themeMode.Peek())
 		// 跟随系统外观模式时，实时响应 macOS 深/浅色切换并同步 Dock 双图标
 		mygo.Theme.OnUpdated(func() {
@@ -235,11 +236,14 @@ func Run(opts RunOptions) error {
 				wrapped := mail.WrapEmailHTMLWithOptions(rawHTML, dark, seq, model.blockRemoteImages.Peek())
 				pg.LoadHTML(wrapped, "https://plume.local/")
 			}
-			// 若首封默认选中邮件即含 HTML（内联或外置按需加载），立即渲染一次
-			if cur := model.selectedMessage.Peek(); cur != nil && cur.HasHTML() && !model.preferPlainText.Peek() {
-				if rawHTML := model.ResolveMessageHTML(*cur); rawHTML != "" {
-					model.onLoadHTML(rawHTML, model.darkMode.Peek())
+			// 若首封默认选中邮件即含 HTML（内联或外置按需加载），立即渲染一次；若被截断则后台补拉完整正文
+			if cur := model.selectedMessage.Peek(); cur != nil {
+				if cur.HasHTML() && !model.preferPlainText.Peek() {
+					if rawHTML := model.ResolveMessageHTML(*cur); rawHTML != "" {
+						model.onLoadHTML(rawHTML, model.darkMode.Peek())
+					}
 				}
+				model.ensureFullBodyForID(cur.ID)
 			}
 		} else {
 			log.Printf("[ui] 创建原生 HTML 阅读视图失败，将回退纯文本渲染: %v", werr)
@@ -251,17 +255,32 @@ func Run(opts RunOptions) error {
 		pushCtx, pushCancel := context.WithCancel(context.Background())
 		engine.SetOnNewMail(func(ev mail.NewMailEvent) {
 			model.reloadFromEngine()
-			if len(ev.Messages) == 0 {
+			if len(ev.Messages) == 0 || !model.notifyEnabled.Peek() {
 				return
 			}
-			model.ShowNewMailPopup(ev)
+			previewOn := model.notifyPreview.Peek()
+			if model.notifyInAppPopup.Peek() {
+				popupEv := ev
+				if !previewOn {
+					msgsCopy := make([]mail.Message, len(ev.Messages))
+					copy(msgsCopy, ev.Messages)
+					for i := range msgsCopy {
+						msgsCopy[i].Snippet = "已隐藏正文预览"
+					}
+					popupEv.Messages = msgsCopy
+				}
+				model.ShowNewMailPopup(popupEv)
+			}
 			first := ev.Messages[0]
-			if mygo.NotificationsSupported() {
+			if model.notifySystem.Peek() && mygo.NotificationsSupported() {
 				sub := first.Subject
 				if sub == "" {
 					sub = "（无主题）"
 				}
 				body := first.Snippet
+				if !previewOn {
+					body = "您收到新邮件"
+				}
 				if len(ev.Messages) > 1 {
 					body = first.FromName + " 等发来 " + strconv.Itoa(len(ev.Messages)) + " 封新邮件"
 				}
@@ -270,6 +289,7 @@ func Run(opts RunOptions) error {
 					Title:    first.FromName + " · " + ev.Account.Label,
 					Subtitle: sub,
 					Body:     body,
+					Silent:   !model.notifySound.Peek(),
 					Group:    "plume-new-mail",
 				})
 				n.OnClick(func() {

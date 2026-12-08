@@ -194,3 +194,111 @@ func TestReorderAccountsAndExpandingPillWidth(t *testing.T) {
 		t.Fatalf("胶囊宽度应紧贴当前文案字数: 标星=%.1f, 取消红旗=%.1f", w2, w4)
 	}
 }
+
+func TestMultiSelectAndBatchContextActions(t *testing.T) {
+	m := NewMailModel(nil, true)
+	tt := myui.NewTester(BuildAppView(m), 1440, 900)
+	tt.Advance(300 * time.Millisecond)
+
+	list := m.filteredMessages.Peek()
+	if len(list) < 4 {
+		t.Fatalf("演示列表应至少包含 4 封邮件，实际=%d", len(list))
+	}
+
+	// 1. 单击选中第 0 封，再 Cmd+点击第 2 封（局部多选）
+	m.SelectMessage(list[0].ID)
+	m.ToggleSelectMessage(list[2].ID)
+	tt.Advance(150 * time.Millisecond)
+	sel := m.selectedIDs.Peek()
+	if len(sel) != 2 || !sel[list[0].ID] || !sel[list[2].ID] {
+		t.Fatalf("Cmd 局部多选结果异常: %+v", sel)
+	}
+
+	// 2. Shift+点击第 3 封（以当前锚点第 2 封到第 3 封顺序区间多选）
+	m.SelectMessage(list[0].ID)
+	m.SelectMessageRange(list[3].ID, false)
+	tt.Advance(150 * time.Millisecond)
+	sel = m.selectedIDs.Peek()
+	if len(sel) != 4 {
+		t.Fatalf("Shift 顺序区间多选应选中 4 封，实际=%d (%+v)", len(sel), sel)
+	}
+
+	// 3. 右键菜单打开（含多选数量 + 标为不重要二级菜单 + 彻底删除），验证零信号违规
+	m.contextMenu.Set(MailContextMenuState{
+		Open:        true,
+		X:           320,
+		Y:           220,
+		Msg:         list[1],
+		TargetCount: len(sel),
+	})
+	tt.Advance(250 * time.Millisecond)
+	if err := tt.Click("标为不重要"); err != nil {
+		t.Fatalf("点击「标为不重要」失败: %v", err)
+	}
+	tt.Advance(150 * time.Millisecond)
+	if err := tt.Click("推广邮件"); err != nil {
+		t.Fatalf("点击二级菜单「推广邮件」失败: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if len(m.selectedIDs.Peek()) != 0 {
+		t.Fatalf("批量标为推广邮件后应自动清空多选态，实际=%+v", m.selectedIDs.Peek())
+	}
+
+	// 4. 再次选中 2 封执行彻底删除
+	rem := m.filteredMessages.Peek()
+	if len(rem) >= 2 {
+		beforeN := len(m.messages.Peek())
+		m.SelectMessage(rem[0].ID)
+		m.ToggleSelectMessage(rem[1].ID)
+		m.PermanentDeleteMessages(rem[0])
+		tt.Advance(150 * time.Millisecond)
+		if afterN := len(m.messages.Peek()); afterN != beforeN-2 {
+			t.Fatalf("批量彻底删除后总数应减少 2，实际 before=%d after=%d", beforeN, afterN)
+		}
+	}
+
+	// 5. 设置内「邮箱账号」页内切换与「通知提醒」页及测试通知（零弹窗闪屏 + 零信号违规）
+	m.settingsTab.Set("accounts")
+	m.settingsOpen.Set(true)
+	tt.Advance(200 * time.Millisecond)
+	m.StartAddAccount(mail.ProviderGmail)
+	m.settingsAccountsMode.Set("add")
+	m.imapPendingHint.Set("正在连接 imap.gmail.com:993 验证账号（剩余 20 秒超时）…")
+	tt.Advance(200 * time.Millisecond)
+	if !m.settingsOpen.Peek() || m.manageAccountsOpen.Peek() {
+		t.Fatal("设置页内添加邮箱不应关闭设置弹窗或弹出第二个管理弹窗")
+	}
+	m.SelectSettingsTab("notifications")
+	tt.Advance(200 * time.Millisecond)
+	if m.settingsAccountsMode.Peek() != "" || m.imapPendingHint.Peek() != "" {
+		t.Fatal("切换设置分类后应自动复位账号页内状态与验证提示")
+	}
+	m.SetNotifySystem(false)
+	m.SetNotifyInAppPopup(true)
+	m.SendTestNotification()
+	tt.Advance(200 * time.Millisecond)
+	if m.newMailPopup.Peek() == nil {
+		t.Fatal("测试通知应弹出应用内新邮件预览卡片")
+	}
+	m.CloseSettings()
+	tt.Advance(200 * time.Millisecond)
+
+	// 6. 校验常见附件格式角标识别
+	for _, tc := range []struct {
+		file, ct, wantTag, wantBg string
+	}{
+		{"报表.xlsx", "", "XLS", "#16A34A"},
+		{"方案.docx", "", "DOC", "#2563EB"},
+		{"演示.pptx", "", "PPT", "#EA580C"},
+		{"合同.pdf", "", "PDF", "#DC2626"},
+		{"海报.png", "image/png", "", "#0891B2"},
+		{"资料.zip", "", "", "#7C3AED"},
+	} {
+		got := attachmentBadgeFor(tc.file, tc.ct)
+		if got.tag != tc.wantTag || got.bgHex != tc.wantBg {
+			t.Fatalf("附件 %s 图标识别异常: got=%+v want tag=%q bg=%q", tc.file, got, tc.wantTag, tc.wantBg)
+		}
+	}
+
+	assertZeroSignalViolations(t, tt)
+}

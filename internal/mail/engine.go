@@ -81,6 +81,7 @@ type Engine struct {
 	providers        map[string]Provider
 	lastFolderSync   map[string]time.Time       // "accountID\x00folderID" -> 上次成功同步时间
 	inFlight         map[string]bool            // "accountID\x00folderID" -> 正在同步中去重
+	fullBodyInFlight map[string]bool            // messageID -> 正在补拉完整正文去重
 	defaultSyncLimit int                        // 默认单次同步封数（10~500，默认 50）
 	folderPages      map[string]FolderPageState // "accountID\x00folderID" -> 远端历史分页状态
 
@@ -105,6 +106,7 @@ func NewEngine(st *store.Store) (*Engine, error) {
 		providers:        map[string]Provider{},
 		lastFolderSync:   map[string]time.Time{},
 		inFlight:         map[string]bool{},
+		fullBodyInFlight: map[string]bool{},
 		defaultSyncLimit: syncLimit,
 		folderPages:      map[string]FolderPageState{},
 		pushWatchers:     map[string]pushWatcherEntry{},
@@ -923,16 +925,39 @@ func (e *Engine) recordAccountError(accountID, msg string) {
 	e.mu.Unlock()
 }
 
+func preserveFullBody(prev, next Message) Message {
+	if prev.BodyFullLoaded && next.BodyTruncated {
+		next.BodyText = prev.BodyText
+		next.BodyHTML = prev.BodyHTML
+		next.BodyHTMLRef = prev.BodyHTMLRef
+		next.BodyHTMLBytes = prev.BodyHTMLBytes
+		next.Attachments = prev.Attachments
+		next.HasAttach = prev.HasAttach
+		next.BodyTruncated = false
+		next.BodyFullLoaded = true
+	}
+	return next
+}
+
 // replaceFolderMessages 仅替换指定文件夹的旧缓存并保留其余文件夹的全部已缓存邮件。
 func replaceFolderMessages(existing []Message, folderID string, incoming []Message) []Message {
+	fullByID := make(map[string]Message)
 	out := make([]Message, 0, len(existing)+len(incoming))
 	for _, m := range existing {
+		if m.BodyFullLoaded {
+			fullByID[m.ID] = m
+		}
 		if slices.Contains(m.FolderIDs, folderID) {
 			continue
 		}
 		out = append(out, m)
 	}
-	out = append(out, incoming...)
+	for _, m := range incoming {
+		if prev, ok := fullByID[m.ID]; ok {
+			m = preserveFullBody(prev, m)
+		}
+		out = append(out, m)
+	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if !out[i].Date.Equal(out[j].Date) {
 			return out[i].Date.After(out[j].Date)
@@ -948,7 +973,7 @@ func mergeFolderMessages(existing, incoming []Message) []Message {
 	out := make([]Message, 0, len(existing)+len(incoming))
 	for _, m := range existing {
 		if idx, ok := byID[m.ID]; ok {
-			out[idx] = m
+			out[idx] = preserveFullBody(out[idx], m)
 			continue
 		}
 		byID[m.ID] = len(out)
@@ -956,7 +981,7 @@ func mergeFolderMessages(existing, incoming []Message) []Message {
 	}
 	for _, m := range incoming {
 		if idx, ok := byID[m.ID]; ok {
-			out[idx] = m
+			out[idx] = preserveFullBody(out[idx], m)
 			continue
 		}
 		byID[m.ID] = len(out)
@@ -996,8 +1021,12 @@ func replaceLatestFolderWindow(existing []Message, folderID string, incoming []M
 		}
 	}
 
+	fullByID := make(map[string]Message)
 	kept := make([]Message, 0, len(existing))
 	for _, m := range existing {
+		if m.BodyFullLoaded {
+			fullByID[m.ID] = m
+		}
 		if !slices.Contains(m.FolderIDs, folderID) {
 			kept = append(kept, m)
 			continue
@@ -1013,7 +1042,14 @@ func replaceLatestFolderWindow(existing []Message, folderID string, incoming []M
 			kept = append(kept, m)
 		}
 	}
-	return mergeFolderMessages(kept, incoming)
+	resolvedIncoming := make([]Message, len(incoming))
+	for i, m := range incoming {
+		if prev, ok := fullByID[m.ID]; ok {
+			m = preserveFullBody(prev, m)
+		}
+		resolvedIncoming[i] = m
+	}
+	return mergeFolderMessages(kept, resolvedIncoming)
 }
 
 func mergeMessages(existing, incoming []Message) []Message {
@@ -1388,12 +1424,179 @@ func (e *Engine) SaveDraft(ctx context.Context, req SendRequest) (*Message, erro
 	return msg, nil
 }
 
+// EnsureFullMessage 在邮件列表同步阶段被 512 KiB 截断时，按 UID 拉取远端完整正文（含高清内嵌图与全部附件元数据），
+// 持久化更新缓存并标记 BodyFullLoaded=true，后续打开直接命中本地完整缓存。
+func (e *Engine) EnsureFullMessage(ctx context.Context, accountID, messageID string) (*Message, bool, error) {
+	if accountID == "" || messageID == "" {
+		return nil, false, nil
+	}
+	e.mu.Lock()
+	var target *Message
+	for i := range e.messages[accountID] {
+		if e.messages[accountID][i].ID == messageID {
+			cp := e.messages[accountID][i]
+			target = &cp
+			break
+		}
+	}
+	if target == nil || !target.NeedsFullBody() {
+		e.mu.Unlock()
+		return target, false, nil
+	}
+	if e.fullBodyInFlight[messageID] {
+		e.mu.Unlock()
+		return target, false, nil
+	}
+	e.fullBodyInFlight[messageID] = true
+	e.mu.Unlock()
+
+	defer func() {
+		e.mu.Lock()
+		delete(e.fullBodyInFlight, messageID)
+		e.mu.Unlock()
+	}()
+
+	prov, _, err := e.providerFor(accountID)
+	if err != nil {
+		return target, false, err
+	}
+	fetcher, ok := prov.(interface {
+		FetchMessageBody(context.Context, string) (ParsedBody, error)
+	})
+	if !ok {
+		return target, false, nil
+	}
+
+	parsed, err := fetcher.FetchMessageBody(ctx, target.RemoteID)
+	if err != nil {
+		return target, false, err
+	}
+
+	updatedMsg := *target
+	if parsed.Text != "" {
+		updatedMsg.BodyText = parsed.Text
+	}
+	if parsed.HTML != "" {
+		updatedMsg.BodyHTML = parsed.HTML
+		updatedMsg.BodyHTMLRef = ""
+		updatedMsg.BodyHTMLBytes = len(parsed.HTML)
+	}
+	if len(parsed.Attachments) > 0 {
+		updatedMsg.Attachments = parsed.Attachments
+		updatedMsg.HasAttach = true
+	}
+	updatedMsg.Snippet = BuildSnippet(updatedMsg.Snippet, updatedMsg.BodyText, updatedMsg.BodyHTML)
+	updatedMsg.BodyTruncated = false
+	updatedMsg.BodyFullLoaded = true
+
+	tmp := []Message{updatedMsg}
+	e.externalizeMessages(tmp)
+	updatedMsg = tmp[0]
+
+	var (
+		foldersSnap []Folder
+		msgsSnap    []Message
+		found       bool
+	)
+	e.mu.Lock()
+	for i := range e.messages[accountID] {
+		if e.messages[accountID][i].ID == messageID {
+			// 保留并发期间可能更新的已读/星标/文件夹状态
+			cur := e.messages[accountID][i]
+			updatedMsg.Unread = cur.Unread
+			updatedMsg.Starred = cur.Starred
+			updatedMsg.Archived = cur.Archived
+			updatedMsg.Deleted = cur.Deleted
+			updatedMsg.FolderIDs = cur.FolderIDs
+			e.messages[accountID][i] = updatedMsg
+			found = true
+			break
+		}
+	}
+	if found {
+		foldersSnap = append([]Folder(nil), e.folders[accountID]...)
+		msgsSnap = append([]Message(nil), e.messages[accountID]...)
+	}
+	e.mu.Unlock()
+
+	if found && e.store != nil {
+		_ = e.store.SaveJSONCompact(cachePath(accountID), cachedAccountData{
+			Folders:  foldersSnap,
+			Messages: msgsSnap,
+			SyncedAt: time.Now(),
+		})
+	}
+	return &updatedMsg, found, nil
+}
+
 func (e *Engine) DownloadAttachment(ctx context.Context, accountID, remoteID, attachmentID string) ([]byte, error) {
 	prov, _, err := e.providerFor(accountID)
 	if err != nil {
 		return nil, err
 	}
 	return prov.DownloadAttachment(ctx, remoteID, attachmentID)
+}
+
+// MarkSpam 将指定邮件标为垃圾邮件并同步更新本地缓存（移入垃圾邮件目录并标记已读）。
+func (e *Engine) MarkSpam(ctx context.Context, msg Message) (string, error) {
+	prov, _, err := e.providerFor(msg.AccountID)
+	if err != nil {
+		return "", err
+	}
+	var targetBox string
+	if sp, ok := prov.(interface {
+		MarkSpam(context.Context, string) (string, error)
+	}); ok {
+		targetBox, err = sp.MarkSpam(ctx, msg.RemoteID)
+		if err != nil {
+			return "", err
+		}
+	} else {
+		if err := prov.Trash(ctx, msg.RemoteID); err != nil {
+			return "", err
+		}
+	}
+	e.updateCachedMessage(msg.AccountID, msg.RemoteID, func(m *Message) bool {
+		m.Unread = false
+		m.FolderRole = RoleSpam
+		if targetBox != "" {
+			m.FolderIDs = []string{targetBox}
+		}
+		return true
+	})
+	return targetBox, nil
+}
+
+// MarkPromotion 将指定邮件标为推广邮件并同步更新本地缓存（移入推广/广告目录或归档移出收件箱）。
+func (e *Engine) MarkPromotion(ctx context.Context, msg Message) (string, error) {
+	prov, _, err := e.providerFor(msg.AccountID)
+	if err != nil {
+		return "", err
+	}
+	var targetBox string
+	if pp, ok := prov.(interface {
+		MarkPromotion(context.Context, string) (string, error)
+	}); ok {
+		targetBox, err = pp.MarkPromotion(ctx, msg.RemoteID)
+		if err != nil {
+			return "", err
+		}
+	} else {
+		if err := prov.Archive(ctx, msg.RemoteID); err != nil {
+			return "", err
+		}
+	}
+	e.updateCachedMessage(msg.AccountID, msg.RemoteID, func(m *Message) bool {
+		m.Unread = false
+		if targetBox != "" {
+			m.FolderIDs = []string{targetBox}
+			m.FolderRole = RoleCustom
+		} else {
+			m.Archived = true
+		}
+		return true
+	})
+	return targetBox, nil
 }
 
 // PermanentDeleteMessage 直接在云端永久清除指定邮件（IMAP EXPUNGE）并从本地缓存移除。

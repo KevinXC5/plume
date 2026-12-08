@@ -570,12 +570,52 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 			})
 		})
 
-		// 6. 演示视觉头图（若存在）
+		// 6. 附件卡片区（紧邻收件人详情卡片下方，附带常见文件类型图标，点击一键下载并打开）
+		if len(email.Attachments) > 0 {
+			myui.Column().Style(s.Width(s.Fill), s.Gap(7)).Children(func() {
+				myui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Wrap(true)).Children(func() {
+					for _, att := range email.Attachments {
+						att := att
+						tip := att.Filename
+						if att.Size > 0 {
+							tip += " (" + mail.FormatByteSize(att.Size) + ")"
+						}
+						myui.Row().Style(
+							styleSecondaryBtn,
+							s.Padding(8, 12),
+							s.Radius(10),
+							s.Gap(9),
+							s.MaxWidth(260),
+							s.Align(s.Center),
+						).Tooltip(tip).OnClick(func() {
+							m.DownloadAndOpenAttachment(email, att)
+						}).Children(func() {
+							renderAttachmentTypeIcon(att.Filename, att.ContentType)
+							myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+								myui.Text(att.Filename).Style(
+									s.FontSize(12),
+									s.FontWeight(s.Medium),
+									s.TextColor(colTextPrimary),
+									s.SingleLine(true),
+								)
+								myui.Text(mail.FormatByteSize(att.Size)).Style(
+									s.FontSize(11),
+									s.TextColor(colTextMuted),
+									s.SingleLine(true),
+								)
+							})
+						})
+					}
+				})
+			})
+		}
+
+		// 7. 演示视觉头图（若存在）
 		if email.Hero != nil {
 			renderHeroBanner(email.Hero)
 		}
 
-		// 7. 邮件正文：真实 HTML 邮件优先在单例原生 WKWebView 中安全渲染，可随时切纯净纯文本
+		// 8. 邮件正文：真实 HTML 邮件优先在单例原生 WKWebView 中安全渲染，可随时切纯净纯文本
 		useHTML := myui.NewMemo(func() bool {
 			return email.HasHTML() && m.htmlView != nil && !m.preferPlainText.Get()
 		})
@@ -598,38 +638,6 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 		}, func() {
 			renderPlainTextBody(email.BodyText)
 		})
-
-		// 8. 附件卡片区（点击一键下载并支持直接打开）
-		if len(email.Attachments) > 0 {
-			myui.Column().Style(s.Width(s.Fill), s.Gap(8), s.Padding(6, 0, 0, 0)).Children(func() {
-				myui.Text("附件").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colTextMuted))
-				myui.Row().Style(s.Width(s.Fill), s.Gap(10), s.Wrap(true)).Children(func() {
-					for _, att := range email.Attachments {
-						att := att
-						myui.Row().Style(
-							styleSecondaryBtn,
-							s.Padding(10, 14),
-							s.Radius(10),
-							s.Gap(10),
-							s.Align(s.Center),
-						).OnClick(func() {
-							m.DownloadAndOpenAttachment(email, att)
-						}).Children(func() {
-							myui.Row().Style(
-								s.Width(32), s.Height(32), s.Radius(8),
-								centerBoth, s.Background(colSubtleBg),
-							).Children(func() {
-								myui.Icon(icoDownload).Style(s.Width(15), s.Height(15), s.TextColor(colTextSecondary))
-							})
-							myui.Column().Style(s.Gap(2)).Children(func() {
-								myui.Text(att.Filename).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
-								myui.Text(mail.FormatByteSize(att.Size)).Style(s.FontSize(11), s.TextColor(colTextMuted))
-							})
-						})
-					}
-				})
-			})
-		}
 	})
 }
 
@@ -658,7 +666,7 @@ func renderMetaRow(label, value string) {
 	})
 }
 
-const maxVisibleMetaContacts = 6
+const metaContactsScrollMaxHeight float32 = 108
 
 func renderMetaContactRow(m *MailModel, label string, addrs []string) {
 	valid := make([]string, 0, len(addrs))
@@ -671,9 +679,6 @@ func renderMetaContactRow(m *MailModel, label string, addrs []string) {
 		return
 	}
 
-	needCollapse := len(valid) > maxVisibleMetaContacts
-	expanded := myui.NewSignal(false)
-
 	renderChip := func(raw string) {
 		rawName := extractDisplayName(raw)
 		emailAddr := strings.TrimSpace(extractEmailAddr(raw))
@@ -682,8 +687,10 @@ func renderMetaContactRow(m *MailModel, label string, addrs []string) {
 			tip = raw
 		}
 		myui.Row().Style(
-			s.Padding(2, 8),
+			s.Padding(2, 7),
 			s.Radius(6),
+			s.Align(s.Center),
+			s.Gap(2),
 			s.Cursor(s.CursorPointer),
 			s.Background(colCardBg),
 			s.BorderWidth(1),
@@ -697,7 +704,27 @@ func renderMetaContactRow(m *MailModel, label string, addrs []string) {
 			myui.Text(func() string {
 				name, _ := m.ResolveContactDisplay(rawName, raw)
 				return name
-			}).Style(s.FontSize(12.5), s.TextColor(colTextPrimary))
+			}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+			if emailAddr != "" {
+				showEmail := myui.NewMemo(func() bool {
+					name, resolvedEmail := m.ResolveContactDisplay(rawName, raw)
+					addr := resolvedEmail
+					if addr == "" {
+						addr = emailAddr
+					}
+					return addr != "" && !strings.EqualFold(strings.TrimSpace(name), strings.TrimSpace(addr))
+				})
+				myui.Show(showEmail, func() {
+					myui.Text(func() string {
+						_, resolvedEmail := m.ResolveContactDisplay(rawName, raw)
+						addr := resolvedEmail
+						if addr == "" {
+							addr = emailAddr
+						}
+						return "<" + addr + ">"
+					}).Style(s.FontSize(11.5), s.TextColor(colTextMuted))
+				})
+			}
 		})
 	}
 
@@ -709,43 +736,16 @@ func renderMetaContactRow(m *MailModel, label string, addrs []string) {
 			s.FontSize(12),
 			s.TextColor(colTextMuted),
 		)
-		myui.Row().Style(s.Grow(1), s.MinWidth(0), s.Wrap(true), s.Gap(6), s.Align(s.Center)).Children(func() {
-			firstCount := len(valid)
-			if needCollapse {
-				firstCount = maxVisibleMetaContacts
-			}
-			for _, raw := range valid[:firstCount] {
-				renderChip(raw)
-			}
-			if needCollapse {
-				rest := valid[firstCount:]
-				myui.Show(expanded, func() {
-					for _, raw := range rest {
-						renderChip(raw)
-					}
-				})
-				moreCount := len(rest)
-				myui.Row().Style(
-					s.Padding(2, 8),
-					s.Radius(6),
-					s.Cursor(s.CursorPointer),
-					s.Background(colSubtleBg),
-					s.BorderWidth(1),
-					s.BorderColor(colBorder),
-					s.Hover(s.Background(colNavHover), s.BorderColor(colBorderStrong)),
-					s.Pressed(s.Scale(0.97)),
-					myui.Animate(trTactile),
-				).OnClick(func() {
-					expanded.Set(!expanded.Peek())
-				}).Children(func() {
-					myui.Text(func() string {
-						if expanded.Get() {
-							return "收起"
-						}
-						return "查看更多 (+" + strconv.Itoa(moreCount) + ")"
-					}).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
-				})
-			}
+		myui.ScrollView().Style(
+			s.Grow(1),
+			s.MinWidth(0),
+			s.MaxHeight(metaContactsScrollMaxHeight),
+		).Children(func() {
+			myui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(5), s.Align(s.Center)).Children(func() {
+				for _, raw := range valid {
+					renderChip(raw)
+				}
+			})
 		})
 	})
 }

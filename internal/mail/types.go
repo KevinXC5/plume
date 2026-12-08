@@ -115,11 +115,13 @@ type Message struct {
 	Cc          []string     `json:"cc,omitempty"`
 	Subject     string       `json:"subject"`
 	Snippet     string       `json:"snippet"`
-	BodyText      string       `json:"bodyText"`
-	BodyHTML      string       `json:"bodyHtml,omitempty"`
-	BodyHTMLRef   string       `json:"bodyHtmlRef,omitempty"`   // 大于 24KB 的 HTML 外置缓存相对路径，阅读时按需懒加载
-	BodyHTMLBytes int          `json:"bodyHtmlBytes,omitempty"` // 外置 HTML 的原始字节数，供存储统计精确估算
-	Date          time.Time    `json:"date"`
+	BodyText       string       `json:"bodyText"`
+	BodyHTML       string       `json:"bodyHtml,omitempty"`
+	BodyHTMLRef    string       `json:"bodyHtmlRef,omitempty"`    // 大于 24KB 的 HTML 外置缓存相对路径，阅读时按需懒加载
+	BodyHTMLBytes  int          `json:"bodyHtmlBytes,omitempty"`  // 外置 HTML 的原始字节数，供存储统计精确估算
+	BodyTruncated  bool         `json:"bodyTruncated,omitempty"`  // 列表同步时被 512 KiB 部分抓取截断，阅读时需按需补拉完整正文
+	BodyFullLoaded bool         `json:"bodyFullLoaded,omitempty"` // 已完整拉取过远端正文，后续同步保留完整正文不回退截断
+	Date           time.Time    `json:"date"`
 	Unread      bool         `json:"unread"`
 	Starred     bool         `json:"starred"`
 	Archived    bool         `json:"archived"`
@@ -140,6 +142,18 @@ type Message struct {
 // HasHTML 返回该邮件是否包含可渲染的 HTML 正文（含内联或外置按需加载正文）。
 func (m Message) HasHTML() bool {
 	return m.BodyHTML != "" || m.BodyHTMLRef != ""
+}
+
+// NeedsFullBody 判断该邮件在打开阅读时是否需要按 UID 补拉完整远端正文（用于修复 512 KiB 截断导致的大图/内联图残缺）。
+func (m Message) NeedsFullBody() bool {
+	if m.Provider == ProviderDemo || m.RemoteID == "" || m.BodyFullLoaded {
+		return false
+	}
+	if m.BodyTruncated {
+		return true
+	}
+	// 兼容旧版缓存：旧版 512 KiB 截断未记录标记，接近 512 KiB 门槛的大正文打开时自动补拉一次
+	return m.BodyHTMLBytes >= 420*1024 || len(m.BodyHTML) >= 420*1024
 }
 
 // SyncOptions 控制同步范围与分页。

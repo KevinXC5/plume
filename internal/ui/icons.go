@@ -2,6 +2,8 @@ package ui
 
 import (
 	"embed"
+	"path/filepath"
+	"strings"
 
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
@@ -142,6 +144,7 @@ var (
 	icoMore        = lucideSVG(`<circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="5" cy="12" r="1.2" fill="currentColor" stroke="none"/>`)
 	icoLayers      = lucideSVG(`<path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/>`)
 	icoPaperclip   = lucideSVG(`<path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>`)
+	icoArrowLeft   = lucideSVG(`<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>`)
 	icoArrowRight  = lucideSVG(`<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>`)
 	icoClose       = lucideSVG(`<path d="M18 6 6 18"/><path d="m6 6 12 12"/>`)
 	icoCheck       = lucideSVG(`<path d="M20 6 9 17l-5-5"/>`)
@@ -165,4 +168,71 @@ var (
 	icoTag          = lucideSVG(`<path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".5" fill="currentColor"/>`)
 	icoBug          = lucideSVG(`<path d="m8 2 1.88 1.88"/><path d="M14.12 3.88 16 2"/><path d="M9 7.13v-1a3.003 3.003 0 1 1 6 0v1"/><path d="M12 20c-3.3 0-6-2.7-6-6v-3a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v3c0 3.3-2.7 6-6 6"/><path d="M12 20v-9"/><path d="M6.53 9C4.6 8.8 3 7.1 3 5"/><path d="M6 13H2"/><path d="M3 21c0-2.1 1.7-3.9 3.8-4"/><path d="M20.97 5c0 2.1-1.6 3.8-3.5 4"/><path d="M22 13h-4"/><path d="M17.2 17c2.1.1 3.8 1.9 3.8 4"/>`)
 	icoFolderOpen   = lucideSVG(`<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>`)
+	icoBell         = lucideSVG(`<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>`)
+	icoFileSheet    = lucideSVG(`<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M8 13h2"/><path d="M14 13h2"/><path d="M8 17h2"/><path d="M14 17h2"/>`)
+	icoFileDoc      = lucideSVG(`<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/>`)
+	icoFileImage    = lucideSVG(`<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>`)
+	icoFileArchive  = lucideSVG(`<path d="M16 22h2a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v18"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><circle cx="10" cy="20" r="2"/><path d="M10 7V6"/><path d="M10 12v-1"/><path d="M10 18v-2"/>`)
+	icoFileVideo    = lucideSVG(`<path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/><rect x="2" y="6" width="14" height="12" rx="2"/>`)
+	icoFileAudio    = lucideSVG(`<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>`)
 )
+
+// attachmentBadgeSpec 描述不同常见附件格式的视觉图标与色标。
+type attachmentBadgeSpec struct {
+	bgHex string
+	icon  *myui.SVG
+	tag   string // 简短文字徽标（如 PDF / PPT / XLS / DOC），空则仅渲染图标
+}
+
+func attachmentBadgeFor(filename, contentType string) attachmentBadgeSpec {
+	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(strings.TrimSpace(filename)), "."))
+	ct := strings.ToLower(strings.TrimSpace(contentType))
+
+	switch {
+	case ext == "xls" || ext == "xlsx" || ext == "xlsm" || ext == "csv" || strings.Contains(ct, "spreadsheet") || strings.Contains(ct, "excel"):
+		return attachmentBadgeSpec{bgHex: "#16A34A", icon: icoFileSheet, tag: "XLS"}
+	case ext == "doc" || ext == "docx" || ext == "rtf" || strings.Contains(ct, "wordprocessing") || strings.Contains(ct, "msword"):
+		return attachmentBadgeSpec{bgHex: "#2563EB", icon: icoFileDoc, tag: "DOC"}
+	case ext == "ppt" || ext == "pptx" || ext == "key" || strings.Contains(ct, "presentation") || strings.Contains(ct, "powerpoint"):
+		return attachmentBadgeSpec{bgHex: "#EA580C", icon: icoLayers, tag: "PPT"}
+	case ext == "pdf" || ct == "application/pdf":
+		return attachmentBadgeSpec{bgHex: "#DC2626", icon: icoFileDoc, tag: "PDF"}
+	case ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "gif" || ext == "webp" || ext == "svg" || ext == "bmp" || ext == "heic" || strings.HasPrefix(ct, "image/"):
+		return attachmentBadgeSpec{bgHex: "#0891B2", icon: icoFileImage}
+	case ext == "zip" || ext == "rar" || ext == "7z" || ext == "tar" || ext == "gz" || ext == "tgz" || ext == "bz2" || ext == "xz" || strings.Contains(ct, "zip") || strings.Contains(ct, "compressed"):
+		return attachmentBadgeSpec{bgHex: "#7C3AED", icon: icoFileArchive}
+	case ext == "mp4" || ext == "mov" || ext == "mkv" || ext == "avi" || ext == "webm" || strings.HasPrefix(ct, "video/"):
+		return attachmentBadgeSpec{bgHex: "#4F46E5", icon: icoFileVideo}
+	case ext == "mp3" || ext == "wav" || ext == "m4a" || ext == "flac" || ext == "aac" || strings.HasPrefix(ct, "audio/"):
+		return attachmentBadgeSpec{bgHex: "#DB2777", icon: icoFileAudio}
+	case ext == "go" || ext == "py" || ext == "js" || ext == "ts" || ext == "json" || ext == "yaml" || ext == "yml" || ext == "xml" || ext == "html" || ext == "css" || ext == "md" || ext == "txt" || ext == "log" || strings.HasPrefix(ct, "text/"):
+		return attachmentBadgeSpec{bgHex: "#475569", icon: icoFileDoc}
+	default:
+		return attachmentBadgeSpec{bgHex: "#64748B", icon: icoPaperclip}
+	}
+}
+
+// renderAttachmentTypeIcon 渲染带常见文件格式识别色与图标的附件角标（Excel/Word/PPT/PDF/图片/压缩包/音视频等）。
+func renderAttachmentTypeIcon(filename, contentType string) {
+	spec := attachmentBadgeFor(filename, contentType)
+	myui.Column().Style(
+		s.Width(32),
+		s.Height(32),
+		s.Radius(8),
+		s.NoShrink(true),
+		centerBoth,
+		s.Background(s.Hex(spec.bgHex)),
+		s.Gap(1),
+	).Children(func() {
+		if spec.tag != "" {
+			myui.Text(spec.tag).Style(
+				s.FontSize(9.5),
+				s.FontWeight(s.Bold),
+				s.TextColor(s.Hex("#FFFFFF")),
+				s.SingleLine(true),
+			)
+		} else {
+			myui.Icon(spec.icon).Style(s.Width(16), s.Height(16), s.TextColor(s.Hex("#FFFFFF")))
+		}
+	})
+}

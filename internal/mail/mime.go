@@ -136,6 +136,7 @@ func ParseMIMEBody(raw []byte) ParsedBody {
 	if res.HTML != "" && len(res.InlineData) > 0 {
 		for cid, uri := range res.InlineData {
 			res.HTML = strings.ReplaceAll(res.HTML, "cid:"+cid, uri)
+			res.HTML = strings.ReplaceAll(res.HTML, "CID:"+cid, uri)
 		}
 	}
 	if res.Text == "" && res.HTML != "" {
@@ -191,7 +192,7 @@ func walkMIMEEntity(e *message.Entity, out *ParsedBody, partIdx int) {
 		if att.Filename == "" {
 			att.Filename = "附件-" + att.ID
 		}
-		if att.Inline && strings.HasPrefix(ct, "image/") && len(data) <= 4<<20 {
+		if att.Inline && strings.HasPrefix(ct, "image/") && len(data) <= 12<<20 {
 			out.InlineData[cid] = fmt.Sprintf("data:%s;base64,%s", ct, base64.StdEncoding.EncodeToString(data))
 		} else {
 			out.Attachments = append(out.Attachments, att)
@@ -199,7 +200,7 @@ func walkMIMEEntity(e *message.Entity, out *ParsedBody, partIdx int) {
 		return
 	}
 
-	if cid != "" && strings.HasPrefix(ct, "image/") && len(data) <= 4<<20 {
+	if cid != "" && strings.HasPrefix(ct, "image/") && len(data) <= 12<<20 {
 		out.InlineData[cid] = fmt.Sprintf("data:%s;base64,%s", ct, base64.StdEncoding.EncodeToString(data))
 		return
 	}

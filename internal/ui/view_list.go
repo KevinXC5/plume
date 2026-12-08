@@ -256,6 +256,70 @@ func renderEmailListPane(m *MailModel) {
 			})
 		})
 
+		// 多选批量操作条（仅在 Cmd/Shift 多选 2 封及以上时展开）
+		hasMultiSel := myui.NewMemo(func() bool {
+			return len(m.selectedIDs.Get()) > 1
+		})
+		myui.Show(hasMultiSel, func() {
+			myui.Row().Style(
+				s.Width(s.Fill),
+				s.Padding(0, 14, 8, 14),
+			).Children(func() {
+				myui.Row().Style(
+					s.Width(s.Fill),
+					s.Height(34),
+					s.Padding(0, 10),
+					s.Radius(9),
+					s.Background(colAccentSoft),
+					s.BorderWidth(1),
+					s.BorderColor(colSelBorder),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Gap(6),
+				).Children(func() {
+					myui.Text(func() string {
+						return "已选 " + strconv.Itoa(len(m.selectedIDs.Get())) + " 封"
+					}).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary), s.NoShrink(true))
+
+					myui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+						renderMultiSelIconBtn := func(icon *myui.SVG, tip string, danger bool, onClick func()) {
+							icColor := colTextSecondary
+							hoverBg := colNavHover
+							if danger {
+								icColor = colAccentRed
+								hoverBg = colDangerSoft
+							}
+							myui.Row().Style(
+								s.Width(26), s.Height(26), s.Radius(6), centerBoth,
+								s.Cursor(s.CursorPointer),
+								s.Hover(s.Background(hoverBg)),
+								s.Pressed(s.Scale(0.94)),
+								myui.Animate(trTactile),
+							).Tooltip(tip).OnClick(onClick).Children(func() {
+								myui.Icon(icon).Style(s.Width(13.5), s.Height(13.5), s.TextColor(icColor))
+							})
+						}
+						renderMultiSelIconBtn(icoCheckDouble, "标为已读", false, func() {
+							m.SetMessagesRead(m.SelectedBatchMessages(), true)
+						})
+						renderMultiSelIconBtn(icoArchive, "归档所选", false, func() {
+							if batch := m.SelectedBatchMessages(); len(batch) > 0 {
+								m.ArchiveMessages(batch[0])
+							}
+						})
+						renderMultiSelIconBtn(icoTrash, "移至废纸篓", true, func() {
+							if batch := m.SelectedBatchMessages(); len(batch) > 0 {
+								m.DeleteMessages(batch[0])
+							}
+						})
+						renderMultiSelIconBtn(icoClose, "取消多选", false, func() {
+							m.ClearMultiSelection()
+						})
+					})
+				})
+			})
+		})
+
 		// 监听列表滚动到底部附近，自动续载更早的历史邮件（零轮询，仅在滚近底部且有更多历史时异步触发）
 		myui.Effect(func() {
 			maxY := m.listScroll.MaxY()
@@ -391,7 +455,17 @@ func renderEmailRow(m *MailModel, item *myui.Store[mail.Message]) {
 	hasAttach := snap.HasAttach
 	timeShort, _, _ := mail.FormatMessageTimes(snap.Date)
 
-	isSelected := myui.NewMemo(func() bool { return m.selectedID.Get() == id })
+	isSelected := myui.NewMemo(func() bool {
+		sel := m.selectedIDs.Get()
+		if len(sel) > 0 {
+			return sel[id]
+		}
+		return m.selectedID.Get() == id
+	})
+	isMultiChecked := myui.NewMemo(func() bool {
+		sel := m.selectedIDs.Get()
+		return len(sel) > 1 && sel[id]
+	})
 	isUnread := item.Select(func(e *mail.Message) bool { return e.Unread })
 	isStarred := item.Select(func(e *mail.Message) bool { return e.Starred })
 	hasAcctBadge := myui.NewMemo(func() bool {
@@ -433,12 +507,30 @@ func renderEmailRow(m *MailModel, item *myui.Store[mail.Message]) {
 		s.Hover(s.Background(colRowHover)),
 		s.Pressed(s.Scale(0.99)),
 		myui.Animate(trRow),
-	).OnClick(func() {
-		m.SelectMessage(id)
-	}).OnPointer(func(ev myui.PointerEvent) {
-		handleMailContextMenuPointer(m.contextMenu, ev, item.Peek())
+	).OnPointer(func(ev myui.PointerEvent) {
+		if isContextMenuTrigger(ev) {
+			sel := m.selectedIDs.Peek()
+			targetCount := 1
+			if len(sel) > 1 && sel[id] {
+				targetCount = len(sel)
+			} else {
+				m.ClearMultiSelection()
+			}
+			handleMailContextMenuPointer(m.contextMenu, ev, item.Peek(), targetCount)
+			return
+		}
+		if ev.Kind == myui.PointerPress && ev.Button == 0 {
+			switch {
+			case ev.Mods&myui.Shift != 0:
+				m.SelectMessageRange(id, ev.Mods&myui.Cmd != 0)
+			case ev.Mods&myui.Cmd != 0:
+				m.ToggleSelectMessage(id)
+			default:
+				m.SelectMessage(id)
+			}
+		}
 	}).Children(func() {
-		// 32px 低饱和莫兰迪磨砂圆形头像
+		// 32px 低饱和莫兰迪磨砂圆形头像（多选态自动切换为高对比勾选圆章）
 		myui.Row().Style(
 			s.Width(32),
 			s.Height(32),
@@ -446,18 +538,32 @@ func renderEmailRow(m *MailModel, item *myui.Store[mail.Message]) {
 			s.NoShrink(true),
 			s.Margin(2, 0, 0, 0),
 			centerBoth,
-			s.Background(avBg),
+			s.Background(func() s.Color {
+				if isMultiChecked.Get() {
+					return colArcPrimaryBg
+				}
+				return avBg
+			}),
 			s.BorderWidth(1),
-			s.BorderColor(avBorder),
+			s.BorderColor(func() s.Color {
+				if isMultiChecked.Get() {
+					return colArcPrimaryBorder
+				}
+				return avBorder
+			}),
 		).Children(func() {
-			myui.Text(func() string {
-				name, _ := m.ResolveContactDisplay(sender, fromEmail)
-				return contactAvatarInitial(name, avatarText)
-			}).Style(
-				s.FontSize(13),
-				s.FontWeight(s.Semibold),
-				s.TextColor(avFg),
-			)
+			myui.Show(isMultiChecked, func() {
+				myui.Icon(icoCheck).Style(s.Width(15), s.Height(15), s.TextColor(colArcPrimaryFg))
+			}, func() {
+				myui.Text(func() string {
+					name, _ := m.ResolveContactDisplay(sender, fromEmail)
+					return contactAvatarInitial(name, avatarText)
+				}).Style(
+					s.FontSize(13),
+					s.FontWeight(s.Semibold),
+					s.TextColor(avFg),
+				)
+			})
 		})
 
 		myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {

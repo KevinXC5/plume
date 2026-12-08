@@ -35,13 +35,15 @@ func BuildAppView(m *MailModel) func() {
 
 		// HTML 邮件内容按需刷新至单例原生 WebView（仅在选中邮件、外观、远程图片策略或纯文本偏好变化时触发一次）
 		type htmlRenderKey struct {
-			id       string
-			dark     bool
-			plain    bool
-			blockImg bool
-			hasHTML  bool
-			ref      string
-			len      int
+			id         string
+			dark       bool
+			plain      bool
+			blockImg   bool
+			hasHTML    bool
+			ref        string
+			len        int
+			bytes      int
+			fullLoaded bool
 		}
 		myui.Watch(func() htmlRenderKey {
 			cur := m.selectedMessage.Get()
@@ -53,13 +55,15 @@ func BuildAppView(m *MailModel) func() {
 				}
 			}
 			return htmlRenderKey{
-				id:       cur.ID,
-				dark:     m.darkMode.Get(),
-				plain:    m.preferPlainText.Get(),
-				blockImg: m.blockRemoteImages.Get(),
-				hasHTML:  cur.HasHTML(),
-				ref:      cur.BodyHTMLRef,
-				len:      len(cur.BodyHTML),
+				id:         cur.ID,
+				dark:       m.darkMode.Get(),
+				plain:      m.preferPlainText.Get(),
+				blockImg:   m.blockRemoteImages.Get(),
+				hasHTML:    cur.HasHTML(),
+				ref:        cur.BodyHTMLRef,
+				len:        len(cur.BodyHTML),
+				bytes:      cur.BodyHTMLBytes,
+				fullLoaded: cur.BodyFullLoaded,
 			}
 		}, func(next, prev htmlRenderKey) {
 			if next == prev || m.onLoadHTML == nil {
@@ -89,7 +93,16 @@ func BuildAppView(m *MailModel) func() {
 			m.RefreshInbox()
 		})
 		myui.Shortcut(myui.Cmd, myui.KeyComma, func() {
-			m.settingsOpen.Set(!m.settingsOpen.Peek())
+			if m.settingsOpen.Peek() {
+				m.CloseSettings()
+			} else {
+				m.settingsOpen.Set(true)
+			}
+		})
+		myui.Shortcut(0, myui.KeyEscape, func() {
+			if len(m.selectedIDs.Peek()) > 0 {
+				m.ClearMultiSelection()
+			}
 		})
 
 		myui.Themed(func() *myui.Theme {

@@ -22,9 +22,10 @@ import (
 )
 
 const (
-	imapConnIdleTTL    = 3 * time.Minute
-	imapConnNoopAfter  = 20 * time.Second
-	imapFolderCacheTTL = 30 * time.Second
+	imapConnIdleTTL          = 3 * time.Minute
+	imapConnNoopAfter        = 20 * time.Second
+	imapFolderCacheTTL       = 30 * time.Second
+	imapSyncPartialBodyBytes = 512 * 1024
 )
 
 // IMAPProvider 实现纯 Go 零 CGO 的通用 IMAP4 + SMTP 邮箱接入（带多 IP Happy Eyeballs 代理拨号
@@ -343,16 +344,17 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 		}
 
 		// 列表同步每封仅抓取前 512 KiB（足够覆盖绝大多数邮件头、纯文本与 HTML 正文），
-		// 避免 1 封含超大附件的邮件阻塞 iCloud/Gmail 等整箱同步；大附件点击下载时再按需完整拉取。
+		// 避免 1 封含超大附件的邮件阻塞 iCloud/Gmail 等整箱同步；超出 512 KiB 的邮件在打开阅读时按需完整拉取。
 		bodySection := &imap.FetchItemBodySection{
 			Peek:    true,
-			Partial: &imap.SectionPartial{Offset: 0, Size: 512 * 1024},
+			Partial: &imap.SectionPartial{Offset: 0, Size: imapSyncPartialBodyBytes},
 		}
 		fetchOpts := &imap.FetchOptions{
 			UID:          true,
 			Flags:        true,
 			Envelope:     true,
 			InternalDate: true,
+			RFC822Size:   true,
 			BodySection:  []*imap.FetchItemBodySection{bodySection},
 		}
 		folderRole := roleForIMAPMailbox(targetBox, folders)
@@ -572,9 +574,12 @@ func (p *IMAPProvider) convertIMAPMessage(buf *imapclient.FetchMessageBuffer, se
 	}
 
 	var parsed ParsedBody
-	if raw := buf.FindBodySection(sec); len(raw) > 0 {
+	raw := buf.FindBodySection(sec)
+	if len(raw) > 0 {
 		parsed = ParseMIMEBody(raw)
 	}
+	bodyTruncated := len(raw) >= imapSyncPartialBodyBytes || (buf.RFC822Size > 0 && int64(len(raw)) < buf.RFC822Size)
+	bodyFullLoaded := !bodyTruncated && len(raw) > 0
 
 	unread := !slices.Contains(buf.Flags, imap.FlagSeen)
 	starred := slices.Contains(buf.Flags, imap.FlagFlagged) || role == RoleStarred
@@ -597,6 +602,8 @@ func (p *IMAPProvider) convertIMAPMessage(buf *imapclient.FetchMessageBuffer, se
 		Snippet:         BuildSnippet("", parsed.Text, parsed.HTML),
 		BodyText:        parsed.Text,
 		BodyHTML:        parsed.HTML,
+		BodyTruncated:   bodyTruncated,
+		BodyFullLoaded:  bodyFullLoaded,
 		Date:            dt,
 		Unread:          unread,
 		Starred:         starred,
@@ -932,6 +939,96 @@ func (p *IMAPProvider) PermanentDelete(ctx context.Context, remoteID string) err
 	})
 }
 
+// MarkSpam 将邮件标为垃圾邮件：自动定位云端垃圾箱（Spam/Junk/垃圾邮件）并移动，同时标为已读。
+func (p *IMAPProvider) MarkSpam(ctx context.Context, remoteID string) (string, error) {
+	box, uid, err := splitRemoteID(remoteID)
+	if err != nil {
+		return "", err
+	}
+	var targetBox string
+	err = p.withPooledClient(ctx, func(c *imapclient.Client) error {
+		spamBox, _ := p.resolveRoleBoxLocked(c, RoleSpam)
+		targetBox = spamBox
+		if _, err := c.Select(box, nil).Wait(); err != nil {
+			return err
+		}
+		var uidSet imap.UIDSet
+		uidSet.AddNum(uid)
+		_ = c.Store(uidSet, &imap.StoreFlags{
+			Op:     imap.StoreFlagsAdd,
+			Silent: true,
+			Flags:  []imap.Flag{imap.FlagSeen},
+		}, nil).Close()
+		if spamBox != "" && !strings.EqualFold(box, spamBox) {
+			return p.moveUIDLocked(c, uidSet, spamBox)
+		}
+		return nil
+	})
+	return targetBox, err
+}
+
+// MarkPromotion 将邮件标为推广邮件：优先移入邮箱已有的「广告邮件 / 推广 / 订阅邮件」目录；
+// 若服务器未提供专门的推广目录，则自动归档移出收件箱并标为已读。
+func (p *IMAPProvider) MarkPromotion(ctx context.Context, remoteID string) (string, error) {
+	box, uid, err := splitRemoteID(remoteID)
+	if err != nil {
+		return "", err
+	}
+	var targetBox string
+	err = p.withPooledClient(ctx, func(c *imapclient.Client) error {
+		folders, _ := p.listFoldersLocked(c, false)
+		promoBox := findPromotionMailbox(folders)
+		targetBox = promoBox
+		if _, err := c.Select(box, nil).Wait(); err != nil {
+			return err
+		}
+		var uidSet imap.UIDSet
+		uidSet.AddNum(uid)
+		_ = c.Store(uidSet, &imap.StoreFlags{
+			Op:     imap.StoreFlagsAdd,
+			Silent: true,
+			Flags:  []imap.Flag{imap.FlagSeen},
+		}, nil).Close()
+		if promoBox != "" && !strings.EqualFold(box, promoBox) {
+			return p.moveUIDLocked(c, uidSet, promoBox)
+		}
+		// 无专门推广目录时回退归档逻辑：Gmail 移出 INBOX，其他邮局移至归档目录
+		if p.account.Provider == ProviderGmail {
+			if strings.EqualFold(box, "INBOX") || roleForIMAPName(box) != RoleArchive {
+				if err := c.Store(uidSet, &imap.StoreFlags{
+					Op:     imap.StoreFlagsAdd,
+					Silent: true,
+					Flags:  []imap.Flag{imap.FlagDeleted},
+				}, nil).Close(); err != nil {
+					return err
+				}
+				return p.expungeUIDLocked(c, uidSet)
+			}
+			return nil
+		}
+		if archiveBox, _ := p.resolveRoleBoxLocked(c, RoleArchive); archiveBox != "" && !strings.EqualFold(archiveBox, box) {
+			targetBox = archiveBox
+			return p.moveUIDLocked(c, uidSet, archiveBox)
+		}
+		return nil
+	})
+	return targetBox, err
+}
+
+func findPromotionMailbox(folders []Folder) string {
+	keywords := []string{"广告邮件", "推广邮件", "推广", "促销", "promotions", "promotion", "订阅邮件", "广告", "ads", "newsletter"}
+	for _, kw := range keywords {
+		for _, f := range folders {
+			lowID := strings.ToLower(f.ID)
+			lowName := strings.ToLower(f.Name)
+			if strings.Contains(lowID, kw) || strings.Contains(lowName, kw) {
+				return f.ID
+			}
+		}
+	}
+	return ""
+}
+
 func (p *IMAPProvider) Untrash(ctx context.Context, remoteID string) error {
 	box, uid, err := splitRemoteID(remoteID)
 	if err != nil {
@@ -1078,6 +1175,34 @@ func (p *IMAPProvider) SaveDraft(_ context.Context, req SendRequest) (*Message, 
 		AvatarColorHex:  "#64748B",
 	}
 	return msg, nil
+}
+
+// FetchMessageBody 按 UID 拉取单封邮件的完整 RFC 2822 正文（不截断），用于还原 512 KiB 以上的高清内嵌图与长正文。
+func (p *IMAPProvider) FetchMessageBody(ctx context.Context, remoteID string) (ParsedBody, error) {
+	box, uid, err := splitRemoteID(remoteID)
+	if err != nil {
+		return ParsedBody{}, err
+	}
+	var parsed ParsedBody
+	err = p.withPooledClient(ctx, func(c *imapclient.Client) error {
+		if _, err := c.Select(box, &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
+			return err
+		}
+		var uidSet imap.UIDSet
+		uidSet.AddNum(uid)
+		sec := &imap.FetchItemBodySection{Peek: true}
+		items, err := c.Fetch(uidSet, &imap.FetchOptions{BodySection: []*imap.FetchItemBodySection{sec}}).Collect()
+		if err != nil || len(items) == 0 {
+			return fmt.Errorf("拉取完整邮件正文失败: %w", err)
+		}
+		raw := items[0].FindBodySection(sec)
+		if len(raw) == 0 {
+			return errors.New("邮件正文为空")
+		}
+		parsed = ParseMIMEBody(raw)
+		return nil
+	})
+	return parsed, err
 }
 
 func (p *IMAPProvider) DownloadAttachment(ctx context.Context, remoteID, attachmentID string) ([]byte, error) {

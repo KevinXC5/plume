@@ -55,6 +55,11 @@ type Prefs struct {
 	WindowHasPos        bool            `json:"windowHasPos,omitempty"`
 	WindowMaximized     bool            `json:"windowMaximized,omitempty"`
 	UpdatePolicy        string          `json:"updatePolicy,omitempty"` // "auto_download" | "check_only" | "manual"
+	NotifyEnabled       bool            `json:"notifyEnabled"`
+	NotifySystem        bool            `json:"notifySystem"`
+	NotifyInAppPopup    bool            `json:"notifyInAppPopup"`
+	NotifyPreview       bool            `json:"notifyPreview"`
+	NotifySound         bool            `json:"notifySound"`
 }
 
 // OAuthClientFile 兼容 Plume 扁平格式与 Google Cloud Console 导出的 installed JSON。
@@ -253,6 +258,11 @@ func (s *Store) LoadPrefs() Prefs {
 		AILanguage:          "auto",
 		AIStyle:             "concise",
 		AIAutoSummary:       false,
+		NotifyEnabled:       true,
+		NotifySystem:        true,
+		NotifyInAppPopup:    true,
+		NotifyPreview:       true,
+		NotifySound:         true,
 	}
 	_ = s.LoadJSON("prefs.json", &p)
 	if p.ThemeMode != "light" && p.ThemeMode != "dark" && p.ThemeMode != "system" {

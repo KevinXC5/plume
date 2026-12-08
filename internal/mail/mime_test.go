@@ -42,3 +42,57 @@ func TestPresetsAndHTMLSanitize(t *testing.T) {
 		t.Fatalf("unexpected plain text: %q", plain)
 	}
 }
+
+func TestNeedsFullBodyPreserveAndPromotionBox(t *testing.T) {
+	// 1. 截断标记触发按需完整拉取；已完整拉取后不再重复触发
+	truncated := Message{
+		ID:            "acct:INBOX:1",
+		RemoteID:      "INBOX\x001",
+		Provider:      ProviderIMAP,
+		BodyTruncated: true,
+	}
+	if !truncated.NeedsFullBody() {
+		t.Fatal("BodyTruncated=true 应触发 NeedsFullBody")
+	}
+
+	// 2. 兼容老缓存（未写标记但 HTML 体积接近 512 KiB）
+	legacy := Message{
+		ID:            "acct:INBOX:2",
+		RemoteID:      "INBOX\x002",
+		Provider:      ProviderIMAP,
+		BodyHTMLBytes: 503505,
+	}
+	if !legacy.NeedsFullBody() {
+		t.Fatal("旧版接近 512 KiB 的缓存邮件应自动触发 NeedsFullBody")
+	}
+
+	// 3. 完整拉取后再次同步收到截断版时，必须保留本地完整正文
+	fullPrev := Message{
+		ID:             "acct:INBOX:1",
+		RemoteID:       "INBOX\x001",
+		BodyHTMLRef:    "bodies/full.html",
+		BodyHTMLBytes:  2 << 20,
+		BodyFullLoaded: true,
+	}
+	incomingTrunc := Message{
+		ID:            "acct:INBOX:1",
+		RemoteID:      "INBOX\x001",
+		BodyHTMLRef:   "bodies/trunc.html",
+		BodyHTMLBytes: 500 * 1024,
+		BodyTruncated: true,
+		Unread:        false,
+	}
+	merged := mergeFolderMessages([]Message{fullPrev}, []Message{incomingTrunc})
+	if len(merged) != 1 || !merged[0].BodyFullLoaded || merged[0].BodyTruncated || merged[0].BodyHTMLBytes != 2<<20 {
+		t.Fatalf("合并同步后意外丢弃了已完整拉取的正文: %+v", merged)
+	}
+
+	// 4. 推广邮件目录自动识别
+	promo := findPromotionMailbox([]Folder{
+		{ID: "INBOX", Name: "收件箱"},
+		{ID: "广告邮件", Name: "广告邮件"},
+	})
+	if promo != "广告邮件" {
+		t.Fatalf("应识别到 广告邮件 目录，实际=%q", promo)
+	}
+}

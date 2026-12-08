@@ -21,6 +21,7 @@ import (
 	"github.com/egoist/mygo/ui/markdown"
 
 	"github.com/KevinXC5/plume/internal/ai"
+	"github.com/KevinXC5/plume/internal/applog"
 	"github.com/KevinXC5/plume/internal/mail"
 	"github.com/KevinXC5/plume/internal/store"
 	"github.com/KevinXC5/plume/internal/updater"
@@ -73,6 +74,8 @@ type MailModel struct {
 	activeFolderTxt *myui.Signal[string]
 	searchQuery     *myui.Signal[string]
 	selectedID        *myui.Signal[string]
+	selectedIDs       *myui.Signal[map[string]bool]
+	selectionAnchorID string
 	readerScroll      *myui.ScrollState
 	listScroll        *myui.ScrollState
 	folderLoadingMore *myui.Signal[bool]
@@ -217,12 +220,23 @@ type MailModel struct {
 	imapAdvancedOpen   *myui.Signal[bool]
 	imapBusy           *myui.Signal[bool]
 	imapTesting        *myui.Signal[bool]
+	imapPendingHint    *myui.Signal[string]
 	imapError          *myui.Signal[string]
 	imapSuccess        *myui.Signal[string]
 
 	// 设置与关于/在线更新弹窗（左右分栏）
 	settingsOpen           *myui.Signal[bool]
 	settingsTab            *myui.Signal[string] // "general" | "reading" | "compose" | "ai" | "accounts" | "storage" | "about"
+	settingsAccountsMode   *myui.Signal[string] // "" 列表 | "add" 页内添加 | "edit" 页内编辑
+	notifyEnabled          *myui.Signal[bool]
+	notifySystem           *myui.Signal[bool]
+	notifyInAppPopup       *myui.Signal[bool]
+	notifyPreview          *myui.Signal[bool]
+	notifySound            *myui.Signal[bool]
+	notifySysSupported     *myui.Signal[bool]
+	notifyTestState        *myui.Signal[ActionBtnState]
+	notifyTestMsg          *myui.Signal[string]
+	notifyTestErr          *myui.Signal[string]
 	updatePolicy           *myui.Signal[string] // "auto_download" | "check_only" | "manual"
 	checkingUpdateSig      *myui.Signal[bool]
 	updateNativeEnabledSig *myui.Signal[bool]
@@ -317,6 +331,11 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 			SignatureEnabled:    false,
 			SignatureText:       "",
 			AIProvider:          "deepseek",
+			NotifyEnabled:       true,
+			NotifySystem:        true,
+			NotifyInAppPopup:    true,
+			NotifyPreview:       true,
+			NotifySound:         true,
 		}
 	}
 
@@ -422,6 +441,8 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		activeFolderTxt:        myui.NewSignal(""),
 		searchQuery:            myui.NewSignal(""),
 		selectedID:             myui.NewSignal(initSelected),
+		selectedIDs:            myui.NewSignalFunc(map[string]bool{}, nil),
+		selectionAnchorID:      initSelected,
 		readerScroll:           myui.NewScrollState(),
 		listScroll:             myui.NewScrollState(),
 		folderLoadingMore:      myui.NewSignal(false),
@@ -545,10 +566,21 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		imapAdvancedOpen:       myui.NewSignal(false),
 		imapBusy:               myui.NewSignal(false),
 		imapTesting:            myui.NewSignal(false),
+		imapPendingHint:        myui.NewSignal(""),
 		imapError:              myui.NewSignal(""),
 		imapSuccess:            myui.NewSignal(""),
 		settingsOpen:           myui.NewSignal(false),
 		settingsTab:            myui.NewSignal("general"),
+		settingsAccountsMode:   myui.NewSignal(""),
+		notifyEnabled:          myui.NewSignal(prefs.NotifyEnabled),
+		notifySystem:           myui.NewSignal(prefs.NotifySystem),
+		notifyInAppPopup:       myui.NewSignal(prefs.NotifyInAppPopup),
+		notifyPreview:          myui.NewSignal(prefs.NotifyPreview),
+		notifySound:            myui.NewSignal(prefs.NotifySound),
+		notifySysSupported:     myui.NewSignal(true),
+		notifyTestState:        myui.NewSignal(ActionIdle),
+		notifyTestMsg:          myui.NewSignal(""),
+		notifyTestErr:          myui.NewSignal(""),
 		updatePolicy:           myui.NewSignal(normalizeUpdatePolicy(prefs.UpdatePolicy)),
 		checkingUpdateSig:      myui.NewSignal(false),
 		updateNativeEnabledSig: myui.NewSignal(false),
@@ -1016,6 +1048,11 @@ func (m *MailModel) SavePrefs() {
 		WindowHasPos:        wHasPos,
 		WindowMaximized:     wMaxed,
 		UpdatePolicy:        normalizeUpdatePolicy(m.updatePolicy.Peek()),
+		NotifyEnabled:       m.notifyEnabled.Peek(),
+		NotifySystem:        m.notifySystem.Peek(),
+		NotifyInAppPopup:    m.notifyInAppPopup.Peek(),
+		NotifyPreview:       m.notifyPreview.Peek(),
+		NotifySound:         m.notifySound.Peek(),
 	})
 }
 
@@ -1102,6 +1139,112 @@ func (m *MailModel) SaveSignature() {
 	m.SavePrefs()
 	m.flashActionState(m.sigSaveState, ActionSuccess, 1600*time.Millisecond)
 	m.Notify("已保存邮件签名")
+}
+
+func (m *MailModel) SetNotifyEnabled(v bool) {
+	m.notifyEnabled.Set(v)
+	m.SavePrefs()
+}
+
+func (m *MailModel) SetNotifySystem(v bool) {
+	m.notifySystem.Set(v)
+	m.SavePrefs()
+}
+
+func (m *MailModel) SetNotifyInAppPopup(v bool) {
+	m.notifyInAppPopup.Set(v)
+	m.SavePrefs()
+}
+
+func (m *MailModel) SetNotifyPreview(v bool) {
+	m.notifyPreview.Set(v)
+	m.SavePrefs()
+}
+
+func (m *MailModel) SetNotifySound(v bool) {
+	m.notifySound.Set(v)
+	m.SavePrefs()
+}
+
+// SendTestNotification 按当前通知配置发送一条测试提醒（支持系统桌面通知与应用内新邮件卡片）。
+func (m *MailModel) SendTestNotification() {
+	m.notifyTestErr.Set("")
+	m.notifyTestMsg.Set("")
+
+	if !m.notifyEnabled.Peek() {
+		m.notifyTestErr.Set("新邮件通知总开关已关闭，请先开启后再测试")
+		m.flashActionState(m.notifyTestState, ActionError, 2000*time.Millisecond)
+		return
+	}
+	useSys := m.notifySystem.Peek()
+	useInApp := m.notifyInAppPopup.Peek()
+	if !useSys && !useInApp {
+		m.notifyTestErr.Set("请至少开启「系统桌面通知」或「应用内新邮件弹窗」中的一项")
+		m.flashActionState(m.notifyTestState, ActionError, 2000*time.Millisecond)
+		return
+	}
+
+	previewOn := m.notifyPreview.Peek()
+	silent := !m.notifySound.Peek()
+	body := "这是一条来自 Plume 的测试通知，用于验证新邮件提醒与通知权限是否正常。"
+	if !previewOn {
+		body = "您收到 1 封新邮件（已开启隐私模式，隐藏正文预览）"
+	}
+
+	if useInApp {
+		demoMsg := mail.Message{
+			ID:        "test-notify-" + strconv.FormatInt(time.Now().UnixNano(), 10),
+			FromName:  "Plume 通知测试",
+			FromEmail: "notify@plume.local",
+			Subject:   "新邮件提醒测试成功",
+			Snippet:   body,
+			Date:      time.Now(),
+		}
+		m.ShowNewMailPopup(mail.NewMailEvent{
+			Account: mail.AccountConfig{
+				Label:    "系统测试",
+				Provider: mail.ProviderIMAP,
+				ColorHex: "#18181B",
+			},
+			Messages: []mail.Message{demoMsg},
+		})
+	}
+
+	if !useSys {
+		m.flashTransientMessage(m.notifyTestMsg, "已弹出应用内测试通知卡片", 3200*time.Millisecond)
+		m.flashActionState(m.notifyTestState, ActionSuccess, 1800*time.Millisecond)
+		return
+	}
+
+	if !m.notifySysSupported.Peek() || m.win == nil {
+		m.notifyTestErr.Set("当前运行环境暂不支持系统原生通知（已仅展示应用内提醒）")
+		m.flashActionState(m.notifyTestState, ActionError, 2400*time.Millisecond)
+		return
+	}
+
+	m.notifyTestState.Set(ActionPending)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		n := mygo.NewNotification(mygo.NotificationOptions{
+			ID:       "plume-test-notify",
+			Title:    "Plume · 测试通知",
+			Subtitle: "新邮件提醒已生效",
+			Body:     body,
+			Silent:   silent,
+			Group:    "plume-test",
+		})
+		err := n.ShowContext(ctx)
+		m.dispatch(func() {
+			if err != nil {
+				m.notifyTestErr.Set("发送系统通知失败：" + err.Error() + "（请在系统「设置 → 通知 → Plume」确认已允许通知）")
+				m.flashActionState(m.notifyTestState, ActionError, 2400*time.Millisecond)
+				return
+			}
+			m.flashTransientMessage(m.notifyTestMsg, "测试通知已发送，请留意系统通知中心与右上角卡片", 3600*time.Millisecond)
+			m.flashActionState(m.notifyTestState, ActionSuccess, 1800*time.Millisecond)
+		})
+	}()
 }
 
 // SetThemeMode 设置外观模式（"system" | "light" | "dark"）并立即应用与持久化。
@@ -1483,7 +1626,10 @@ func (m *MailModel) SelectMessage(id string) {
 		m.htmlBodyHeight.Set(540)
 		m.aiSummaryErr.Set("")
 	}
+	m.ClearMultiSelection()
+	m.selectionAnchorID = id
 	m.selectedID.Set(id)
+	m.ensureFullBodyForID(id)
 
 	if m.markReadOnOpen.Peek() {
 		var target *mail.Message
@@ -1517,6 +1663,195 @@ func (m *MailModel) SelectMessage(id string) {
 	}
 }
 
+// ensureFullBodyForID 在打开被 512 KiB 截断的大体积邮件（如含高清内嵌海报）时，
+// 异步按 UID 补拉完整远端正文并自动触发阅读区重绘，后续直接命中本地完整缓存。
+func (m *MailModel) ensureFullBodyForID(id string) {
+	if m.engine == nil || id == "" || m.isDemoMode.Peek() {
+		return
+	}
+	var target *mail.Message
+	for _, msg := range m.messages.Peek() {
+		if msg.ID == id {
+			cp := msg
+			target = &cp
+			break
+		}
+	}
+	if target == nil || !target.NeedsFullBody() {
+		return
+	}
+	acctID, msgID := target.AccountID, target.ID
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+		defer cancel()
+		_, updated, err := m.engine.EnsureFullMessage(ctx, acctID, msgID)
+		if err != nil {
+			log.Printf("[mail] 按需补拉完整正文失败 (%s): %s", msgID, applog.Sanitize(err.Error()))
+			return
+		}
+		if updated {
+			m.reloadFromEngine()
+		}
+	}()
+}
+
+// ClearMultiSelection 清空多选集合（切换目录/视图或普通单击时调用）。
+func (m *MailModel) ClearMultiSelection() {
+	if len(m.selectedIDs.Peek()) > 0 {
+		m.selectedIDs.Set(map[string]bool{})
+	}
+}
+
+// ToggleSelectMessage 响应 Cmd+点击（Windows 为 Ctrl+点击）执行局部多选切换。
+func (m *MailModel) ToggleSelectMessage(id string) {
+	if id == "" {
+		return
+	}
+	cur := m.selectedIDs.Peek()
+	next := make(map[string]bool, len(cur)+2)
+	for k, v := range cur {
+		if v {
+			next[k] = true
+		}
+	}
+	// 首次进入多选时，将当前已选中的单封邮件一并纳入选集（符合 macOS Mail / Finder 习惯）
+	if len(next) == 0 {
+		if prev := m.selectedID.Peek(); prev != "" && prev != id {
+			next[prev] = true
+		}
+	}
+	if next[id] {
+		delete(next, id)
+	} else {
+		next[id] = true
+		m.selectionAnchorID = id
+		if m.selectedID.Peek() != id {
+			m.readerScroll.ScrollTo(0, 0)
+			m.htmlBodyHeight.Set(540)
+			m.selectedID.Set(id)
+			m.ensureFullBodyForID(id)
+		}
+	}
+	// 仅剩 1 封或 0 封时退出多选栏，保持主选中同步
+	if len(next) <= 1 {
+		var only string
+		for k := range next {
+			only = k
+		}
+		m.selectedIDs.Set(map[string]bool{})
+		if only != "" && m.selectedID.Peek() != only {
+			m.selectedID.Set(only)
+			m.selectionAnchorID = only
+		}
+		return
+	}
+	m.selectedIDs.Set(next)
+	if !next[m.selectedID.Peek()] {
+		for _, item := range m.filteredMessages.Peek() {
+			if next[item.ID] {
+				m.selectedID.Set(item.ID)
+				break
+			}
+		}
+	}
+}
+
+// SelectMessageRange 响应 Shift+点击执行列表顺序区间多选（additive=true 时叠加已有选集）。
+func (m *MailModel) SelectMessageRange(id string, additive bool) {
+	if id == "" {
+		return
+	}
+	list := m.filteredMessages.Peek()
+	if len(list) == 0 {
+		m.SelectMessage(id)
+		return
+	}
+	anchor := m.selectionAnchorID
+	if anchor == "" {
+		anchor = m.selectedID.Peek()
+	}
+	anchorIdx, targetIdx := -1, -1
+	for i, item := range list {
+		if item.ID == anchor {
+			anchorIdx = i
+		}
+		if item.ID == id {
+			targetIdx = i
+		}
+	}
+	if targetIdx < 0 {
+		m.SelectMessage(id)
+		return
+	}
+	if anchorIdx < 0 {
+		m.SelectMessage(id)
+		return
+	}
+	lo, hi := anchorIdx, targetIdx
+	if lo > hi {
+		lo, hi = hi, lo
+	}
+	next := make(map[string]bool, hi-lo+1)
+	if additive {
+		for k, v := range m.selectedIDs.Peek() {
+			if v {
+				next[k] = true
+			}
+		}
+	}
+	for i := lo; i <= hi; i++ {
+		next[list[i].ID] = true
+	}
+	if len(next) <= 1 {
+		m.selectedIDs.Set(map[string]bool{})
+	} else {
+		m.selectedIDs.Set(next)
+	}
+	if m.selectedID.Peek() != id {
+		m.readerScroll.ScrollTo(0, 0)
+		m.htmlBodyHeight.Set(540)
+		m.selectedID.Set(id)
+		m.ensureFullBodyForID(id)
+	}
+}
+
+// TargetMessagesFor 返回当前操作实际作用的目标邮件列表：
+// 若处于多选态且右键/操作命中的是已选邮件之一，则批量作用于全部选中邮件；否则作用于单封邮件。
+func (m *MailModel) TargetMessagesFor(primary mail.Message) []mail.Message {
+	sel := m.selectedIDs.Peek()
+	if len(sel) <= 1 || (primary.ID != "" && !sel[primary.ID]) {
+		if primary.ID == "" {
+			return nil
+		}
+		return []mail.Message{primary}
+	}
+	out := make([]mail.Message, 0, len(sel))
+	for _, msg := range m.filteredMessages.Peek() {
+		if sel[msg.ID] {
+			out = append(out, msg)
+		}
+	}
+	if len(out) == 0 && primary.ID != "" {
+		return []mail.Message{primary}
+	}
+	return out
+}
+
+// SelectedBatchMessages 返回当前多选态下的全部邮件列表（供列表顶部多选工具栏直接触发批量操作）。
+func (m *MailModel) SelectedBatchMessages() []mail.Message {
+	sel := m.selectedIDs.Peek()
+	if len(sel) == 0 {
+		return nil
+	}
+	out := make([]mail.Message, 0, len(sel))
+	for _, msg := range m.filteredMessages.Peek() {
+		if sel[msg.ID] {
+			out = append(out, msg)
+		}
+	}
+	return out
+}
+
 // SelectAdjacentMessage 支持键盘 J/K 快速上下切换邮件。
 func (m *MailModel) SelectAdjacentMessage(delta int) {
 	list := m.filteredMessages.Peek()
@@ -1543,6 +1878,7 @@ func (m *MailModel) SelectAdjacentMessage(delta int) {
 
 // SelectQuickView 点击顶部「快捷视图」：查看全部邮箱汇总，独立于下方具体邮箱文件夹。
 func (m *MailModel) SelectQuickView(v QuickViewID) {
+	m.ClearMultiSelection()
 	m.activeScope.Set(ScopeQuick)
 	m.activeView.Set(v)
 	m.activeAccountID.Set("")
@@ -1553,6 +1889,7 @@ func (m *MailModel) SelectQuickView(v QuickViewID) {
 
 // SelectAccount 切换中栏顶部账号分段过滤器（保持当前快捷视图）。
 func (m *MailModel) SelectAccount(acctID string) {
+	m.ClearMultiSelection()
 	m.activeAccountID.Set(acctID)
 	if acctID == "" && m.activeScope.Peek() == ScopeAccountFolder {
 		m.activeScope.Set(ScopeQuick)
@@ -1564,6 +1901,7 @@ func (m *MailModel) SelectAccount(acctID string) {
 
 // SelectAccountFolder 点击左侧具体某个邮箱下的文件夹：与上方「快捷视图」彻底分开，不联动高亮上方。
 func (m *MailModel) SelectAccountFolder(acctID, folderID, folderName string, _ mail.FolderRole) {
+	m.ClearMultiSelection()
 	m.activeScope.Set(ScopeAccountFolder)
 	m.activeAccountID.Set(acctID)
 	m.activeFolderID.Set(folderID)
@@ -2067,8 +2405,72 @@ func (m *MailModel) cancelPendingIMAPOp() {
 	m.imapTestState.Set(ActionIdle)
 	m.imapSaveState.Set(ActionIdle)
 	m.imapAddState.Set(ActionIdle)
+	m.imapPendingHint.Set("")
 	m.imapError.Set("")
 	m.imapSuccess.Set("")
+}
+
+// startIMAPCountdown 在邮箱验证/保存/测试期间展示实时进度提示与剩余超时倒计时，
+// 仅在本次请求生命周期内运行，完成、超时或用户点击取消后立即停止，空闲零 CPU。
+func (m *MailModel) startIMAPCountdown(seq uint64, ctx context.Context, actionText string, timeout time.Duration) {
+	secs := int((timeout + time.Second - 1) / time.Second)
+	if secs < 1 {
+		secs = 1
+	}
+	m.imapPendingHint.Set(fmt.Sprintf("%s（剩余 %d 秒超时）…", actionText, secs))
+	deadline, hasDeadline := ctx.Deadline()
+	if !hasDeadline {
+		deadline = time.Now().Add(timeout)
+	}
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if !m.isCurrentIMAPOp(seq) {
+					return
+				}
+				rem := time.Until(deadline)
+				if rem <= 0 {
+					return
+				}
+				leftSecs := int((rem + time.Second - 1) / time.Second)
+				if leftSecs < 1 {
+					leftSecs = 1
+				}
+				msg := fmt.Sprintf("%s（剩余 %d 秒超时）…", actionText, leftSecs)
+				m.dispatch(func() {
+					if m.isCurrentIMAPOp(seq) && (m.imapBusy.Peek() || m.imapTesting.Peek()) {
+						m.imapPendingHint.Set(msg)
+					}
+				})
+			}
+		}
+	}()
+}
+
+// CloseSettings 关闭设置弹窗，并复位邮箱账号页内编辑态与在途验证请求。
+func (m *MailModel) CloseSettings() {
+	if m.settingsAccountsMode.Peek() != "" {
+		m.cancelPendingIMAPOp()
+		m.settingsAccountsMode.Set("")
+	}
+	m.settingsOpen.Set(false)
+}
+
+// SelectSettingsTab 切换设置页分类，离开邮箱账号页内表单时自动复位状态。
+func (m *MailModel) SelectSettingsTab(tabID string) {
+	if m.settingsAccountsMode.Peek() != "" {
+		m.cancelPendingIMAPOp()
+		m.settingsAccountsMode.Set("")
+	}
+	m.settingsTab.Set(tabID)
+	if tabID == "storage" {
+		m.RefreshLocalStorageStats()
+	}
 }
 
 // CloseManageAccounts 关闭邮箱管理弹窗并取消任何未完成的验证或保存请求。
@@ -2195,11 +2597,21 @@ func (m *MailModel) SubmitIMAPAccount() {
 		RequireIMAPID: preset.RequireIMAPID,
 	}
 
-	seq, ctx, cancel := m.beginIMAPOp(22 * time.Second)
+	const verifyTimeout = 22 * time.Second
+	seq, ctx, cancel := m.beginIMAPOp(verifyTimeout)
 	m.imapBusy.Set(true)
 	m.imapAddState.Set(ActionPending)
 	m.imapError.Set("")
 	m.imapSuccess.Set("")
+	targetHost := imapHost
+	if targetHost == "" {
+		targetHost = preset.IMAPHost
+	}
+	targetPort := imapPort
+	if targetPort <= 0 {
+		targetPort = preset.IMAPPort
+	}
+	m.startIMAPCountdown(seq, ctx, fmt.Sprintf("正在连接 %s:%d 验证账号", targetHost, targetPort), verifyTimeout)
 
 	go func() {
 		defer cancel()
@@ -2208,17 +2620,19 @@ func (m *MailModel) SubmitIMAPAccount() {
 			return
 		}
 		if err != nil {
+			log.Printf("[mail] 添加账号 %s (%s:%d) 失败: %s", cfg.Email, cfg.IMAPHost, cfg.IMAPPort, applog.Sanitize(err.Error()))
 			m.dispatch(func() {
 				if !m.isCurrentIMAPOp(seq) {
 					return
 				}
 				m.imapBusy.Set(false)
+				m.imapPendingHint.Set("")
 				m.imapError.Set(err.Error())
 				m.flashActionState(m.imapAddState, ActionError, 2400*time.Millisecond)
 			})
 			return
 		}
-		// 验证通过后立刻刷新左侧账号列表并关闭弹窗，避免大收件箱首次同步阻塞用户界面
+		// 验证通过后立刻刷新账号列表并保留当前弹窗，清空输入框方便继续添加其他邮箱
 		m.reloadFromEngine()
 		m.dispatch(func() {
 			if !m.isCurrentIMAPOp(seq) {
@@ -2231,21 +2645,16 @@ func (m *MailModel) SubmitIMAPAccount() {
 			}
 			exp[acct.ID] = true
 			m.expandedAcct.Set(exp)
+			m.imapEmail.Set("")
 			m.imapPassword.Set("")
+			m.imapDisplayName.Set("")
 			m.imapBusy.Set(false)
-			m.imapAddState.Set(ActionSuccess)
+			m.imapPendingHint.Set("")
+			m.imapSuccess.Set("已添加 " + acct.Email + "，正在后台同步，可继续添加其他邮箱")
+			m.flashActionState(m.imapAddState, ActionSuccess, 1800*time.Millisecond)
 			m.syncing.Set(true)
 			m.syncStatus.Set("同步中…")
 			m.Notify("已添加邮箱 " + acct.Email + "，正在后台同步")
-			time.AfterFunc(550*time.Millisecond, func() {
-				m.dispatch(func() {
-					if !m.isCurrentIMAPOp(seq) {
-						return
-					}
-					m.SelectManageAccount(acct.ID)
-					m.manageAccountsOpen.Set(false)
-				})
-			})
 		})
 		syncCtx, syncCancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer syncCancel()
@@ -2299,6 +2708,9 @@ func (m *MailModel) DismissNewMailPopup(seq uint64) {
 // OpenNewMailFromPopup 点击右上角新邮件通知卡片，立即跳转打开该邮件阅读。
 func (m *MailModel) OpenNewMailFromPopup(msg mail.Message) {
 	m.newMailPopup.Set(nil)
+	if strings.HasPrefix(msg.ID, "test-notify-") {
+		return
+	}
 	m.JumpToContactMessage(msg)
 }
 
@@ -2361,11 +2773,13 @@ func (m *MailModel) SaveManagedAccount() {
 		RequireIMAPID: preset.RequireIMAPID,
 	}
 
-	seq, ctx, cancel := m.beginIMAPOp(22 * time.Second)
+	const saveTimeout = 22 * time.Second
+	seq, ctx, cancel := m.beginIMAPOp(saveTimeout)
 	m.imapBusy.Set(true)
 	m.imapSaveState.Set(ActionPending)
 	m.imapError.Set("")
 	m.imapSuccess.Set("")
+	m.startIMAPCountdown(seq, ctx, "正在验证并保存账号配置", saveTimeout)
 
 	go func() {
 		defer cancel()
@@ -2374,11 +2788,13 @@ func (m *MailModel) SaveManagedAccount() {
 			return
 		}
 		if err != nil {
+			log.Printf("[mail] 保存账号 %s 配置失败: %s", cfg.Email, applog.Sanitize(err.Error()))
 			m.dispatch(func() {
 				if !m.isCurrentIMAPOp(seq) {
 					return
 				}
 				m.imapBusy.Set(false)
+				m.imapPendingHint.Set("")
 				m.imapError.Set(err.Error())
 				m.flashActionState(m.imapSaveState, ActionError, 2200*time.Millisecond)
 			})
@@ -2390,6 +2806,7 @@ func (m *MailModel) SaveManagedAccount() {
 				return
 			}
 			m.imapBusy.Set(false)
+			m.imapPendingHint.Set("")
 			m.imapPassword.Set("")
 			if updated.IsDefault {
 				m.composeFromID.Set(updated.ID)
@@ -2425,11 +2842,21 @@ func (m *MailModel) TestManagedAccount() {
 	}
 	newPass := strings.TrimSpace(m.imapPassword.Peek())
 
-	seq, ctx, cancel := m.beginIMAPOp(20 * time.Second)
+	const testTimeout = 20 * time.Second
+	seq, ctx, cancel := m.beginIMAPOp(testTimeout)
 	m.imapTesting.Set(true)
 	m.imapTestState.Set(ActionPending)
 	m.imapError.Set("")
 	m.imapSuccess.Set("")
+	testHost := cfg.IMAPHost
+	if testHost == "" {
+		testHost = preset.IMAPHost
+	}
+	testPort := cfg.IMAPPort
+	if testPort <= 0 {
+		testPort = preset.IMAPPort
+	}
+	m.startIMAPCountdown(seq, ctx, fmt.Sprintf("正在测试连接 %s:%d", testHost, testPort), testTimeout)
 
 	go func() {
 		defer cancel()
@@ -2437,11 +2864,15 @@ func (m *MailModel) TestManagedAccount() {
 		if !m.isCurrentIMAPOp(seq) {
 			return
 		}
+		if err != nil {
+			log.Printf("[mail] 测试账号 %s (%s:%d) 连接失败: %s", cfg.Email, cfg.IMAPHost, cfg.IMAPPort, applog.Sanitize(err.Error()))
+		}
 		m.dispatch(func() {
 			if !m.isCurrentIMAPOp(seq) {
 				return
 			}
 			m.imapTesting.Set(false)
+			m.imapPendingHint.Set("")
 			if err != nil {
 				m.imapError.Set(err.Error())
 				m.flashActionState(m.imapTestState, ActionError, 2400*time.Millisecond)
@@ -2500,6 +2931,10 @@ func (m *MailModel) RemoveAccount(acctID string) {
 		return
 	}
 	m.reloadFromEngine()
+	if m.settingsAccountsMode.Peek() == "edit" {
+		m.cancelPendingIMAPOp()
+		m.settingsAccountsMode.Set("")
+	}
 	// 更新管理弹窗选中态
 	if accts := m.engine.Accounts(); len(accts) > 0 {
 		m.SelectManageAccount(accts[0].ID)
@@ -3654,43 +4089,320 @@ func (m *MailModel) CopyToClipboard(text, label string) {
 	m.Notify("已复制" + label)
 }
 
-// ToggleReadByID 切换指定邮件的已读/未读状态并双向同步云端（供右键菜单使用）。
+// ToggleReadByID 切换指定邮件（或多选邮件）的已读/未读状态并双向同步云端。
 func (m *MailModel) ToggleReadByID(msg mail.Message) {
-	nextUnread := !msg.Unread
-	m.mutateMessage(msg.ID, func(e *mail.Message) {
-		e.Unread = nextUnread
-	})
-	if m.engine != nil && msg.Provider != mail.ProviderDemo {
-		go func(acctID, remoteID string, read bool) {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			_ = m.engine.SetRead(ctx, acctID, remoteID, read)
-		}(msg.AccountID, msg.RemoteID, !nextUnread)
+	targets := m.TargetMessagesFor(msg)
+	if len(targets) == 0 {
+		return
 	}
-	if nextUnread {
-		m.Notify("已标记为未读")
-	} else {
+	nextUnread := !msg.Unread
+	m.SetMessagesRead(targets, !nextUnread)
+}
+
+// SetMessagesRead 批量设置邮件已读或未读状态并异步同步云端。
+func (m *MailModel) SetMessagesRead(targets []mail.Message, read bool) {
+	if len(targets) == 0 {
+		return
+	}
+	idSet := make(map[string]bool, len(targets))
+	for _, t := range targets {
+		idSet[t.ID] = true
+	}
+	cur := m.messages.Peek()
+	next := make([]mail.Message, len(cur))
+	copy(next, cur)
+	for i := range next {
+		if idSet[next[i].ID] {
+			next[i].Unread = !read
+		}
+	}
+	m.messages.Set(next)
+	if m.engine != nil {
+		cpTargets := append([]mail.Message(nil), targets...)
+		go func() {
+			for _, t := range cpTargets {
+				if t.Provider == mail.ProviderDemo {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				_ = m.engine.SetRead(ctx, t.AccountID, t.RemoteID, read)
+				cancel()
+			}
+		}()
+	}
+	if len(targets) > 1 {
+		if read {
+			m.Notify(fmt.Sprintf("已将 %d 封邮件标记为已读", len(targets)))
+		} else {
+			m.Notify(fmt.Sprintf("已将 %d 封邮件标记为未读", len(targets)))
+		}
+		return
+	}
+	if read {
 		m.Notify("已标记为已读")
+	} else {
+		m.Notify("已标记为未读")
 	}
 }
 
-// ToggleStarByID 切换指定邮件的红旗/星标状态并双向同步云端（供右键菜单使用）。
+// ToggleStarByID 切换指定邮件（或多选邮件）的红旗/星标状态并双向同步云端。
 func (m *MailModel) ToggleStarByID(msg mail.Message) {
+	targets := m.TargetMessagesFor(msg)
+	if len(targets) == 0 {
+		return
+	}
 	nextStar := !msg.Starred
-	m.mutateMessage(msg.ID, func(e *mail.Message) {
-		e.Starred = nextStar
-	})
-	if m.engine != nil && msg.Provider != mail.ProviderDemo {
-		go func(acctID, remoteID string, starred bool) {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			_ = m.engine.SetStarred(ctx, acctID, remoteID, starred)
-		}(msg.AccountID, msg.RemoteID, nextStar)
+	idSet := make(map[string]bool, len(targets))
+	for _, t := range targets {
+		idSet[t.ID] = true
+	}
+	cur := m.messages.Peek()
+	next := make([]mail.Message, len(cur))
+	copy(next, cur)
+	for i := range next {
+		if idSet[next[i].ID] {
+			next[i].Starred = nextStar
+		}
+	}
+	m.messages.Set(next)
+	if m.engine != nil {
+		cpTargets := append([]mail.Message(nil), targets...)
+		go func() {
+			for _, t := range cpTargets {
+				if t.Provider == mail.ProviderDemo {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				_ = m.engine.SetStarred(ctx, t.AccountID, t.RemoteID, nextStar)
+				cancel()
+			}
+		}()
+	}
+	if len(targets) > 1 {
+		if nextStar {
+			m.Notify(fmt.Sprintf("已为 %d 封邮件添加红旗标记", len(targets)))
+		} else {
+			m.Notify(fmt.Sprintf("已取消 %d 封邮件的红旗标记", len(targets)))
+		}
+		return
 	}
 	if nextStar {
 		m.Notify("已添加红旗标记")
 	} else {
 		m.Notify("已取消红旗标记")
+	}
+}
+
+// ArchiveMessages 归档单封或当前多选的全部邮件。
+func (m *MailModel) ArchiveMessages(primary mail.Message) {
+	targets := m.TargetMessagesFor(primary)
+	if len(targets) <= 1 {
+		if primary.ID != "" {
+			m.ArchiveMessage(primary.ID)
+		}
+		return
+	}
+	idSet := make(map[string]bool, len(targets))
+	for _, t := range targets {
+		idSet[t.ID] = true
+	}
+	cur := m.messages.Peek()
+	next := make([]mail.Message, len(cur))
+	copy(next, cur)
+	for i := range next {
+		if idSet[next[i].ID] {
+			next[i].Archived = true
+		}
+	}
+	m.messages.Set(next)
+	m.ClearMultiSelection()
+	m.ensureSelectionVisible()
+	if m.engine != nil {
+		cpTargets := append([]mail.Message(nil), targets...)
+		go func() {
+			for _, t := range cpTargets {
+				if t.Provider == mail.ProviderDemo {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				_ = m.engine.Archive(ctx, t.AccountID, t.RemoteID)
+				cancel()
+			}
+		}()
+	}
+	m.Notify(fmt.Sprintf("已归档 %d 封邮件", len(targets)))
+}
+
+// DeleteMessages 将单封或当前多选的全部邮件移至废纸篓。
+func (m *MailModel) DeleteMessages(primary mail.Message) {
+	targets := m.TargetMessagesFor(primary)
+	if len(targets) <= 1 {
+		if primary.ID != "" {
+			m.DeleteMessage(primary.ID)
+		}
+		return
+	}
+	idSet := make(map[string]bool, len(targets))
+	for _, t := range targets {
+		idSet[t.ID] = true
+	}
+	cur := m.messages.Peek()
+	next := make([]mail.Message, len(cur))
+	copy(next, cur)
+	for i := range next {
+		if idSet[next[i].ID] {
+			next[i].Deleted = true
+		}
+	}
+	m.messages.Set(next)
+	m.ClearMultiSelection()
+	m.ensureSelectionVisible()
+	if m.engine != nil {
+		cpTargets := append([]mail.Message(nil), targets...)
+		go func() {
+			for _, t := range cpTargets {
+				if t.Provider == mail.ProviderDemo {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				_ = m.engine.Trash(ctx, t.AccountID, t.RemoteID)
+				cancel()
+			}
+		}()
+	}
+	m.Notify(fmt.Sprintf("已将 %d 封邮件移至废纸篓", len(targets)))
+}
+
+// PermanentDeleteMessages 彻底永久删除单封或当前多选的全部邮件（立即从本地移除并同步云端 EXPUNGE）。
+func (m *MailModel) PermanentDeleteMessages(primary mail.Message) {
+	targets := m.TargetMessagesFor(primary)
+	if len(targets) == 0 {
+		return
+	}
+	idSet := make(map[string]bool, len(targets))
+	for _, t := range targets {
+		idSet[t.ID] = true
+	}
+	cur := m.messages.Peek()
+	kept := make([]mail.Message, 0, len(cur))
+	for _, item := range cur {
+		if !idSet[item.ID] {
+			kept = append(kept, item)
+		}
+	}
+	m.messages.Set(kept)
+	m.ClearMultiSelection()
+	m.ensureSelectionVisible()
+	if m.engine != nil {
+		cpTargets := append([]mail.Message(nil), targets...)
+		go func() {
+			for _, t := range cpTargets {
+				if t.Provider == mail.ProviderDemo {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				if err := m.engine.PermanentDeleteMessage(ctx, t); err != nil {
+					log.Printf("[mail] 彻底删除邮件失败 (%s): %s", t.ID, applog.Sanitize(err.Error()))
+				}
+				cancel()
+			}
+		}()
+	}
+	if len(targets) > 1 {
+		m.Notify(fmt.Sprintf("已彻底删除 %d 封邮件", len(targets)))
+	} else {
+		m.Notify("已彻底删除该邮件")
+	}
+}
+
+// MarkMessagesSpam 将单封或当前多选邮件标为「垃圾邮件」并移入垃圾箱。
+func (m *MailModel) MarkMessagesSpam(primary mail.Message) {
+	targets := m.TargetMessagesFor(primary)
+	if len(targets) == 0 {
+		return
+	}
+	idSet := make(map[string]bool, len(targets))
+	for _, t := range targets {
+		idSet[t.ID] = true
+	}
+	cur := m.messages.Peek()
+	next := make([]mail.Message, len(cur))
+	copy(next, cur)
+	for i := range next {
+		if idSet[next[i].ID] {
+			next[i].Unread = false
+			next[i].FolderRole = mail.RoleSpam
+			next[i].Archived = false
+		}
+	}
+	m.messages.Set(next)
+	m.ClearMultiSelection()
+	m.ensureSelectionVisible()
+	if m.engine != nil {
+		cpTargets := append([]mail.Message(nil), targets...)
+		go func() {
+			for _, t := range cpTargets {
+				if t.Provider == mail.ProviderDemo {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				if _, err := m.engine.MarkSpam(ctx, t); err != nil {
+					log.Printf("[mail] 标为垃圾邮件失败 (%s): %s", t.ID, applog.Sanitize(err.Error()))
+				}
+				cancel()
+			}
+			m.reloadFromEngine()
+		}()
+	}
+	if len(targets) > 1 {
+		m.Notify(fmt.Sprintf("已将 %d 封邮件标为垃圾邮件", len(targets)))
+	} else {
+		m.Notify("已标为垃圾邮件")
+	}
+}
+
+// MarkMessagesPromotion 将单封或当前多选邮件标为「推广邮件」并移出收件箱（有广告/推广目录则移入，否则归档）。
+func (m *MailModel) MarkMessagesPromotion(primary mail.Message) {
+	targets := m.TargetMessagesFor(primary)
+	if len(targets) == 0 {
+		return
+	}
+	idSet := make(map[string]bool, len(targets))
+	for _, t := range targets {
+		idSet[t.ID] = true
+	}
+	cur := m.messages.Peek()
+	next := make([]mail.Message, len(cur))
+	copy(next, cur)
+	for i := range next {
+		if idSet[next[i].ID] {
+			next[i].Unread = false
+			next[i].Archived = true
+		}
+	}
+	m.messages.Set(next)
+	m.ClearMultiSelection()
+	m.ensureSelectionVisible()
+	if m.engine != nil {
+		cpTargets := append([]mail.Message(nil), targets...)
+		go func() {
+			for _, t := range cpTargets {
+				if t.Provider == mail.ProviderDemo {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				if _, err := m.engine.MarkPromotion(ctx, t); err != nil {
+					log.Printf("[mail] 标为推广邮件失败 (%s): %s", t.ID, applog.Sanitize(err.Error()))
+				}
+				cancel()
+			}
+			m.reloadFromEngine()
+		}()
+	}
+	if len(targets) > 1 {
+		m.Notify(fmt.Sprintf("已将 %d 封邮件标为推广邮件", len(targets)))
+	} else {
+		m.Notify("已标为推广邮件")
 	}
 }
 

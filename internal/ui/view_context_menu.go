@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"strconv"
+
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 
@@ -9,7 +11,8 @@ import (
 
 const (
 	mailContextMenuWidth     float32 = 216
-	mailContextMenuEstHeight float32 = 382 // 12(padding) + 11*30(items) + 3*9(dividers) + 13*1(gaps)
+	mailContextSubmenuWidth  float32 = 164
+	mailContextMenuEstHeight float32 = 456 // 含多选标题、标为不重要、彻底删除等项
 	mailContextMenuEdgePad   float32 = 8
 )
 
@@ -68,12 +71,13 @@ var (
 	)
 )
 
-// MailContextMenuState 描述邮件列表右键菜单的开关状态、窗口坐标与目标邮件快照。
+// MailContextMenuState 描述邮件列表右键菜单的开关状态、窗口坐标、目标邮件快照与多选数量。
 type MailContextMenuState struct {
-	Open bool
-	X    float32
-	Y    float32
-	Msg  mail.Message
+	Open        bool
+	X           float32
+	Y           float32
+	Msg         mail.Message
+	TargetCount int
 }
 
 // newMailContextMenuState 创建右键菜单状态信号。
@@ -83,6 +87,7 @@ func newMailContextMenuState() *myui.Signal[MailContextMenuState] {
 		return a.Open == b.Open &&
 			a.X == b.X &&
 			a.Y == b.Y &&
+			a.TargetCount == b.TargetCount &&
 			a.Msg.ID == b.Msg.ID &&
 			a.Msg.Unread == b.Msg.Unread &&
 			a.Msg.Starred == b.Msg.Starred &&
@@ -93,34 +98,48 @@ func newMailContextMenuState() *myui.Signal[MailContextMenuState] {
 
 // MailContextMenuActions 定义右键菜单各操作项的业务回调。
 type MailContextMenuActions struct {
-	OnReply          func(msg mail.Message)
-	OnReplyAll       func(msg mail.Message)
-	OnForward        func(msg mail.Message)
-	OnToggleRead     func(msg mail.Message)
-	OnToggleStar     func(msg mail.Message)
-	OnAISummary      func(msg mail.Message)
-	OnContactHistory func(msg mail.Message)
-	OnCopySubject    func(msg mail.Message)
-	OnCopySender     func(msg mail.Message)
-	OnArchive        func(msg mail.Message)
-	OnTrash          func(msg mail.Message)
+	OnReply           func(msg mail.Message)
+	OnReplyAll        func(msg mail.Message)
+	OnForward         func(msg mail.Message)
+	OnToggleRead      func(msg mail.Message)
+	OnToggleStar      func(msg mail.Message)
+	OnAISummary       func(msg mail.Message)
+	OnContactHistory  func(msg mail.Message)
+	OnCopySubject     func(msg mail.Message)
+	OnCopySender      func(msg mail.Message)
+	OnArchive         func(msg mail.Message)
+	OnMarkPromotion   func(msg mail.Message)
+	OnMarkSpam        func(msg mail.Message)
+	OnTrash           func(msg mail.Message)
+	OnPermanentDelete func(msg mail.Message)
 }
 
 // isContextMenuTrigger 判断指针按下事件是否为右键点击或 macOS Control+左键点击。
+// 注意 Windows 下 Cmd==Ctrl 用于局部多选，不能把 Ctrl+左键误判为右键菜单。
 func isContextMenuTrigger(ev myui.PointerEvent) bool {
-	return ev.Kind == myui.PointerPress && (ev.Button == 1 || (ev.Button == 0 && ev.Mods&myui.Ctrl != 0))
+	if ev.Kind != myui.PointerPress {
+		return false
+	}
+	if ev.Button == 1 {
+		return true
+	}
+	return myui.Cmd != myui.Ctrl && ev.Button == 0 && ev.Mods&myui.Ctrl != 0
 }
 
 // handleMailContextMenuPointer 供邮件列表行在 OnPointer 中直接调用，命中右键时打开菜单并记录窗口坐标。
-func handleMailContextMenuPointer(state *myui.Signal[MailContextMenuState], ev myui.PointerEvent, msg mail.Message) bool {
+func handleMailContextMenuPointer(state *myui.Signal[MailContextMenuState], ev myui.PointerEvent, msg mail.Message, targetCount int) bool {
 	if state == nil || !isContextMenuTrigger(ev) {
 		return false
 	}
+	if targetCount < 1 {
+		targetCount = 1
+	}
 	state.Set(MailContextMenuState{
-		Open: true,
-		X:    ev.Window.X,
-		Y:    ev.Window.Y,
-		Msg:  msg,
+		Open:        true,
+		X:           ev.Window.X,
+		Y:           ev.Window.Y,
+		Msg:         msg,
+		TargetCount: targetCount,
 	})
 	return true
 }
@@ -198,6 +217,42 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 		isStarred := myui.NewMemo(func() bool {
 			return state.Get().Msg.Starred
 		})
+		targetCount := myui.NewMemo(func() int {
+			return state.Get().TargetCount
+		})
+		unimportantSubOpen := myui.NewSignal(false)
+		closeSubmenu := func() {
+			if unimportantSubOpen.Peek() {
+				unimportantSubOpen.Set(false)
+			}
+		}
+		submenuPos := myui.NewMemo(func() myui.Point {
+			p := menuPos.Get()
+			sz := winSize.Get()
+			// 默认在主菜单右侧弹出二级菜单，靠近窗口右缘时自动翻转到左侧
+			subX := p.X + mailContextMenuWidth - 4
+			if sz.Width > 0 && subX+mailContextSubmenuWidth+mailContextMenuEdgePad > sz.Width {
+				if flipped := p.X - mailContextSubmenuWidth + 4; flipped >= mailContextMenuEdgePad {
+					subX = flipped
+				} else {
+					subX = sz.Width - mailContextSubmenuWidth - mailContextMenuEdgePad
+				}
+			}
+			// 对齐主菜单中的「标为不重要」行位置
+			rowOffset := float32(342)
+			if targetCount.Get() > 1 {
+				rowOffset += 28
+			}
+			subY := p.Y + rowOffset
+			const subH float32 = 76
+			if sz.Height > 0 && subY+subH+mailContextMenuEdgePad > sz.Height {
+				subY = sz.Height - subH - mailContextMenuEdgePad
+			}
+			if subY < mailContextMenuEdgePad {
+				subY = mailContextMenuEdgePad
+			}
+			return myui.Point{X: subX, Y: subY}
+		})
 
 		myui.Overlay(func() {
 			// 全屏透明点击遮罩：点击菜单外任意位置（左键或右键）立即关闭并阻止误触底层元素。
@@ -224,14 +279,29 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 				).
 				OverlayShortcut(0, myui.KeyEscape, closeMenu).
 				Children(func() {
+					// 多选模式下在顶部展示选中数量提示
+					myui.Show(func() bool { return targetCount.Get() > 1 }, func() {
+						myui.Row().Style(
+							s.Width(s.Fill),
+							s.Padding(4, 9, 5, 9),
+							s.Align(s.Center),
+							s.Justify(s.SpaceBetween),
+						).Children(func() {
+							myui.Text(func() string {
+								return "已选 " + strconv.Itoa(targetCount.Get()) + " 封邮件"
+							}).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(colTextSecondary))
+						})
+						renderMailContextMenuDivider()
+					})
+
 					// 组 1：回复、回复全部、转发
-					renderMailContextMenuItem(icoReply, colTextSecondary, "回复", false, func() {
+					renderMailContextMenuItem(icoReply, colTextSecondary, "回复", false, closeSubmenu, func() {
 						invoke(actions.OnReply)
 					})
-					renderMailContextMenuItem(icoReplyAll, colTextSecondary, "回复全部", false, func() {
+					renderMailContextMenuItem(icoReplyAll, colTextSecondary, "回复全部", false, closeSubmenu, func() {
 						invoke(actions.OnReplyAll)
 					})
-					renderMailContextMenuItem(icoForward, colTextSecondary, "转发", false, func() {
+					renderMailContextMenuItem(icoForward, colTextSecondary, "转发", false, closeSubmenu, func() {
 						invoke(actions.OnForward)
 					})
 
@@ -252,6 +322,7 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 							}
 							return "标记为未读"
 						},
+						closeSubmenu,
 						func() {
 							invoke(actions.OnToggleRead)
 						},
@@ -275,98 +346,180 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 							}
 							return "添加红旗"
 						},
+						closeSubmenu,
 						func() {
 							invoke(actions.OnToggleStar)
 						},
 					)
-					renderMailContextMenuItem(icoSparkles, colAccentIndigo, "AI 智能摘要", false, func() {
+					renderMailContextMenuItem(icoSparkles, colAccentIndigo, "AI 智能摘要", false, closeSubmenu, func() {
 						invoke(actions.OnAISummary)
 					})
 
 					renderMailContextMenuDivider()
 
 					// 组 3：往来邮件、复制主题、复制发件人邮箱
-					renderMailContextMenuItem(icoLayers, colTextSecondary, "查看往来邮件", false, func() {
+					renderMailContextMenuItem(icoLayers, colTextSecondary, "查看往来邮件", false, closeSubmenu, func() {
 						invoke(actions.OnContactHistory)
 					})
-					renderMailContextMenuItem(icoCtxCopy, colTextSecondary, "复制邮件主题", false, func() {
+					renderMailContextMenuItem(icoCtxCopy, colTextSecondary, "复制邮件主题", false, closeSubmenu, func() {
 						invoke(actions.OnCopySubject)
 					})
-					renderMailContextMenuItem(icoCtxAtSign, colTextSecondary, "复制发件人邮箱", false, func() {
+					renderMailContextMenuItem(icoCtxAtSign, colTextSecondary, "复制发件人邮箱", false, closeSubmenu, func() {
 						invoke(actions.OnCopySender)
 					})
 
 					renderMailContextMenuDivider()
 
-					// 组 4：归档、移至废纸篓（危险态）
-					renderMailContextMenuItem(icoArchive, colTextSecondary, "归档", false, func() {
+					// 组 4：归档、标为不重要（含推广邮件 / 垃圾邮件二级菜单）、移至废纸篓、彻底删除
+					renderMailContextMenuItem(icoArchive, colTextSecondary, "归档", false, closeSubmenu, func() {
 						invoke(actions.OnArchive)
 					})
-					renderMailContextMenuItem(icoTrash, colAccentRed, "移至废纸篓", true, func() {
+					myui.Row().
+						Role(myui.RoleMenuItem).
+						Label("标为不重要").
+						Style(
+							styleMailContextMenuItem,
+							s.Justify(s.SpaceBetween),
+							s.Background(func() s.Color {
+								if unimportantSubOpen.Get() {
+									return colNavHover
+								}
+								return s.Transparent
+							}),
+						).
+						OnHover(func(in bool) {
+							if in {
+								unimportantSubOpen.Set(true)
+							}
+						}).
+						OnClick(func() {
+							unimportantSubOpen.Set(true)
+						}).
+						Children(func() {
+							myui.Row().Style(s.Align(s.Center), s.Gap(9)).Children(func() {
+								myui.Icon(icoShield).Style(
+									s.Width(13.5),
+									s.Height(13.5),
+									s.NoShrink(true),
+									s.TextColor(colTextSecondary),
+								)
+								myui.Text("标为不重要").Style(
+									s.FontSize(12.5),
+									s.FontWeight(s.Regular),
+									s.TextColor(colTextPrimary),
+									s.SingleLine(true),
+								)
+							})
+							myui.Icon(icoChevronRt).Style(
+								s.Width(12.5),
+								s.Height(12.5),
+								s.NoShrink(true),
+								s.TextColor(colTextMuted),
+							)
+						})
+					renderMailContextMenuItem(icoTrash, colAccentRed, "移至废纸篓", true, closeSubmenu, func() {
 						invoke(actions.OnTrash)
 					})
+					renderMailContextMenuItem(icoClose, colAccentRed, "彻底删除", true, closeSubmenu, func() {
+						invoke(actions.OnPermanentDelete)
+					})
 				})
+
+			// 二级子菜单：标为不重要 -> 推广邮件 / 垃圾邮件
+			myui.Show(unimportantSubOpen, func() {
+				myui.Column().
+					Role(myui.RoleMenu).
+					Style(
+						styleMailContextMenuPanel,
+						s.Width(mailContextSubmenuWidth),
+						s.Left(func() float32 { return submenuPos.Get().X }),
+						s.Top(func() float32 { return submenuPos.Get().Y }),
+					).
+					Children(func() {
+						renderMailContextMenuItem(icoTag, colTextSecondary, "推广邮件", false, nil, func() {
+							invoke(actions.OnMarkPromotion)
+						})
+						renderMailContextMenuItem(icoBug, colAccentAmber, "垃圾邮件", false, nil, func() {
+							invoke(actions.OnMarkSpam)
+						})
+					})
+			})
 		})
 	})
 }
 
-func renderMailContextMenuItem(icon *myui.SVG, iconColor s.Color, label string, danger bool, onClick func()) {
+func renderMailContextMenuItem(icon *myui.SVG, iconColor s.Color, label string, danger bool, onHoverIn func(), onClick func()) {
 	itemStyle := styleMailContextMenuItem
 	textColor := colTextPrimary
 	if danger {
 		itemStyle = styleMailContextMenuDangerItem
 		textColor = colAccentRed
 	}
-	myui.Row().
+	row := myui.Row().
 		Role(myui.RoleMenuItem).
 		Label(label).
 		Style(itemStyle).
-		OnClick(onClick).
-		Children(func() {
-			myui.Icon(icon).Style(
-				s.Width(13.5),
-				s.Height(13.5),
-				s.NoShrink(true),
-				s.TextColor(iconColor),
-			)
-			myui.Text(label).Style(
-				s.FontSize(12.5),
-				s.FontWeight(s.Regular),
-				s.TextColor(textColor),
-				s.SingleLine(true),
-			)
+		OnClick(onClick)
+	if onHoverIn != nil {
+		row.OnHover(func(in bool) {
+			if in {
+				onHoverIn()
+			}
 		})
+	}
+	row.Children(func() {
+		myui.Icon(icon).Style(
+			s.Width(13.5),
+			s.Height(13.5),
+			s.NoShrink(true),
+			s.TextColor(iconColor),
+		)
+		myui.Text(label).Style(
+			s.FontSize(12.5),
+			s.FontWeight(s.Regular),
+			s.TextColor(textColor),
+			s.SingleLine(true),
+		)
+	})
 }
 
 func renderMailContextMenuDynamicItem(
 	icon func() *myui.SVG,
 	iconColor func() s.Color,
 	label func() string,
+	onHoverIn func(),
 	onClick func(),
 ) {
 	colorAttr := s.TextColor(colTextSecondary)
 	if iconColor != nil {
 		colorAttr = s.TextColor(iconColor)
 	}
-	myui.Row().
+	row := myui.Row().
 		Role(myui.RoleMenuItem).
 		Label(label).
 		Style(styleMailContextMenuItem).
-		OnClick(onClick).
-		Children(func() {
-			myui.Icon(icon).Style(
-				s.Width(13.5),
-				s.Height(13.5),
-				s.NoShrink(true),
-				colorAttr,
-			)
-			myui.Text(label).Style(
-				s.FontSize(12.5),
-				s.FontWeight(s.Regular),
-				s.TextColor(colTextPrimary),
-				s.SingleLine(true),
-			)
+		OnClick(onClick)
+	if onHoverIn != nil {
+		row.OnHover(func(in bool) {
+			if in {
+				onHoverIn()
+			}
 		})
+	}
+	row.Children(func() {
+		myui.Icon(icon).Style(
+			s.Width(13.5),
+			s.Height(13.5),
+			s.NoShrink(true),
+			colorAttr,
+		)
+		myui.Text(label).Style(
+			s.FontSize(12.5),
+			s.FontWeight(s.Regular),
+			s.TextColor(colTextPrimary),
+			s.SingleLine(true),
+		)
+	})
 }
 
 func renderMailContextMenuDivider() {
