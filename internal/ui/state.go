@@ -2435,38 +2435,83 @@ func (m *MailModel) SelectMessageRange(id string, additive bool) {
 	}
 }
 
+// expandLeadMessages 若指定邮件为当前列表某个聚合组（会话或发件人聚合）的领头行，
+// 则展开为组内全部邮件；否则返回该单封邮件。
+func (m *MailModel) expandLeadMessages(lead mail.Message) []mail.Message {
+	if lead.ID == "" {
+		return nil
+	}
+	if g, ok := m.filteredGroupByLead.Peek()[lead.ID]; ok && len(g.Messages) > 0 {
+		out := make([]mail.Message, len(g.Messages))
+		copy(out, g.Messages)
+		return out
+	}
+	return []mail.Message{lead}
+}
+
 // TargetMessagesFor 返回当前操作实际作用的目标邮件列表：
-// 若处于多选态且右键/操作命中的是已选邮件之一，则批量作用于全部选中邮件；否则作用于单封邮件。
+// 若处于多选态且右键/操作命中的是已选行之一，则展开并汇总全部选中行（含聚合组内全部邮件）；
+// 否则若命中聚合组领头行则展开整组全部邮件，普通单行返回单封邮件。
 func (m *MailModel) TargetMessagesFor(primary mail.Message) []mail.Message {
 	sel := m.selectedIDs.Peek()
-	if len(sel) <= 1 || (primary.ID != "" && !sel[primary.ID]) {
-		if primary.ID == "" {
-			return nil
+	inMultiSel := len(sel) > 1 && (primary.ID == "" || sel[primary.ID])
+	if !inMultiSel && len(sel) > 1 && primary.ID != "" {
+		// 兼容通过 SelectedBatchMessages()[0] 传入组内成员邮件的场景
+		for leadID, g := range m.filteredGroupByLead.Peek() {
+			if !sel[leadID] {
+				continue
+			}
+			for _, gm := range g.Messages {
+				if gm.ID == primary.ID {
+					inMultiSel = true
+					break
+				}
+			}
+			if inMultiSel {
+				break
+			}
 		}
-		return []mail.Message{primary}
 	}
+	if !inMultiSel {
+		return m.expandLeadMessages(primary)
+	}
+
+	seen := make(map[string]bool, len(sel))
 	out := make([]mail.Message, 0, len(sel))
 	for _, msg := range m.filteredMessages.Peek() {
-		if sel[msg.ID] {
-			out = append(out, msg)
+		if !sel[msg.ID] {
+			continue
+		}
+		for _, expanded := range m.expandLeadMessages(msg) {
+			if !seen[expanded.ID] {
+				seen[expanded.ID] = true
+				out = append(out, expanded)
+			}
 		}
 	}
 	if len(out) == 0 && primary.ID != "" {
-		return []mail.Message{primary}
+		return m.expandLeadMessages(primary)
 	}
 	return out
 }
 
-// SelectedBatchMessages 返回当前多选态下的全部邮件列表（供列表顶部多选工具栏直接触发批量操作）。
+// SelectedBatchMessages 返回当前多选态下的全部邮件列表（自动展开聚合组内所有邮件，供多选工具栏批量操作）。
 func (m *MailModel) SelectedBatchMessages() []mail.Message {
 	sel := m.selectedIDs.Peek()
 	if len(sel) == 0 {
 		return nil
 	}
+	seen := make(map[string]bool, len(sel))
 	out := make([]mail.Message, 0, len(sel))
 	for _, msg := range m.filteredMessages.Peek() {
-		if sel[msg.ID] {
-			out = append(out, msg)
+		if !sel[msg.ID] {
+			continue
+		}
+		for _, expanded := range m.expandLeadMessages(msg) {
+			if !seen[expanded.ID] {
+				seen[expanded.ID] = true
+				out = append(out, expanded)
+			}
 		}
 	}
 	return out
@@ -5721,12 +5766,17 @@ func (m *MailModel) DeleteMessages(primary mail.Message) {
 		idSet[t.ID] = true
 	}
 	cur := m.messages.Peek()
-	next := make([]mail.Message, len(cur))
-	copy(next, cur)
-	for i := range next {
-		if idSet[next[i].ID] {
-			next[i].Deleted = true
+	next := make([]mail.Message, 0, len(cur))
+	for _, item := range cur {
+		if idSet[item.ID] {
+			// 若原邮件已在废纸篓中，直接从本地列表移除（与云端 Trash 行为一致）
+			if item.Deleted || item.FolderRole == mail.RoleTrash {
+				continue
+			}
+			item.Deleted = true
+			item.FolderRole = mail.RoleTrash
 		}
+		next = append(next, item)
 	}
 	m.messages.Set(next)
 	m.ClearMultiSelection()

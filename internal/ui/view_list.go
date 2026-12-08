@@ -293,7 +293,17 @@ func renderEmailListPane(m *MailModel) {
 						s.Gap(6),
 					).Children(func() {
 						myui.Text(func() string {
-							return "已选 " + strconv.Itoa(len(m.selectedIDs.Get())) + " 封"
+							sel := m.selectedIDs.Get()
+							groups := m.filteredGroupByLead.Get()
+							total := 0
+							for selID := range sel {
+								if g, ok := groups[selID]; ok && len(g.Messages) > 0 {
+									total += len(g.Messages)
+								} else {
+									total++
+								}
+							}
+							return "已选 " + strconv.Itoa(total) + " 封"
 						}).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary), s.NoShrink(true))
 
 						myui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
@@ -550,13 +560,15 @@ func renderEmailRow(m *MailModel, item *myui.Store[mail.Message]) {
 	).OnPointer(func(ev myui.PointerEvent) {
 		if isContextMenuTrigger(ev) {
 			sel := m.selectedIDs.Peek()
-			targetCount := 1
-			if len(sel) > 1 && sel[id] {
-				targetCount = len(sel)
-			} else {
+			if len(sel) <= 1 || !sel[id] {
 				m.ClearMultiSelection()
 			}
-			handleMailContextMenuPointer(m.contextMenu, ev, item.Peek(), targetCount)
+			lead := item.Peek()
+			targetCount := len(m.TargetMessagesFor(lead))
+			if targetCount <= 0 {
+				targetCount = 1
+			}
+			handleMailContextMenuPointer(m.contextMenu, ev, lead, targetCount)
 			return
 		}
 		if ev.Kind == myui.PointerPress && ev.Button == 0 {

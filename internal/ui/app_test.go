@@ -1054,3 +1054,87 @@ func TestThreadAndSenderAggregationAccordionAndZeroViolations(t *testing.T) {
 
 	assertZeroSignalViolations(t, tt)
 }
+
+func TestAggregatedGroupContextDeleteAndBatchExpansion(t *testing.T) {
+	m := NewMailModel(nil, true)
+	m.groupByThread.Set(true)
+	tt := myui.NewTester(BuildAppView(m), 1440, 900)
+	tt.Advance(150 * time.Millisecond)
+
+	now := time.Now()
+	msgs := []mail.Message{
+		{
+			ID: "a1:agg:3", RemoteID: "INBOX 3", AccountID: "a1", Provider: mail.ProviderDemo,
+			FromName: "GitHub", FromEmail: "notifications@github.com",
+			Subject: "PR #3 merged", BodyText: "b3", Date: now.Add(-1 * time.Minute),
+			Unread: true, FolderRole: mail.RoleInbox, FolderIDs: []string{"INBOX"},
+		},
+		{
+			ID: "a1:agg:2", RemoteID: "INBOX 2", AccountID: "a1", Provider: mail.ProviderDemo,
+			FromName: "GitHub", FromEmail: "notifications@github.com",
+			Subject: "PR #2 review", BodyText: "b2", Date: now.Add(-2 * time.Minute),
+			Unread: true, FolderRole: mail.RoleInbox, FolderIDs: []string{"INBOX"},
+		},
+		{
+			ID: "a1:agg:1", RemoteID: "INBOX 1", AccountID: "a1", Provider: mail.ProviderDemo,
+			FromName: "GitHub", FromEmail: "notifications@github.com",
+			Subject: "Issue #1 opened", BodyText: "b1", Date: now.Add(-3 * time.Minute),
+			Unread: false, FolderRole: mail.RoleInbox, FolderIDs: []string{"INBOX"},
+		},
+		{
+			ID: "a1:th:2", RemoteID: "INBOX 22", ThreadID: "th-del", AccountID: "a1", Provider: mail.ProviderDemo,
+			FromName: "Alice", FromEmail: "alice@example.com",
+			Subject: "Re: 发布计划", BodyText: "t2", Date: now.Add(-4 * time.Minute),
+			Unread: true, FolderRole: mail.RoleInbox, FolderIDs: []string{"INBOX"},
+		},
+		{
+			ID: "a1:th:1", RemoteID: "INBOX 21", ThreadID: "th-del", AccountID: "a1", Provider: mail.ProviderDemo,
+			FromName: "Bob", FromEmail: "bob@example.com",
+			Subject: "发布计划", BodyText: "t1", Date: now.Add(-5 * time.Minute),
+			Unread: true, FolderRole: mail.RoleInbox, FolderIDs: []string{"INBOX"},
+		},
+	}
+	m.messages.Set(msgs)
+	m.ToggleAggregateSender(msgs[0])
+	tt.Advance(200 * time.Millisecond)
+
+	// 1. 列表应折叠为 2 行：GitHub 3 封聚合组 + 发布计划 2 封会话组
+	rows := m.filteredMessages.Peek()
+	if len(rows) != 2 {
+		t.Fatalf("期望列表折叠为 2 个聚合组，实际=%d", len(rows))
+	}
+	if targets := m.TargetMessagesFor(rows[0]); len(targets) != 3 {
+		t.Fatalf("右键 GitHub 聚合组应命中全部 3 封邮件，实际=%d", len(targets))
+	}
+
+	// 2. 删除 GitHub 聚合组 -> 3 封全部移至废纸篓，收件箱只剩会话组
+	m.DeleteMessages(rows[0])
+	tt.Advance(200 * time.Millisecond)
+	remRows := m.filteredMessages.Peek()
+	if len(remRows) != 1 || remRows[0].ID != "a1:th:2" {
+		t.Fatalf("删除聚合组后收件箱应仅剩会话组 a1:th:2，实际=%+v", remRows)
+	}
+	deletedCount := 0
+	for _, msg := range m.messages.Peek() {
+		if strings.HasPrefix(msg.ID, "a1:agg:") && msg.Deleted {
+			deletedCount++
+		}
+	}
+	if deletedCount != 3 {
+		t.Fatalf("GitHub 聚合组内全部 3 封邮件均应标为已删除，实际=%d", deletedCount)
+	}
+
+	// 3. 彻底删除会话聚合组 -> 组内 2 封均从列表彻底移除
+	m.PermanentDeleteMessages(remRows[0])
+	tt.Advance(200 * time.Millisecond)
+	if got := m.filteredMessages.Peek(); len(got) != 0 {
+		t.Fatalf("彻底删除会话聚合组后收件箱应为空，实际=%d", len(got))
+	}
+	for _, msg := range m.messages.Peek() {
+		if strings.HasPrefix(msg.ID, "a1:th:") {
+			t.Fatalf("会话聚合组内所有邮件应已被彻底移除，仍残留=%s", msg.ID)
+		}
+	}
+
+	assertZeroSignalViolations(t, tt)
+}
