@@ -103,6 +103,14 @@ func Run(opts RunOptions) error {
 			tc.UpdateUnread(unread)
 		}
 	}
+	model.onTrayStateChange = func() {
+		trayMu.Lock()
+		tc := trayCtrl
+		trayMu.Unlock()
+		if tc != nil {
+			tc.RefreshPopover()
+		}
+	}
 
 	showMainWindow := func() {
 		win := model.win
@@ -209,8 +217,11 @@ func Run(opts RunOptions) error {
 			}
 		})
 
-		// macOS 菜单栏与 Windows（及其他桌面平台）系统托盘：常驻后台并实时显示未读邮件数量。
+		// macOS 菜单栏与 Windows（及其他桌面平台）系统托盘：常驻后台并实时显示右上角未读角标与弹出卡片。
 		tc := newTrayController(model.unreadCount.Peek(), trayCallbacks{
+			Snapshot: func() trayPopoverSnapshot {
+				return buildTrayPopoverSnapshot(model)
+			},
 			OnShowWindow: func() {
 				showMainWindow()
 			},
@@ -226,6 +237,17 @@ func Run(opts RunOptions) error {
 				model.dispatch(func() {
 					model.CloseSettings()
 					model.SelectQuickView(ViewAllInbox)
+				})
+			},
+			OnOpenMessage: func(msgID string) {
+				showMainWindow()
+				model.dispatch(func() {
+					model.OpenMessageByID(msgID)
+				})
+			},
+			OnMarkRead: func(msgID string) {
+				model.dispatch(func() {
+					model.MarkRead(msgID)
 				})
 			},
 			OnOpenCompose: func() {

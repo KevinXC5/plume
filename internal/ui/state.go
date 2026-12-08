@@ -283,6 +283,7 @@ type MailModel struct {
 	onThemeModeChange func(mode string)
 	onThemeChange     func(dark bool)
 	onUnreadChange    func(unread int)
+	onTrayStateChange func()
 	onLoadHTML        func(html string, dark bool)
 	onMenuSync        func()
 
@@ -2847,6 +2848,45 @@ func (m *MailModel) MarkUnread(id string) {
 			_ = m.engine.SetRead(ctx, target.AccountID, target.RemoteID, false)
 		}()
 	}
+}
+
+// MarkRead 将指定邮件标记为已读并异步同步至远端服务器。
+func (m *MailModel) MarkRead(id string) {
+	var target *mail.Message
+	if !m.mutateMessage(id, func(e *mail.Message) {
+		if !e.Unread {
+			return
+		}
+		e.Unread = false
+		cp := *e
+		target = &cp
+	}) {
+		return
+	}
+	if target != nil && m.engine != nil && target.Provider != mail.ProviderDemo {
+		go func(acctID, remoteID string) {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_ = m.engine.SetRead(ctx, acctID, remoteID, true)
+		}(target.AccountID, target.RemoteID)
+	}
+}
+
+// OpenMessageByID 按邮件 ID 定位并打开对应邮件阅读视图。
+func (m *MailModel) OpenMessageByID(id string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	for _, msg := range m.messages.Peek() {
+		if msg.ID == id {
+			m.CloseSettings()
+			m.JumpToContactMessage(msg)
+			return
+		}
+	}
+	m.CloseSettings()
+	m.SelectQuickView(ViewAllUnread)
 }
 
 func (m *MailModel) ArchiveMessage(id string) {

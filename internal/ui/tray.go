@@ -7,38 +7,55 @@ import (
 	"sync"
 
 	"github.com/egoist/mygo"
+	myui "github.com/egoist/mygo/ui"
 )
 
-// trayCallbacks 定义托盘菜单和点击事件回调，解耦窗口与业务状态操作。
+// trayCallbacks 定义托盘菜单、弹出卡片与点击事件回调，解耦窗口与业务状态操作。
 type trayCallbacks struct {
+	Snapshot      func() trayPopoverSnapshot
 	OnShowWindow  func()
 	OnOpenUnread  func()
 	OnOpenInbox   func()
+	OnOpenMessage func(msgID string)
+	OnMarkRead    func(msgID string)
 	OnOpenCompose func()
 	OnSyncNow     func()
 	OnQuit        func()
 }
 
 // trayController 统一管理 macOS 菜单栏与 Windows（及其他桌面平台）系统托盘，
-// 实时同步未读邮件数量、深浅外观与系统 Dock/任务栏角标。
+// 实时同步右上角未读角标、深浅外观、原生毛玻璃弹出卡片与系统 Dock/任务栏角标。
 type trayController struct {
 	mu           sync.Mutex
 	tray         *mygo.Tray
+	contextMenu  *mygo.Menu
 	unreadItem   *mygo.MenuItem
+	panel        *mygo.Window
+	panelState   *myui.Signal[trayPopoverSnapshot]
 	unread       int
 	initialized  bool
 	darkBar      bool
 	destroyed    bool
-	onOpenUnread func()
-	onOpenInbox  func()
+	cb           trayCallbacks
 }
 
-// formatUnreadMenuItem 生成托盘菜单顶部「未读邮件」状态项的文案与徽章。
+// formatUnreadMenuItem 生成托盘快捷菜单顶部「未读邮件」状态项的清晰文案与徽章（不使用会退化为直角方块的背景徽标）。
 func formatUnreadMenuItem(unread int) (label, badge string) {
 	if unread <= 0 {
 		return "暂无未读邮件", ""
 	}
-	return "未读邮件", strconv.Itoa(unread)
+	return strconv.Itoa(unread) + " 封未读邮件", ""
+}
+
+func makeTrayMenuIcon(svg *myui.SVG) *mygo.MenuIcon {
+	if svg == nil {
+		return nil
+	}
+	icon, err := mygo.NewMenuIconSVG(svg, true)
+	if err != nil {
+		return nil
+	}
+	return icon
 }
 
 func newTrayController(initialUnread int, cb trayCallbacks) *trayController {
@@ -46,9 +63,8 @@ func newTrayController(initialUnread int, cb trayCallbacks) *trayController {
 		initialUnread = 0
 	}
 	tc := &trayController{
-		unread:       initialUnread,
-		onOpenUnread: cb.OnOpenUnread,
-		onOpenInbox:  cb.OnOpenInbox,
+		unread: initialUnread,
+		cb:     cb,
 	}
 
 	initLabel, initBadge := formatUnreadMenuItem(initialUnread)
@@ -56,25 +72,21 @@ func newTrayController(initialUnread int, cb trayCallbacks) *trayController {
 		ID:    "plume-tray-unread",
 		Label: initLabel,
 		Badge: initBadge,
+		Icon:  makeTrayMenuIcon(icoMail),
 		Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
 			tc.mu.Lock()
 			hasUnread := tc.unread > 0
 			tc.mu.Unlock()
 			if hasUnread {
-				if tc.onOpenUnread != nil {
-					tc.onOpenUnread()
+				if tc.cb.OnOpenUnread != nil {
+					tc.cb.OnOpenUnread()
 				}
 				return
 			}
-			if tc.onOpenInbox != nil {
-				tc.onOpenInbox()
+			if tc.cb.OnOpenInbox != nil {
+				tc.cb.OnOpenInbox()
 			}
 		},
-	}
-	if initialUnread > 0 {
-		unreadItem.BadgeShape = mygo.BadgeShapePill
-		unreadItem.BadgeColor = "#EF4444"
-		unreadItem.BadgeTextColor = "#FFFFFF"
 	}
 	tc.unreadItem = unreadItem
 
@@ -83,28 +95,31 @@ func newTrayController(initialUnread int, cb trayCallbacks) *trayController {
 		mygo.Separator(),
 		{
 			ID:    "plume-tray-show",
-			Label: "显示 Plume",
+			Label: "打开 Plume",
+			Icon:  makeTrayMenuIcon(icoInbox),
 			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-				if cb.OnShowWindow != nil {
-					cb.OnShowWindow()
+				if tc.cb.OnShowWindow != nil {
+					tc.cb.OnShowWindow()
 				}
 			},
 		},
 		{
 			ID:    "plume-tray-compose",
 			Label: "写邮件",
+			Icon:  makeTrayMenuIcon(icoCompose),
 			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-				if cb.OnOpenCompose != nil {
-					cb.OnOpenCompose()
+				if tc.cb.OnOpenCompose != nil {
+					tc.cb.OnOpenCompose()
 				}
 			},
 		},
 		{
 			ID:    "plume-tray-sync",
 			Label: "立即同步",
+			Icon:  makeTrayMenuIcon(icoRefresh),
 			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-				if cb.OnSyncNow != nil {
-					cb.OnSyncNow()
+				if tc.cb.OnSyncNow != nil {
+					tc.cb.OnSyncNow()
 				}
 			},
 		},
@@ -114,27 +129,28 @@ func newTrayController(initialUnread int, cb trayCallbacks) *trayController {
 			Label:       "退出 Plume",
 			Accelerator: "CmdOrCtrl+Q",
 			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-				if cb.OnQuit != nil {
-					cb.OnQuit()
+				if tc.cb.OnQuit != nil {
+					tc.cb.OnQuit()
 				}
 			},
 		},
 	})
+	tc.contextMenu = trayMenu
 
 	opts := mygo.TrayOptions{
 		ID:      "plume-main-tray",
 		ToolTip: formatTrayToolTip(initialUnread),
-		Menu:    trayMenu,
 	}
 
+	tc.darkBar = mygo.Theme.IsDark()
 	if runtime.GOOS == "darwin" {
-		// macOS 菜单栏采用单色透明模板图标 + 右侧等宽数字未读数，原生融入浅/深/Liquid Glass 菜单栏。
-		opts.Icon = macTrayTemplateIcon()
-		opts.IconIsTemplate = true
-		opts.Title = formatMacTrayTitle(initialUnread)
+		// macOS 菜单栏采用信封+左上羽毛图标 + 右上角红底白字未读角标（不拼接右侧文字）；
+		// 不直接绑定静态 Menu，以便左键打开原生毛玻璃 Popover，右键弹出快捷菜单。
+		iconPNG, isTemplate := macTrayIconPNG(tc.darkBar, initialUnread)
+		opts.Icon = iconPNG
+		opts.IconIsTemplate = isTemplate
 	} else {
-		// Windows 等平台采用带右上角红底白字未读角标的高清托盘图标。
-		tc.darkBar = mygo.Theme.IsDark()
+		opts.Menu = trayMenu
 		opts.Icon = windowsTrayIconPNG(tc.darkBar, initialUnread)
 		opts.IconIsTemplate = false
 	}
@@ -149,20 +165,28 @@ func newTrayController(initialUnread int, cb trayCallbacks) *trayController {
 	tc.tray = t
 	tc.initialized = true
 
-	if runtime.GOOS != "darwin" {
+	// 创建后立刻校正一次真实菜单栏/任务栏深浅外观（壁纸半透明或独立任务栏色可能与 App 主题不同）
+	if actualDark := t.Dark(); actualDark != tc.darkBar {
+		tc.darkBar = actualDark
+		tc.applyIcon(t, actualDark, initialUnread)
+	}
+	t.OnAppearanceChange(func() {
+		tc.syncAppearance()
+	})
+
+	if runtime.GOOS == "darwin" {
+		t.OnClick(func() {
+			tc.TogglePopover()
+		})
+		t.OnRightClick(func() {
+			tc.popupContextMenu()
+		})
+	} else {
 		// Windows 上左键单击托盘图标直接唤起主窗口，右键自动弹出菜单。
 		t.OnClick(func() {
-			if cb.OnShowWindow != nil {
-				cb.OnShowWindow()
+			if tc.cb.OnShowWindow != nil {
+				tc.cb.OnShowWindow()
 			}
-		})
-		// 创建后校正一次真实任务栏深浅色（Windows 任务栏外观与 App 深浅模式可能独立设置）。
-		if actualDark := t.Dark(); actualDark != tc.darkBar {
-			tc.darkBar = actualDark
-			_ = t.SetIcon(windowsTrayIconPNG(actualDark, initialUnread), false)
-		}
-		t.OnAppearanceChange(func() {
-			tc.syncAppearance()
 		})
 	}
 
@@ -171,7 +195,187 @@ func newTrayController(initialUnread int, cb trayCallbacks) *trayController {
 	return tc
 }
 
-// UpdateUnread 在未读邮件数量变化时增量更新菜单栏/托盘未读展示、菜单状态项与系统角标。
+func (tc *trayController) applyIcon(t *mygo.Tray, darkBar bool, unread int) {
+	if t == nil {
+		return
+	}
+	if runtime.GOOS == "darwin" {
+		iconPNG, isTemplate := macTrayIconPNG(darkBar, unread)
+		_ = t.SetIcon(iconPNG, isTemplate)
+		return
+	}
+	_ = t.SetIcon(windowsTrayIconPNG(darkBar, unread), false)
+}
+
+// TogglePopover 打开或关闭 macOS 菜单栏原生毛玻璃弹出卡片。
+func (tc *trayController) TogglePopover() {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	if tc.destroyed || tc.tray == nil {
+		tc.mu.Unlock()
+		return
+	}
+	if tc.panel != nil {
+		panel := tc.panel
+		tc.panel = nil
+		tc.panelState = nil
+		tc.mu.Unlock()
+		panel.Close()
+		return
+	}
+	t := tc.tray
+	snapFn := tc.cb.Snapshot
+	unread := tc.unread
+	tc.mu.Unlock()
+
+	snap := trayPopoverSnapshot{UnreadCount: unread, HasAccounts: true}
+	if snapFn != nil {
+		snap = snapFn()
+	}
+
+	state := newTrayPopoverSignal(snap)
+	actions := trayPopoverActions{
+		OnShowWindow: func() {
+			tc.ClosePopover()
+			if tc.cb.OnShowWindow != nil {
+				tc.cb.OnShowWindow()
+			}
+		},
+		OnOpenUnread: func() {
+			tc.ClosePopover()
+			if tc.cb.OnOpenUnread != nil {
+				tc.cb.OnOpenUnread()
+			}
+		},
+		OnOpenMessage: func(msgID string) {
+			tc.ClosePopover()
+			if tc.cb.OnOpenMessage != nil {
+				tc.cb.OnOpenMessage(msgID)
+			}
+		},
+		OnMarkRead: func(msgID string) {
+			if tc.cb.OnMarkRead != nil {
+				tc.cb.OnMarkRead(msgID)
+			}
+		},
+		OnOpenCompose: func() {
+			tc.ClosePopover()
+			if tc.cb.OnOpenCompose != nil {
+				tc.cb.OnOpenCompose()
+			}
+		},
+		OnSyncNow: func() {
+			if tc.cb.OnSyncNow != nil {
+				tc.cb.OnSyncNow()
+			}
+		},
+		OnQuit: func() {
+			tc.ClosePopover()
+			if tc.cb.OnQuit != nil {
+				tc.cb.OnQuit()
+			}
+		},
+	}
+
+	panel := mygo.NewFlyout(mygo.FlyoutOptions{
+		Tray:       t,
+		Placement:  mygo.PlacementBottom,
+		Gap:        4,
+		Width:      trayPopoverWidth,
+		Height:     estimateTrayPopoverHeight(snap),
+		FitContent: true,
+		MinWidth:   trayPopoverWidth,
+		MaxWidth:   trayPopoverWidth,
+		MinHeight:  trayPopoverMinHeight,
+		MaxHeight:  trayPopoverMaxHeight,
+		Focusable:  true,
+		Shadow:     true,
+		Popover:    true,
+		Content:    myui.View(buildTrayPopoverView(state, actions)),
+	})
+
+	tc.mu.Lock()
+	if tc.destroyed {
+		tc.mu.Unlock()
+		panel.Close()
+		return
+	}
+	tc.panel = panel
+	tc.panelState = state
+	tc.mu.Unlock()
+
+	panel.OnClosed(func() {
+		tc.mu.Lock()
+		if tc.panel == panel {
+			tc.panel = nil
+			tc.panelState = nil
+		}
+		tc.mu.Unlock()
+	})
+}
+
+// ClosePopover 若弹出卡片当前可见则关闭它。
+func (tc *trayController) ClosePopover() {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	panel := tc.panel
+	tc.panel = nil
+	tc.panelState = nil
+	tc.mu.Unlock()
+	if panel != nil {
+		panel.Close()
+	}
+}
+
+// RefreshPopover 仅在弹出卡片已打开时同步最新未读预览与同步状态（关闭时零开销）。
+func (tc *trayController) RefreshPopover() {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	if tc.destroyed || tc.panel == nil || tc.panelState == nil {
+		tc.mu.Unlock()
+		return
+	}
+	panel := tc.panel
+	state := tc.panelState
+	snapFn := tc.cb.Snapshot
+	tc.mu.Unlock()
+
+	if snapFn == nil || panel.IsDestroyed() {
+		return
+	}
+	snap := snapFn()
+	panel.Update(func() {
+		state.Set(snap)
+	})
+}
+
+func (tc *trayController) popupContextMenu() {
+	if tc == nil {
+		return
+	}
+	tc.ClosePopover()
+	tc.mu.Lock()
+	if tc.destroyed || tc.tray == nil || tc.contextMenu == nil {
+		tc.mu.Unlock()
+		return
+	}
+	t := tc.tray
+	menu := tc.contextMenu
+	tc.mu.Unlock()
+
+	// 临时挂载菜单以供本次右键弹出，结束后清除以保持左键单击打开 Popover
+	t.SetMenu(menu)
+	defer t.SetMenu(nil)
+	t.PopUpMenu()
+}
+
+// UpdateUnread 在未读邮件数量变化时增量更新菜单栏/托盘角标、快捷菜单状态项、弹出卡片与系统角标。
 func (tc *trayController) UpdateUnread(unread int) {
 	if tc == nil {
 		return
@@ -196,31 +400,19 @@ func (tc *trayController) UpdateUnread(unread int) {
 		label, badge := formatUnreadMenuItem(unread)
 		item.SetLabel(label)
 		item.SetBadge(badge)
-		if unread > 0 {
-			item.SetBadgeShape(mygo.BadgeShapePill)
-			item.SetBadgeColor("#EF4444")
-			item.SetBadgeTextColor("#FFFFFF")
-		} else {
-			item.SetBadgeShape("")
-			item.SetBadgeColor("")
-			item.SetBadgeTextColor("")
-		}
 	}
 
 	if t != nil {
 		t.SetToolTip(formatTrayToolTip(unread))
-		if runtime.GOOS == "darwin" {
-			t.SetTitle(formatMacTrayTitle(unread))
-		} else {
-			_ = t.SetIcon(windowsTrayIconPNG(darkBar, unread), false)
-		}
+		tc.applyIcon(t, darkBar, unread)
 	}
 
 	mygo.App.SetBadgeCount(unread)
+	tc.RefreshPopover()
 }
 
 func (tc *trayController) syncAppearance() {
-	if tc == nil || runtime.GOOS == "darwin" {
+	if tc == nil {
 		return
 	}
 	tc.mu.Lock()
@@ -229,7 +421,6 @@ func (tc *trayController) syncAppearance() {
 		return
 	}
 	t := tc.tray
-	unread := tc.unread
 	prevDark := tc.darkBar
 	tc.mu.Unlock()
 
@@ -244,13 +435,13 @@ func (tc *trayController) syncAppearance() {
 		return
 	}
 	tc.darkBar = dark
-	unread = tc.unread
+	unread := tc.unread
 	tc.mu.Unlock()
 
-	_ = t.SetIcon(windowsTrayIconPNG(dark, unread), false)
+	tc.applyIcon(t, dark, unread)
 }
 
-// Destroy 在应用退出前清理托盘图标与系统角标。
+// Destroy 在应用退出前清理弹出卡片、托盘图标与系统角标。
 func (tc *trayController) Destroy() {
 	if tc == nil {
 		return
@@ -261,10 +452,16 @@ func (tc *trayController) Destroy() {
 		return
 	}
 	tc.destroyed = true
+	panel := tc.panel
+	tc.panel = nil
+	tc.panelState = nil
 	t := tc.tray
 	tc.tray = nil
 	tc.mu.Unlock()
 
+	if panel != nil {
+		panel.Close()
+	}
 	if t != nil {
 		t.Destroy()
 	}

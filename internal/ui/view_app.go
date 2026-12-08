@@ -35,6 +35,35 @@ func BuildAppView(m *MailModel) func() {
 			m.onUnreadChange(unread)
 		})
 
+		// 菜单栏弹出卡片实时同步（仅在未读摘要或同步态变更且 Popover 可见时触发刷新）
+		type trayPopoverSyncKey struct {
+			unread      int
+			syncing     bool
+			msgCount    int
+			topUnreadID string
+		}
+		myui.Watch(func() trayPopoverSyncKey {
+			msgs := m.messages.Get()
+			topID := ""
+			for i := range msgs {
+				if msgs[i].Unread && !msgs[i].Deleted && !msgs[i].Archived {
+					topID = msgs[i].ID
+					break
+				}
+			}
+			return trayPopoverSyncKey{
+				unread:      m.unreadCount.Get(),
+				syncing:     m.syncing.Get(),
+				msgCount:    len(msgs),
+				topUnreadID: topID,
+			}
+		}, func(cur, prev trayPopoverSyncKey) {
+			if cur == prev || m.onTrayStateChange == nil {
+				return
+			}
+			m.onTrayStateChange()
+		})
+
 		// 无论点击关闭按钮、遮罩或按 Esc 关闭邮箱管理弹窗，均立刻取消在途连接并复位表单状态
 		myui.Watch(m.manageAccountsOpen.Get, func(open, prev bool) {
 			if prev && !open {
