@@ -379,7 +379,7 @@ func buildTrayPopoverView(state *myui.Signal[trayPopoverSnapshot], actions trayP
 						}),
 						s.Hover(s.Scale(1.035), s.Y(-0.5)),
 						s.Pressed(s.Scale(0.93), s.Y(0.5)),
-						myui.Animate(trExpandBtn),
+						myui.Animate(trTactile),
 					).OnHover(func(in bool) {
 						trayComposeHovered.Set(in)
 					}).OnClick(func() {
@@ -403,7 +403,7 @@ func buildTrayPopoverView(state *myui.Signal[trayPopoverSnapshot], actions trayP
 								}
 								return 1
 							}),
-							myui.Animate(trExpandBtn),
+							myui.Animate(trTactile),
 						)
 						myui.Text("写邮件").Style(
 							s.FontSize(12),

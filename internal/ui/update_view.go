@@ -192,8 +192,17 @@ func renderUpdateFloatingCard(m *MailModel) {
 
 							myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 								myui.Row().Style(
-									s.Padding(2, 6), s.Radius(6), s.Cursor(s.CursorPointer),
-									s.Hover(s.Background(colSubtleBg)), myui.Animate(trTactile),
+									s.Height(24), s.Padding(0, 9), s.Radius(999), centerBoth, s.Cursor(s.CursorPointer),
+									s.Background(s.Transparent),
+									s.BorderWidth(1), s.BorderColor(s.Transparent),
+									s.Hover(
+										s.Background(colExpandPillBg),
+										s.BorderColor(colExpandPillBorder),
+										s.Y(-0.5),
+										s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}),
+									),
+									s.Pressed(s.Scale(0.94), s.Y(0.5)),
+									myui.Animate(trTactile),
 								).OnClick(func() {
 									m.settingsTab.Set("about")
 									m.settingsOpen.Set(true)
@@ -201,8 +210,17 @@ func renderUpdateFloatingCard(m *MailModel) {
 									myui.Text("查看详情").Style(s.FontSize(11.5), s.TextColor(colTextSecondary))
 								})
 								myui.Row().Style(
-									s.Padding(2, 8), s.Radius(6), s.Cursor(s.CursorPointer),
-									s.Hover(s.Background(colDangerSoft)), myui.Animate(trTactile),
+									s.Height(24), s.Padding(0, 10), s.Radius(999), centerBoth, s.Cursor(s.CursorPointer),
+									s.Background(s.Transparent),
+									s.BorderWidth(1), s.BorderColor(s.Transparent),
+									s.Hover(
+										s.Background(colDangerSoft),
+										s.BorderColor(colArcErrorBorder),
+										s.Y(-0.5),
+										s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}),
+									),
+									s.Pressed(s.Scale(0.94), s.Y(0.5)),
+									myui.Animate(trTactile),
 								).OnClick(func() {
 									m.cancelUpdateDownload()
 								}).Children(func() {
@@ -246,8 +264,14 @@ func renderUpdateFloatingCard(m *MailModel) {
 									s.Cursor(s.CursorPointer),
 									s.Background(colArcSecondaryBg),
 									s.BorderWidth(1), s.BorderColor(colBorderStrong),
-									s.Hover(s.Background(colArcSecondaryHover)),
-									s.Pressed(s.Scale(0.96)), myui.Animate(trTactile),
+									s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}),
+									s.Hover(
+										s.Background(colArcSecondaryHover),
+										s.Y(-0.5),
+										s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colSecBtnShadow}),
+									),
+									s.Pressed(s.Scale(0.94), s.Y(0.5)),
+									myui.Animate(trTactile),
 								).OnClick(func() {
 									m.settingsTab.Set("about")
 									m.settingsOpen.Set(true)
@@ -456,8 +480,15 @@ func renderUpdateSettingsSection(m *MailModel) {
 							s.Cursor(s.CursorPointer),
 							s.Background(colArcSecondaryBg),
 							s.BorderWidth(1), s.BorderColor(colBorderStrong),
-							s.Hover(s.Background(colDangerSoft), s.BorderColor(colArcErrorBorder)),
-							s.Pressed(s.Scale(0.96)), myui.Animate(trTactile),
+							s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}),
+							s.Hover(
+								s.Background(colDangerSoft),
+								s.BorderColor(colArcErrorBorder),
+								s.Y(-0.5),
+								s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colSecBtnShadow}),
+							),
+							s.Pressed(s.Scale(0.94), s.Y(0.5)),
+							myui.Animate(trTactile),
 						).OnClick(func() {
 							m.cancelUpdateDownload()
 						}).Children(func() {

@@ -80,7 +80,7 @@ func renderEmailListPane(m *MailModel) {
 					}),
 					s.Hover(s.Scale(1.02)),
 					s.Pressed(s.Scale(0.94)),
-					myui.Animate(trExpandBtn),
+					myui.Animate(trTactile),
 				).OnHover(func(in bool) {
 					sortHovered.Set(in)
 				}).OnClick(func() {
@@ -115,7 +115,7 @@ func renderEmailListPane(m *MailModel) {
 							}
 							return 0
 						}),
-						myui.Animate(trExpandBtn),
+						myui.Animate(trTactile),
 					)
 				})
 

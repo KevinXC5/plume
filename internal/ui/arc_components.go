@@ -397,7 +397,7 @@ func renderArcChip(label string, active func() bool, onClick func()) {
 			s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 5, Color: colSecBtnShadow}),
 		),
 		s.Pressed(s.Scale(0.94), s.Y(0.5)),
-		myui.Animate(trExpandBtn),
+		myui.Animate(trTactile),
 	).OnClick(onClick).Children(func() {
 		myui.Show(isSel, func() {
 			myui.Icon(icoCheck).Style(s.Width(11.5), s.Height(11.5), s.TextColor(colArcSelFg), s.NoShrink(true))
@@ -439,6 +439,56 @@ func renderArcCompactExpandingButtonGroup(
 	items []ArcExpandingAction,
 ) {
 	renderArcExpandingButtonGroupSized(hoveredSig, confirmSig, 20, 12.5, 11, 2, items)
+}
+
+// renderDialogCloseBtn 渲染全应用弹窗统一右上角关闭圆胶囊按钮：悬停浮起描边阴影且 × 图标微旋 90°，按压弹性回弹。
+func renderDialogCloseBtn(onClick func()) {
+	hovered := myui.NewSignal(false)
+	myui.Row().Style(
+		s.Width(28), s.Height(28), s.Radius(999), centerBoth,
+		s.Cursor(s.CursorPointer),
+		s.Background(func() s.Color {
+			if hovered.Get() {
+				return colExpandPillBg
+			}
+			return s.Transparent
+		}),
+		s.BorderWidth(1),
+		s.BorderColor(func() s.Color {
+			if hovered.Get() {
+				return colExpandPillBorder
+			}
+			return s.Transparent
+		}),
+		s.Shadow(func() s.BoxShadow {
+			if hovered.Get() {
+				return s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}
+			}
+			return s.BoxShadow{}
+		}),
+		s.Hover(s.Scale(1.06)),
+		s.Pressed(s.Scale(0.92)),
+		myui.Animate(trTactile),
+	).OnHover(func(in bool) {
+		hovered.Set(in)
+	}).OnClick(onClick).Children(func() {
+		myui.Icon(icoClose).Style(
+			s.Width(14), s.Height(14),
+			s.TextColor(func() s.Color {
+				if hovered.Get() {
+					return colTextPrimary
+				}
+				return colTextMuted
+			}),
+			s.Rotate(func() float32 {
+				if hovered.Get() {
+					return 90
+				}
+				return 0
+			}),
+			myui.Animate(trTactile),
+		)
+	})
 }
 
 // renderArcStandaloneExpandingPill 渲染无外层轨道的独立可展开胶囊按钮，静置为紧凑圆角图标，悬停平滑展宽渐显文字。

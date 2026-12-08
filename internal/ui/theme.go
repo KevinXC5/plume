@@ -299,7 +299,7 @@ var (
 			s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colSecBtnShadow}),
 		),
 		s.Pressed(s.Scale(0.95), s.Y(0.5)),
-		myui.Animate(trExpandBtn),
+		myui.Animate(trTactile),
 	)
 
 	styleToolbarIconBtn = s.Of(
@@ -318,7 +318,7 @@ var (
 			s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}),
 		),
 		s.Pressed(s.Scale(0.92)),
-		myui.Animate(trExpandBtn),
+		myui.Animate(trTactile),
 	)
 
 	// 主工作区圆角卡片外衬与卡片本体：外衬留出 2~3px 防止 Split 面板裁切四周微阴影

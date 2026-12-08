@@ -435,7 +435,7 @@ func renderSidebar(m *MailModel) {
 				}),
 				s.Hover(s.Scale(1.02)),
 				s.Pressed(s.Scale(0.94)),
-				myui.Animate(trExpandBtn),
+				myui.Animate(trTactile),
 			).OnHover(func(in bool) {
 				settingsHovered.Set(in)
 			}).OnClick(func() {
@@ -459,7 +459,7 @@ func renderSidebar(m *MailModel) {
 						}
 						return 0
 					}),
-					myui.Animate(trExpandBtn),
+					myui.Animate(trTactile),
 				)
 				myui.Text("设置").Style(
 					s.FontSize(12.5),

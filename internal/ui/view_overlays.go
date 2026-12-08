@@ -282,16 +282,10 @@ func renderComposeDialog(m *MailModel) {
 					},
 				})
 
-				myui.Row().Style(
-					s.Width(28), s.Height(28), s.Radius(7), centerBoth,
-					s.Cursor(s.CursorPointer),
-					s.Hover(s.Background(colSubtleBg)), myui.Animate(trTactile),
-				).OnClick(func() {
+				renderDialogCloseBtn(func() {
 					m.confirmSendPending.Set(false)
 					m.composeFromMenuOpen.Set(false)
 					m.composeOpen.Set(false)
-				}).Children(func() {
-					myui.Icon(icoClose).Style(s.Width(14), s.Height(14), s.TextColor(colTextMuted))
 				})
 			})
 		})
@@ -346,7 +340,7 @@ func renderComposeDialog(m *MailModel) {
 						}),
 						s.Hover(s.Scale(1.015)),
 						s.Pressed(s.Scale(0.95)),
-						myui.Animate(trExpandBtn),
+						myui.Animate(trTactile),
 					).OnHover(func(in bool) {
 						fromHovered.Set(in)
 					}).OnClick(func() {
@@ -383,7 +377,7 @@ func renderComposeDialog(m *MailModel) {
 									}
 									return 0
 								}),
-								myui.Animate(trExpandBtn),
+								myui.Animate(trTactile),
 							)
 						})
 					})
@@ -504,7 +498,7 @@ func renderComposeDialog(m *MailModel) {
 							s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}),
 						),
 						s.Pressed(s.Scale(0.94), s.Y(0.5)),
-						myui.Animate(trExpandBtn),
+						myui.Animate(trTactile),
 					).Tooltip("切换当前邮件签名，未配置时可直达设置").OnClick(func() {
 						m.ToggleComposeSignatureInline()
 					}).Children(func() {
@@ -563,14 +557,33 @@ func renderComposeDialog(m *MailModel) {
 						myui.Icon(icoPaperclip).Style(s.Width(12), s.Height(12), s.TextColor(colTextMuted))
 						myui.Text(item.Filename).Style(s.FontSize(12), s.TextColor(colTextPrimary))
 						myui.Text(mail.FormatByteSize(item.Size)).Style(s.FontSize(11), s.TextColor(colTextMuted))
+						rmHovered := myui.NewSignal(false)
 						myui.Row().Style(
-							s.Width(16), s.Height(16), s.Radius(4), centerBoth,
+							s.Width(17), s.Height(17), s.Radius(999), centerBoth,
 							s.Cursor(s.CursorPointer),
-							s.Hover(s.Background(colSubtleBg)),
-						).OnClick(func() {
+							s.Background(func() s.Color {
+								if rmHovered.Get() {
+									return colDangerSoft
+								}
+								return s.Transparent
+							}),
+							s.Hover(s.Scale(1.1)),
+							s.Pressed(s.Scale(0.9)),
+							myui.Animate(trTactile),
+						).OnHover(func(in bool) {
+							rmHovered.Set(in)
+						}).OnClick(func() {
 							m.RemoveComposeAttachment(item.Path)
 						}).Children(func() {
-							myui.Icon(icoClose).Style(s.Width(10), s.Height(10), s.TextColor(colTextMuted))
+							myui.Icon(icoClose).Style(
+								s.Width(10), s.Height(10),
+								s.TextColor(func() s.Color {
+									if rmHovered.Get() {
+										return colAccentRed
+									}
+									return colTextMuted
+								}),
+							)
 						})
 					})
 				})
@@ -776,7 +789,7 @@ func renderComposeMarkdownToolbar(m *MailModel, hasQuote, hasAttachments *myui.M
 							s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}),
 						),
 						s.Pressed(s.Scale(0.92)),
-						myui.Animate(trExpandBtn),
+						myui.Animate(trTactile),
 					).Tooltip(tool.tip).OnClick(func() {
 						m.InsertComposeFormat(tool.snippet)
 					}).Children(func() {
@@ -815,7 +828,7 @@ func renderComposeMarkdownToolbar(m *MailModel, hasQuote, hasAttachments *myui.M
 					s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}),
 				),
 				s.Pressed(s.Scale(0.94), s.Y(0.5)),
-				myui.Animate(trExpandBtn),
+				myui.Animate(trTactile),
 			).OnClick(func() {
 				m.PickComposeAttachments()
 			}).Children(func() {
@@ -886,7 +899,7 @@ func renderComposeMarkdownToolbar(m *MailModel, hasQuote, hasAttachments *myui.M
 					s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}),
 				),
 				s.Pressed(s.Scale(0.94), s.Y(0.5)),
-				myui.Animate(trExpandBtn),
+				myui.Animate(trTactile),
 			).OnClick(func() {
 				m.composeIncludeQuote.Set(!m.composeIncludeQuote.Peek())
 			}).Children(func() {
@@ -1048,14 +1061,8 @@ func renderContactHistoryDialog(m *MailModel) {
 					m.OpenCompose(email, "", "")
 				})
 
-				myui.Row().Style(
-					s.Width(28), s.Height(28), s.Radius(7), centerBoth,
-					s.Cursor(s.CursorPointer),
-					s.Hover(s.Background(colSubtleBg)), myui.Animate(trTactile),
-				).OnClick(func() {
+				renderDialogCloseBtn(func() {
 					m.contactDialogOpen.Set(false)
-				}).Children(func() {
-					myui.Icon(icoClose).Style(s.Width(14), s.Height(14), s.TextColor(colTextMuted))
 				})
 			})
 		})
@@ -1354,14 +1361,8 @@ func renderManageAccountsDialog(m *MailModel) {
 						return "编辑邮箱配置"
 					}).Style(s.FontSize(14.5), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
 
-					myui.Row().Style(
-						s.Width(28), s.Height(28), s.Radius(7), centerBoth,
-						s.Cursor(s.CursorPointer),
-						s.Hover(s.Background(colSubtleBg)), myui.Animate(trTactile),
-					).OnClick(func() {
+					renderDialogCloseBtn(func() {
 						m.CloseManageAccounts()
-					}).Children(func() {
-						myui.Icon(icoClose).Style(s.Width(14), s.Height(14), s.TextColor(colTextMuted))
 					})
 				})
 
@@ -1957,14 +1958,8 @@ func renderSettingsDialog(m *MailModel) {
 						}
 					}).Style(s.FontSize(14.5), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
 
-					myui.Row().Style(
-						s.Width(28), s.Height(28), s.Radius(7), centerBoth,
-						s.Cursor(s.CursorPointer),
-						s.Hover(s.Background(colSubtleBg)), myui.Animate(trTactile),
-					).OnClick(func() {
+					renderDialogCloseBtn(func() {
 						m.CloseSettings()
-					}).Children(func() {
-						myui.Icon(icoClose).Style(s.Width(14), s.Height(14), s.TextColor(colTextMuted))
 					})
 				})
 
@@ -2583,12 +2578,17 @@ func renderSettingsComposeTab(m *MailModel) {
 						myui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 							myui.Show(hasDraftOrSavedSig, func() {
 								myui.Row().Style(
-									s.Height(33), s.Padding(0, 12), s.Radius(999), centerBoth,
+									s.Height(33), s.Padding(0, 13), s.Radius(999), centerBoth,
 									s.Cursor(s.CursorPointer),
 									s.Background(colArcSecondaryBg),
 									s.BorderWidth(1), s.BorderColor(colBorderStrong),
-									s.Hover(s.Background(colArcSecondaryHover)),
-									s.Pressed(s.Scale(0.96)),
+									s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}),
+									s.Hover(
+										s.Background(colArcSecondaryHover),
+										s.Y(-0.5),
+										s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colSecBtnShadow}),
+									),
+									s.Pressed(s.Scale(0.94), s.Y(0.5)),
 									myui.Animate(trTactile),
 								).OnClick(func() {
 									m.ClearSignature()
@@ -2773,10 +2773,17 @@ func renderSettingsAIProviderPane(m *MailModel) {
 				myui.Text("模型供应商").Style(s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
 				myui.Show(func() bool { return ai.PresetByID(m.aiProvider.Get()).KeyHelpURL != "" }, func() {
 					myui.Row().Style(
-						s.Height(24), s.Padding(0, 9), s.Radius(6), centerBoth, s.Gap(4),
+						s.Height(24), s.Padding(0, 10), s.Radius(999), centerBoth, s.Gap(4),
 						s.Cursor(s.CursorPointer),
 						s.Background(colCardBg), s.BorderWidth(1), s.BorderColor(colBorder),
-						s.Hover(s.Background(colNavHover)),
+						s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}),
+						s.Hover(
+							s.Background(colExpandPillBg),
+							s.BorderColor(colExpandPillBorder),
+							s.Y(-0.5),
+							s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 5, Color: colSecBtnShadow}),
+						),
+						s.Pressed(s.Scale(0.94), s.Y(0.5)),
 						myui.Animate(trTactile),
 					).OnClick(func() {
 						if u := ai.PresetByID(m.aiProvider.Peek()).KeyHelpURL; u != "" {
@@ -2821,8 +2828,18 @@ func renderSettingsAIProviderPane(m *MailModel) {
 				myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 					myui.Text("API Key").Style(s.FontSize(12), s.TextColor(colTextSecondary))
 					myui.Row().Style(
-						s.Padding(1, 6), s.Radius(5), s.Cursor(s.CursorPointer),
-						s.Hover(s.Background(colNavHover)),
+						s.Height(22), s.Padding(0, 8), s.Radius(999), centerBoth, s.Cursor(s.CursorPointer),
+						s.Background(s.Transparent),
+						s.BorderWidth(1),
+						s.BorderColor(s.Transparent),
+						s.Hover(
+							s.Background(colExpandPillBg),
+							s.BorderColor(colExpandPillBorder),
+							s.Y(-0.5),
+							s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}),
+						),
+						s.Pressed(s.Scale(0.94), s.Y(0.5)),
+						myui.Animate(trTactile),
 					).OnClick(func() {
 						m.aiShowAPIKey.Set(!m.aiShowAPIKey.Peek())
 					}).Children(func() {

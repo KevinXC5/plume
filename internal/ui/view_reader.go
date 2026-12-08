@@ -92,7 +92,7 @@ func renderReaderPane(m *MailModel) {
 									}),
 									s.Hover(s.Scale(1.035), s.Y(-0.5)),
 									s.Pressed(s.Scale(0.93), s.Y(0.5)),
-									myui.Animate(trExpandBtn),
+									myui.Animate(trTactile),
 								).OnHover(func(in bool) {
 									welcomeAddHovered.Set(in)
 								}).OnClick(func() {
@@ -106,7 +106,7 @@ func renderReaderPane(m *MailModel) {
 											}
 											return 0
 										}),
-										myui.Animate(trExpandBtn),
+										myui.Animate(trTactile),
 									)
 									myui.Text("添加第一个邮箱").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colArcPrimaryFg))
 								})
@@ -1254,7 +1254,7 @@ func renderAttachmentCard(m *MailModel, email mail.Message, att mail.Attachment)
 								s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}),
 							),
 							s.Pressed(s.Scale(0.92)),
-							myui.Animate(trExpandBtn),
+							myui.Animate(trTactile),
 						).OnClick(func() {
 							m.CopyAttachment(email, att)
 						}).Children(func() {
@@ -1280,7 +1280,7 @@ func renderAttachmentCard(m *MailModel, email mail.Message, att mail.Attachment)
 								s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}),
 							),
 							s.Pressed(s.Scale(0.92)),
-							myui.Animate(trExpandBtn),
+							myui.Animate(trTactile),
 						).OnClick(func() {
 							m.SaveAttachmentAs(email, att)
 						}).Children(func() {
@@ -1316,7 +1316,7 @@ func renderAttachmentCard(m *MailModel, email mail.Message, att mail.Attachment)
 								s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}),
 							),
 							s.Pressed(s.Scale(0.92)),
-							myui.Animate(trExpandBtn),
+							myui.Animate(trTactile),
 						).OnPointer(func(ev myui.PointerEvent) {
 							if ev.Kind == myui.PointerPress && ev.Button == 0 {
 								openAttachmentContextMenu(m.attachContextMenu, ev.Window.X, ev.Window.Y+12, email, att)
