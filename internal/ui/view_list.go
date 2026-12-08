@@ -159,7 +159,13 @@ func renderEmailListPane(m *MailModel) {
 			})
 		})
 
-		// 搜索输入框（本地实时过滤 + 回车触发远端 Gmail 全文搜索）
+		// 搜索输入框（本地全字段实时过滤 + 450ms 防抖自动云端搜索 + 回车立即检索）
+		myui.Watch(m.searchQuery.Get, func(next, prev string) {
+			if next == prev {
+				return
+			}
+			m.ScheduleRemoteSearch()
+		})
 		myui.Row().Style(
 			s.Width(s.Fill),
 			s.Padding(4, 14, 8, 14),
@@ -175,9 +181,9 @@ func renderEmailListPane(m *MailModel) {
 				s.Align(s.Center),
 				s.Gap(8),
 			).Children(func() {
-				myui.Icon(icoSearch).Style(s.Width(13.5), s.Height(13.5), s.TextColor(colTextMuted))
+				myui.Icon(icoSearch).Style(s.Width(13.5), s.Height(13.5), s.NoShrink(true), s.TextColor(colTextMuted))
 				myui.TextInputBase(m.searchQuery).
-					Placeholder("搜索邮件").
+					Placeholder("搜索邮件（自动搜云端）").
 					OnSubmit(func() {
 						m.SearchRemote()
 					}).
@@ -188,6 +194,20 @@ func renderEmailListPane(m *MailModel) {
 						s.TextColor(colTextPrimary),
 						s.Background(s.Transparent),
 					)
+				myui.Show(m.remoteSearchBusy, func() {
+					myui.Spinner().Style(s.FontSize(11.5), s.TextColor(colTextMuted))
+				})
+				myui.Show(func() bool { return strings.TrimSpace(m.searchQuery.Get()) != "" }, func() {
+					myui.Row().Style(
+						s.Width(18), s.Height(18), s.Radius(9), centerBoth, s.NoShrink(true),
+						s.Cursor(s.CursorPointer),
+						s.Hover(s.Background(colSubtleBg)),
+					).Tooltip("清空搜索").OnClick(func() {
+						m.searchQuery.Set("")
+					}).Children(func() {
+						myui.Icon(icoClose).Style(s.Width(11), s.Height(11), s.TextColor(colTextMuted))
+					})
+				})
 			})
 		})
 
@@ -346,7 +366,7 @@ func renderEmailListPane(m *MailModel) {
 			).Children(func() {
 				isEmpty := myui.NewMemo(func() bool { return len(m.filteredMessages.Get()) == 0 })
 				hasActiveFilter := myui.NewMemo(func() bool {
-					return !m.syncing.Get() && (m.activeFilterN.Get() > 0 || strings.TrimSpace(m.searchQuery.Get()) != "")
+					return !m.syncing.Get() && !m.remoteSearchBusy.Get() && (m.activeFilterN.Get() > 0 || strings.TrimSpace(m.searchQuery.Get()) != "")
 				})
 				myui.Show(isEmpty, func() {
 					myui.Column().Style(
@@ -359,6 +379,9 @@ func renderEmailListPane(m *MailModel) {
 						myui.Text(func() string {
 							if len(m.accounts.Get()) == 0 {
 								return "尚未添加邮箱"
+							}
+							if m.remoteSearchBusy.Get() {
+								return "正在搜索云端邮件…"
 							}
 							if m.syncing.Get() {
 								return "正在同步该文件夹邮件…"
@@ -381,13 +404,25 @@ func renderEmailListPane(m *MailModel) {
 							})
 						})
 						myui.Show(hasActiveFilter, func() {
-							myui.Row().Style(
-								styleSecondaryBtn,
-								s.Padding(6, 12),
-							).OnClick(func() {
-								m.ResetFilters()
-							}).Children(func() {
-								myui.Text("重置全部筛选").Style(s.FontSize(12), s.TextColor(colTextPrimary))
+							myui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+								myui.Show(func() bool { return strings.TrimSpace(m.searchQuery.Get()) != "" && !m.isDemoMode.Get() }, func() {
+									myui.Row().Style(
+										styleSecondaryBtn,
+										s.Padding(6, 12),
+									).OnClick(func() {
+										m.SearchRemote()
+									}).Children(func() {
+										myui.Text("搜索云端邮件").Style(s.FontSize(12), s.TextColor(colTextPrimary))
+									})
+								})
+								myui.Row().Style(
+									styleSecondaryBtn,
+									s.Padding(6, 12),
+								).OnClick(func() {
+									m.ResetFilters()
+								}).Children(func() {
+									myui.Text("重置全部筛选").Style(s.FontSize(12), s.TextColor(colTextPrimary))
+								})
 							})
 						})
 					})

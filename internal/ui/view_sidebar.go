@@ -34,16 +34,16 @@ func renderSidebar(m *MailModel) {
 		s.BorderWidth(0, 1, 0, 0),
 		s.BorderColor(colBorder),
 	).Children(func() {
-		// 顶部标题栏安全区（舒展留白承接 macOS 红绿灯并支持拖动窗口，保持与中/右栏顶部基准一致）
+		// 顶部标题栏安全区（与中栏 50px 标题栏等高，保证下方「写邮件/刷新」与中栏搜索框像素级垂直对齐）
 		myui.Row().Style(
 			s.Width(s.Fill),
-			s.Height(48),
+			s.Height(50),
 		).DragWindow()
 
-		// 顶部操作行：全应用统一「写邮件」主按钮 + 刷新按钮
+		// 顶部操作行：全应用统一「写邮件」主按钮 + 同曲率正圆刷新按钮
 		myui.Row().Style(
 			s.Width(s.Fill),
-			s.Padding(2, 12, 14, 12),
+			s.Padding(4, 12, 10, 12),
 			s.Gap(8),
 			s.Align(s.Center),
 		).Children(func() {
@@ -51,11 +51,12 @@ func renderSidebar(m *MailModel) {
 				m.OpenCompose("", "", "")
 			})
 
-			// 刷新按钮（有界 520ms 顺时针旋转一次，同步中轻亮品牌羽色，绝无后台空转）
+			// 刷新按钮（34x34 全圆角正圆，与左侧全胶囊「写邮件」曲率一致；有界 520ms 顺时针旋转一次，零后台空转）
 			myui.Row().Style(
 				styleSecondaryBtn,
 				s.Width(34),
 				s.Height(34),
+				s.Radius(999),
 				centerBoth,
 			).Tooltip("同步所有邮箱").OnClick(func() {
 				m.RefreshInbox()

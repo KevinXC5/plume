@@ -666,6 +666,110 @@ func (e *Engine) RecentlySyncedFolder(accountID, folderID string, within time.Du
 
 // SyncAccount 同步单个账号的指定文件夹（默认 INBOX），支持流式批次增量合并、历史分页游标与局部缓存更新，
 // 绝不擦除其他已预同步文件夹或已翻页加载的历史邮件。
+// SearchAccount 对指定账号执行云端 IMAP 全文检索并安全合并结果进内存缓存：
+// - folderID 非空时仅检索该目录；
+// - folderID 为空时智能覆盖主要目录（Gmail 优先 [Gmail]/All Mail，其余邮箱覆盖收件箱 + 已发送 + 归档）。
+func (e *Engine) SearchAccount(ctx context.Context, accountID, folderID, query string, maxResults int) ([]Message, error) {
+	q := strings.TrimSpace(query)
+	if q == "" || accountID == "" {
+		return nil, nil
+	}
+	if maxResults <= 0 {
+		maxResults = 30
+	}
+
+	var targetFolders []string
+	if f := strings.TrimSpace(folderID); f != "" {
+		targetFolders = []string{f}
+	} else {
+		_, acct, err := e.providerFor(accountID)
+		if err != nil {
+			return nil, err
+		}
+		folders := e.FoldersFor(accountID)
+		targetFolders = pickSearchFolders(acct.Provider, folders)
+	}
+
+	var (
+		all     []Message
+		seen    = make(map[string]bool)
+		lastErr error
+	)
+	for _, box := range targetFolders {
+		if ctx.Err() != nil {
+			break
+		}
+		res, err := e.SyncAccount(ctx, accountID, SyncOptions{
+			FolderID:   box,
+			Query:      q,
+			MaxResults: maxResults,
+		})
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if res == nil || len(res.Messages) == 0 {
+			continue
+		}
+		for _, m := range res.Messages {
+			if !seen[m.ID] {
+				seen[m.ID] = true
+				all = append(all, m)
+			}
+		}
+	}
+
+	if len(all) > 0 {
+		e.externalizeMessages(all)
+		e.mu.Lock()
+		e.messages[accountID] = mergeFolderMessages(e.messages[accountID], all)
+		e.mu.Unlock()
+		sort.SliceStable(all, func(i, j int) bool {
+			return all[i].Date.After(all[j].Date)
+		})
+	}
+	if len(all) == 0 && lastErr != nil {
+		return nil, lastErr
+	}
+	return all, nil
+}
+
+// pickSearchFolders 为全局云端搜索选择覆盖最全且不重复拉取的目录集合。
+func pickSearchFolders(provider ProviderType, folders []Folder) []string {
+	var inboxID, sentID, archiveID string
+	for _, f := range folders {
+		switch f.Role {
+		case RoleInbox:
+			if inboxID == "" {
+				inboxID = f.ID
+			}
+		case RoleSent:
+			if sentID == "" {
+				sentID = f.ID
+			}
+		case RoleArchive:
+			if archiveID == "" {
+				archiveID = f.ID
+			}
+		}
+	}
+	if inboxID == "" {
+		inboxID = "INBOX"
+	}
+	// Gmail 的 [Gmail]/All Mail 已包含收件箱、已发送与归档全部邮件，一次 SEARCH 即可完整命中
+	if provider == ProviderGmail && archiveID != "" {
+		return []string{archiveID}
+	}
+	out := []string{inboxID}
+	if sentID != "" && !strings.EqualFold(sentID, inboxID) {
+		out = append(out, sentID)
+	}
+	if archiveID != "" && !strings.EqualFold(archiveID, inboxID) && !strings.EqualFold(archiveID, sentID) {
+		out = append(out, archiveID)
+	}
+	return out
+}
+
 func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOptions) (*SyncResult, error) {
 	targetBox := strings.TrimSpace(opts.FolderID)
 	if targetBox == "" {

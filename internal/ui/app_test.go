@@ -302,3 +302,53 @@ func TestMultiSelectAndBatchContextActions(t *testing.T) {
 
 	assertZeroSignalViolations(t, tt)
 }
+
+func TestFullFieldAndRemoteHitSearch(t *testing.T) {
+	m := NewMailModel(nil, true)
+	tt := myui.NewTester(BuildAppView(m), 1440, 900)
+	tt.Advance(200 * time.Millisecond)
+
+	// 构造覆盖收件人、抄送、已发送目录与远端命中缓存的测试邮件
+	msgs := []mail.Message{
+		{
+			ID:         "m-to",
+			AccountID:  "demo-work",
+			FromName:   "刘朝阳",
+			FromEmail:  "lcy@example.com",
+			To:         []string{"郭涛 <guotao@example.com>"},
+			Subject:    "项目规范同步",
+			FolderRole: mail.RoleInbox,
+		},
+		{
+			ID:         "m-sent-cc",
+			AccountID:  "demo-work",
+			FromName:   "我",
+			FromEmail:  "me@example.com",
+			Cc:         []string{"郭涛 <guotao@example.com>"},
+			Subject:    "季度总结",
+			FolderRole: mail.RoleSent,
+		},
+		{
+			ID:         "m-remote-only",
+			AccountID:  "demo-work",
+			FromName:   "系统通知",
+			FromEmail:  "sys@example.com",
+			Subject:    "纯 HTML 正文命中",
+			FolderRole: mail.RoleInbox,
+		},
+	}
+	m.messages.Set(msgs)
+	m.remoteSearchQuery.Set("郭涛")
+	m.remoteSearchHits.Set(map[string]bool{"m-remote-only": true})
+	m.searchQuery.Set("郭涛")
+	tt.Advance(200 * time.Millisecond)
+
+	got := m.filteredMessages.Peek()
+	if len(got) != 3 {
+		t.Fatalf("在所有收件箱搜索「郭涛」应同时命中收件人、已发送抄送与远端命中共 3 封，实际=%d (%+v)", len(got), got)
+	}
+
+	m.searchQuery.Set("")
+	tt.Advance(150 * time.Millisecond)
+	assertZeroSignalViolations(t, tt)
+}

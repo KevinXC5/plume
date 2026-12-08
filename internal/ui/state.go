@@ -72,7 +72,10 @@ type MailModel struct {
 	activeAccountID *myui.Signal[string] // "" 表示全部账号
 	activeFolderID  *myui.Signal[string] // ScopeAccountFolder 时表示具体某账号的远端文件夹 ID
 	activeFolderTxt *myui.Signal[string]
-	searchQuery     *myui.Signal[string]
+	searchQuery       *myui.Signal[string]
+	remoteSearchBusy  *myui.Signal[bool]
+	remoteSearchQuery *myui.Signal[string]
+	remoteSearchHits  *myui.Signal[map[string]bool]
 	selectedID        *myui.Signal[string]
 	selectedIDs       *myui.Signal[map[string]bool]
 	selectionAnchorID string
@@ -272,6 +275,12 @@ type MailModel struct {
 	contactDialogEmail  *myui.Signal[string]
 	contactDialogSearch *myui.Signal[string]
 
+	// 云端搜索防抖与并发取消控制（仅在用户输入/回车搜索时临时运行，零常驻轮询）
+	searchOpMu          sync.Mutex
+	searchOpSeq         uint64
+	searchOpCancel      context.CancelFunc
+	searchDebounceTimer *time.Timer
+
 	// 主窗口上次大小、位置与最大化状态记忆（重启后精确还原）
 	winGeomMu   sync.Mutex
 	winWidth    int
@@ -440,6 +449,9 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		activeFolderID:         myui.NewSignal(""),
 		activeFolderTxt:        myui.NewSignal(""),
 		searchQuery:            myui.NewSignal(""),
+		remoteSearchBusy:       myui.NewSignal(false),
+		remoteSearchQuery:      myui.NewSignal(""),
+		remoteSearchHits:       myui.NewSignalFunc(map[string]bool{}, nil),
 		selectedID:             myui.NewSignal(initSelected),
 		selectedIDs:            myui.NewSignalFunc(map[string]bool{}, nil),
 		selectionAnchorID:      initSelected,
@@ -675,6 +687,8 @@ func (m *MailModel) initMemos() {
 		acctID := m.activeAccountID.Get()
 		folderID := m.activeFolderID.Get()
 		q := strings.ToLower(strings.TrimSpace(m.searchQuery.Get()))
+		remoteQ := m.remoteSearchQuery.Get()
+		remoteHits := m.remoteSearchHits.Get()
 		onlyUnread := m.filterOnlyUnread.Get()
 		onlyAttach := m.filterOnlyAttach.Get()
 		onlyStar := m.filterOnlyStar.Get()
@@ -693,7 +707,12 @@ func (m *MailModel) initMemos() {
 					continue
 				}
 			} else {
-				if !matchQuickView(e, view) {
+				// 在「所有收件箱」输入搜索词时，跨目录检索全部非废纸篓/非垃圾邮件（含收件箱、已发送、归档等）
+				if q != "" && view == ViewAllInbox {
+					if e.Deleted || e.FolderRole == mail.RoleTrash || e.FolderRole == mail.RoleSpam {
+						continue
+					}
+				} else if !matchQuickView(e, view) {
 					continue
 				}
 				// 全局快捷视图对跨 Gmail 多标签（如 INBOX 与 所有邮件）同一封邮件去重
@@ -711,8 +730,8 @@ func (m *MailModel) initMemos() {
 				continue
 			}
 			if q != "" {
-				hay := strings.ToLower(e.FromName + " " + e.FromEmail + " " + e.Subject + " " + e.Snippet + " " + e.AccountLabel)
-				if !strings.Contains(hay, q) {
+				matchedRemote := remoteQ == q && remoteHits[e.ID]
+				if !matchedRemote && !messageMatchesQuery(e, q) {
 					continue
 				}
 			}
@@ -2280,44 +2299,186 @@ func (m *MailModel) presyncAllAccounts() {
 	debug.FreeOSMemory()
 }
 
-// SearchRemote 在按回车时向远端 Gmail 执行全文检索并合并结果。
+// messageMatchesQuery 本地全字段匹配：覆盖发件人、收件人、抄送、主题、摘要、纯文本正文、附件文件名与账号标签。
+func messageMatchesQuery(e mail.Message, q string) bool {
+	if q == "" {
+		return true
+	}
+	if strings.Contains(strings.ToLower(e.FromName), q) ||
+		strings.Contains(strings.ToLower(e.FromEmail), q) ||
+		strings.Contains(strings.ToLower(e.Subject), q) ||
+		strings.Contains(strings.ToLower(e.Snippet), q) ||
+		strings.Contains(strings.ToLower(e.AccountLabel), q) ||
+		strings.Contains(strings.ToLower(e.BodyText), q) {
+		return true
+	}
+	for _, addr := range e.To {
+		if strings.Contains(strings.ToLower(addr), q) {
+			return true
+		}
+	}
+	for _, addr := range e.Cc {
+		if strings.Contains(strings.ToLower(addr), q) {
+			return true
+		}
+	}
+	for _, att := range e.Attachments {
+		if strings.Contains(strings.ToLower(att.Filename), q) {
+			return true
+		}
+	}
+	return false
+}
+
+// ScheduleRemoteSearch 在搜索框内容变化时做 450ms 防抖自动触发云端搜索；清空时立即取消在途搜索并复位。
+func (m *MailModel) ScheduleRemoteSearch() {
+	q := strings.TrimSpace(m.searchQuery.Peek())
+	m.searchOpMu.Lock()
+	if m.searchDebounceTimer != nil {
+		m.searchDebounceTimer.Stop()
+		m.searchDebounceTimer = nil
+	}
+	if q == "" {
+		if m.searchOpCancel != nil {
+			m.searchOpCancel()
+			m.searchOpCancel = nil
+		}
+		m.searchOpSeq++
+		m.searchOpMu.Unlock()
+		m.remoteSearchBusy.Set(false)
+		m.remoteSearchQuery.Set("")
+		m.remoteSearchHits.Set(map[string]bool{})
+		return
+	}
+	// 纯 ASCII 至少 2 个字符才自动搜云端；中文等非 ASCII 1 个字符起即自动触发
+	runeCount := len([]rune(q))
+	hasNonASCII := false
+	for _, r := range q {
+		if r > 0x7F {
+			hasNonASCII = true
+			break
+		}
+	}
+	if !hasNonASCII && runeCount < 2 {
+		m.searchOpMu.Unlock()
+		return
+	}
+	if m.engine == nil || m.isDemoMode.Peek() {
+		m.searchOpMu.Unlock()
+		return
+	}
+	expected := q
+	m.searchDebounceTimer = time.AfterFunc(450*time.Millisecond, func() {
+		m.dispatch(func() {
+			if strings.TrimSpace(m.searchQuery.Peek()) == expected {
+				m.searchRemoteInternal(false)
+			}
+		})
+	})
+	m.searchOpMu.Unlock()
+}
+
+// SearchRemote 在按回车或点击重试时立即并发向远端 IMAP 执行全字段、多目录检索并合并结果。
 func (m *MailModel) SearchRemote() {
+	m.searchRemoteInternal(true)
+}
+
+func (m *MailModel) searchRemoteInternal(manual bool) {
 	q := strings.TrimSpace(m.searchQuery.Peek())
 	if q == "" || m.engine == nil || m.isDemoMode.Peek() {
 		return
 	}
-	accts := m.engine.Accounts()
-	m.syncing.Set(true)
-	m.syncStatus.Set("正在远端搜索…")
+	m.searchOpMu.Lock()
+	if m.searchDebounceTimer != nil {
+		m.searchDebounceTimer.Stop()
+		m.searchDebounceTimer = nil
+	}
+	if m.searchOpCancel != nil {
+		m.searchOpCancel()
+		m.searchOpCancel = nil
+	}
+	m.searchOpSeq++
+	seq := m.searchOpSeq
+	ctx, cancel := context.WithTimeout(context.Background(), 28*time.Second)
+	m.searchOpCancel = cancel
+	m.searchOpMu.Unlock()
+
+	isCurrent := func() bool {
+		m.searchOpMu.Lock()
+		ok := m.searchOpSeq == seq
+		m.searchOpMu.Unlock()
+		return ok
+	}
+
+	allAccts := m.engine.Accounts()
+	activeAcctID := strings.TrimSpace(m.activeAccountID.Peek())
+	targetAccts := make([]mail.AccountConfig, 0, len(allAccts))
+	for _, a := range allAccts {
+		if activeAcctID == "" || a.ID == activeAcctID {
+			targetAccts = append(targetAccts, a)
+		}
+	}
+	if len(targetAccts) == 0 {
+		cancel()
+		return
+	}
+
+	folderID := ""
+	if m.activeScope.Peek() == ScopeAccountFolder {
+		folderID = strings.TrimSpace(m.activeFolderID.Peek())
+	}
+
+	m.remoteSearchBusy.Set(true)
+	m.syncStatus.Set("正在云端搜索…")
+
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		var matched []mail.Message
-		for _, a := range accts {
-			res, err := m.engine.SyncAccount(ctx, a.ID, mail.SyncOptions{Query: q, MaxResults: 25})
-			if err == nil && res != nil {
-				matched = append(matched, res.Messages...)
-			}
+		var (
+			mu      sync.Mutex
+			wg      sync.WaitGroup
+			matched []mail.Message
+		)
+		for _, acct := range targetAccts {
+			acct := acct
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				msgs, err := m.engine.SearchAccount(ctx, acct.ID, folderID, q, 35)
+				if err != nil || len(msgs) == 0 {
+					return
+				}
+				mu.Lock()
+				matched = append(matched, msgs...)
+				mu.Unlock()
+			}()
+		}
+		wg.Wait()
+		if !isCurrent() {
+			return
+		}
+
+		hitSet := make(map[string]bool, len(matched))
+		for _, e := range matched {
+			hitSet[e.ID] = true
+		}
+		if len(matched) > 0 {
+			m.reloadFromEngine()
 		}
 		m.dispatch(func() {
-			m.syncing.Set(false)
+			if !isCurrent() {
+				return
+			}
+			m.remoteSearchBusy.Set(false)
 			m.syncStatus.Set("")
-			if len(matched) > 0 {
-				cur := m.messages.Peek()
-				byID := make(map[string]mail.Message, len(cur)+len(matched))
-				for _, e := range cur {
-					byID[e.ID] = e
+			m.remoteSearchQuery.Set(strings.ToLower(q))
+			m.remoteSearchHits.Set(hitSet)
+			m.ensureSelectionVisible()
+			if manual {
+				if len(matched) > 0 {
+					m.Notify(fmt.Sprintf("云端找到 %d 封匹配邮件", len(matched)))
+				} else if len(m.filteredMessages.Peek()) == 0 {
+					m.Notify("云端未找到包含「" + q + "」的邮件")
 				}
-				for _, e := range matched {
-					byID[e.ID] = e
-				}
-				merged := make([]mail.Message, 0, len(byID))
-				for _, e := range byID {
-					merged = append(merged, e)
-				}
-				m.messages.Set(merged)
-				m.ensureSelectionVisible()
-				m.Notify(fmt.Sprintf("远端找到 %d 封匹配邮件", len(matched)))
 			}
 		})
 	}()

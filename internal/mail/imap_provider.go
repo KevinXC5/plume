@@ -366,23 +366,16 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 		)
 
 		if q != "" {
-			// 搜索模式：保持既有远端 SEARCH + 一次性拉取逻辑
+			// 搜索模式：优先 RFC 3501 全文 TEXT 检索（覆盖主题/发件人/收件人/抄送/正文），
+			// 若部分 IMAP 服务器对 TEXT 支持不佳或返回空结果，自动回退多字段 OR / 逐字段检索。
 			if sel.NumMessages > 0 {
-				var seqSet imap.SeqSet
-				sr, serr := c.Search(&imap.SearchCriteria{
-					Or: [][2]imap.SearchCriteria{{
-						{Header: []imap.SearchCriteriaHeaderField{{Key: "Subject", Value: q}}},
-						{Header: []imap.SearchCriteriaHeaderField{{Key: "From", Value: q}}},
-					}},
-				}, nil).Wait()
-				if serr == nil && len(sr.AllSeqNums()) > 0 {
-					nums := sr.AllSeqNums()
+				nums, serr := searchMailboxSeqNumsLocked(c, q)
+				if serr == nil && len(nums) > 0 {
 					if len(nums) > maxResults {
 						nums = nums[len(nums)-maxResults:]
 					}
+					var seqSet imap.SeqSet
 					seqSet.AddNum(nums...)
-				}
-				if len(seqSet) > 0 {
 					fetched, err := c.Fetch(seqSet, fetchOpts).Collect()
 					if err != nil {
 						return fmt.Errorf("拉取邮件内容失败: %w", err)
@@ -493,6 +486,70 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 		return nil
 	})
 	return result, err
+}
+
+// searchMailboxSeqNumsLocked 对当前已选中的 IMAP 文件夹执行高兼容度全文检索：
+// 1. 优先使用 RFC 3501 `TEXT` 一次覆盖所有邮件头（Subject/From/To/Cc 等）与正文；
+// 2. 若服务器不支持 TEXT 或返回空结果，回退至多字段 OR（Subject/From/To/Cc/Body）；
+// 3. 若服务器拒绝嵌套 OR，再降级逐字段查询并去重排序返回。
+func searchMailboxSeqNumsLocked(c *imapclient.Client, q string) ([]uint32, error) {
+	if sr, err := c.Search(&imap.SearchCriteria{Text: []string{q}}, nil).Wait(); err == nil {
+		if nums := sr.AllSeqNums(); len(nums) > 0 {
+			sort.Slice(nums, func(i, j int) bool { return nums[i] < nums[j] })
+			return nums, nil
+		}
+	}
+
+	multiOr := &imap.SearchCriteria{
+		Or: [][2]imap.SearchCriteria{{
+			{Or: [][2]imap.SearchCriteria{{
+				{Or: [][2]imap.SearchCriteria{{
+					{Header: []imap.SearchCriteriaHeaderField{{Key: "Subject", Value: q}}},
+					{Header: []imap.SearchCriteriaHeaderField{{Key: "From", Value: q}}},
+				}}},
+				{Or: [][2]imap.SearchCriteria{{
+					{Header: []imap.SearchCriteriaHeaderField{{Key: "To", Value: q}}},
+					{Header: []imap.SearchCriteriaHeaderField{{Key: "Cc", Value: q}}},
+				}}},
+			}}},
+			{Body: []string{q}},
+		}},
+	}
+	if sr, err := c.Search(multiOr, nil).Wait(); err == nil {
+		nums := sr.AllSeqNums()
+		sort.Slice(nums, func(i, j int) bool { return nums[i] < nums[j] })
+		return nums, nil
+	}
+
+	// 兼容拒绝嵌套 OR 的旧版 IMAP 服务器：逐字段检索并合并去重
+	singles := []*imap.SearchCriteria{
+		{Header: []imap.SearchCriteriaHeaderField{{Key: "Subject", Value: q}}},
+		{Header: []imap.SearchCriteriaHeaderField{{Key: "From", Value: q}}},
+		{Header: []imap.SearchCriteriaHeaderField{{Key: "To", Value: q}}},
+		{Header: []imap.SearchCriteriaHeaderField{{Key: "Cc", Value: q}}},
+		{Body: []string{q}},
+	}
+	seen := make(map[uint32]bool)
+	var out []uint32
+	var lastErr error
+	for _, crit := range singles {
+		sr, err := c.Search(crit, nil).Wait()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		for _, n := range sr.AllSeqNums() {
+			if !seen[n] {
+				seen[n] = true
+				out = append(out, n)
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	if len(out) == 0 && lastErr != nil {
+		return nil, lastErr
+	}
+	return out, nil
 }
 
 func sortFolders(folders []Folder) {

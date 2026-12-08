@@ -95,4 +95,22 @@ func TestNeedsFullBodyPreserveAndPromotionBox(t *testing.T) {
 	if promo != "广告邮件" {
 		t.Fatalf("应识别到 广告邮件 目录，实际=%q", promo)
 	}
+
+	// 5. 云端搜索目录选择：Gmail 优先 All Mail，其他邮局覆盖收件箱+已发送+归档
+	gmailBoxes := pickSearchFolders(ProviderGmail, []Folder{
+		{ID: "INBOX", Role: RoleInbox},
+		{ID: "[Gmail]/Sent Mail", Role: RoleSent},
+		{ID: "[Gmail]/All Mail", Role: RoleArchive},
+	})
+	if len(gmailBoxes) != 1 || gmailBoxes[0] != "[Gmail]/All Mail" {
+		t.Fatalf("Gmail 搜索目录应优先 All Mail，实际=%v", gmailBoxes)
+	}
+	corpBoxes := pickSearchFolders(ProviderIMAP, []Folder{
+		{ID: "INBOX", Role: RoleInbox},
+		{ID: "Sent Items", Role: RoleSent},
+		{ID: "Archive", Role: RoleArchive},
+	})
+	if len(corpBoxes) != 3 || corpBoxes[0] != "INBOX" || corpBoxes[1] != "Sent Items" || corpBoxes[2] != "Archive" {
+		t.Fatalf("企业邮局搜索目录应覆盖收件箱/已发送/归档，实际=%v", corpBoxes)
+	}
 }
