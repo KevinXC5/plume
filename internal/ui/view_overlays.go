@@ -288,6 +288,7 @@ func renderComposeDialog(m *MailModel) {
 					s.Hover(s.Background(colSubtleBg)), myui.Animate(trTactile),
 				).OnClick(func() {
 					m.confirmSendPending.Set(false)
+					m.composeFromMenuOpen.Set(false)
 					m.composeOpen.Set(false)
 				}).Children(func() {
 					myui.Icon(icoClose).Style(s.Width(14), s.Height(14), s.TextColor(colTextMuted))
@@ -310,17 +311,27 @@ func renderComposeDialog(m *MailModel) {
 			renderComposeFieldRow("主题：", "输入邮件主题", m.composeSubject)
 			myui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(colBorderSubtle))
 
-			// 第 4 行：发件人切换 + 签名快捷开关（1:1 呼应 Apple Mail）
+			// 第 4 行：发件人下拉选择 + 签名快捷开关（1:1 呼应 Apple Mail）
 			myui.Row().Style(s.Width(s.Fill), s.Height(33), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
 				myui.Row().Style(s.Align(s.Center), s.Gap(10), s.MinWidth(0), s.Grow(1)).Children(func() {
 					myui.Text("发件人：").Style(s.Width(52), s.NoShrink(true), s.FontSize(12.5), s.TextColor(colTextMuted))
-					myui.Row().Style(
+					fromTrigger := myui.Row().Style(
 						s.Padding(2, 6), s.Radius(6), s.Align(s.Center), s.Gap(5),
 						s.Cursor(s.CursorPointer),
+						s.Background(func() s.Color {
+							if m.composeFromMenuOpen.Get() {
+								return colSubtleBg
+							}
+							return s.Transparent
+						}),
 						s.Hover(s.Background(colSubtleBg)),
+						s.Pressed(s.Scale(0.98)),
 						myui.Animate(trTactile),
-					).Tooltip("点击切换发件邮箱").OnClick(func() {
-						m.CycleComposeAccount()
+					).Tooltip("选择发件邮箱").OnClick(func() {
+						if len(m.accounts.Peek()) <= 1 {
+							return
+						}
+						m.composeFromMenuOpen.Set(!m.composeFromMenuOpen.Peek())
 					}).Children(func() {
 						myui.Text(func() string {
 							fromID := m.composeFromID.Get()
@@ -337,6 +348,82 @@ func renderComposeDialog(m *MailModel) {
 						}).Style(s.FontSize(13), s.TextColor(colTextPrimary), s.SingleLine(true))
 						myui.Show(func() bool { return len(m.accounts.Get()) > 1 }, func() {
 							myui.Icon(icoChevronDown).Style(s.Width(11.5), s.Height(11.5), s.TextColor(colTextMuted))
+						})
+					})
+
+					myui.Popover(fromTrigger, m.composeFromMenuOpen, func(panel myui.Element) {
+						styleArcPopover(panel, 308)
+						myui.For(m.accounts, func(a mail.AccountConfig) string { return a.ID }, func(a mail.AccountConfig) {
+							acct := a
+							dotColor := colAccentBlue
+							if strings.TrimSpace(acct.ColorHex) != "" {
+								dotColor = s.Hex(acct.ColorHex)
+							}
+							tag := strings.TrimSpace(acct.Label)
+							if tag == "" || strings.EqualFold(tag, acct.Email) {
+								tag = ""
+							}
+							isSelected := myui.NewMemo(func() bool {
+								fromID := m.composeFromID.Get()
+								if fromID == "" {
+									if accts := m.accounts.Get(); len(accts) > 0 {
+										return accts[0].ID == acct.ID
+									}
+									return false
+								}
+								return fromID == acct.ID
+							})
+							myui.Row().Style(
+								s.Width(s.Fill),
+								s.Height(34),
+								s.Padding(0, 8),
+								s.Radius(7),
+								s.Align(s.Center),
+								s.Justify(s.SpaceBetween),
+								s.Gap(8),
+								s.Cursor(s.CursorPointer),
+								s.Background(func() s.Color {
+									if isSelected.Get() {
+										return colAccentSoft
+									}
+									return s.Transparent
+								}),
+								s.Hover(s.Background(colSubtleBg)),
+								s.Pressed(s.Scale(0.98)),
+								myui.Animate(trTactile),
+							).OnClick(func() {
+								m.SelectComposeAccount(acct.ID)
+							}).Children(func() {
+								myui.Row().Style(s.Align(s.Center), s.Gap(8), s.Grow(1), s.MinWidth(0)).Children(func() {
+									myui.Box().Style(s.Width(7), s.Height(7), s.Radius(4), s.Background(dotColor), s.NoShrink(true))
+									myui.Text(acct.Email).Style(
+										s.FontSize(12.5),
+										s.FontWeight(func() s.Weight {
+											if isSelected.Get() {
+												return s.Medium
+											}
+											return s.Regular
+										}),
+										s.TextColor(colTextPrimary),
+										s.SingleLine(true),
+										s.MinWidth(0),
+										s.Grow(1),
+									)
+									if tag != "" {
+										myui.Text(tag).Style(
+											s.Padding(1, 6),
+											s.Radius(5),
+											s.Background(colSubtleBg),
+											s.FontSize(10.5),
+											s.TextColor(colTextMuted),
+											s.NoShrink(true),
+										)
+									}
+								})
+								myui.Show(isSelected, func() {
+									myui.Icon(icoCheck).Style(s.Width(13.5), s.Height(13.5), s.TextColor(colAccentBlue), s.NoShrink(true))
+								})
+							})
 						})
 					})
 				})

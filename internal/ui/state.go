@@ -202,6 +202,7 @@ type MailModel struct {
 
 	// 撰写 / 回复 / 转发标准邮件弹窗
 	composeOpen         *myui.Signal[bool]
+	composeFromMenuOpen *myui.Signal[bool]
 	composeTitle        *myui.Signal[string] // "新建邮件" | "回复" | "回复全部" | "转发"
 	composeFromID       *myui.Signal[string]
 	composeTo           *myui.Signal[string]
@@ -637,6 +638,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		snoozeMenuOpen:         myui.NewSignal(false),
 		moreMenuOpen:           myui.NewSignal(false),
 		composeOpen:            myui.NewSignal(false),
+		composeFromMenuOpen:    myui.NewSignal(false),
 		composeTitle:           myui.NewSignal("新建邮件"),
 		composeFromID:          myui.NewSignal(defaultFrom),
 		composeTo:              myui.NewSignal(""),
@@ -4321,6 +4323,7 @@ func (m *MailModel) OpenReplyCompose(mode, presetBody string) {
 	}
 	m.composeAttachments.Set(nil)
 	m.composeDraftState.Set(ActionIdle)
+	m.composeFromMenuOpen.Set(false)
 	m.composeOpen.Set(true)
 }
 
@@ -4814,10 +4817,37 @@ func (m *MailModel) OpenCompose(to, subject, body string) {
 	m.composeThreadID.Set("")
 	m.composeAttachments.Set(nil)
 	m.composeDraftState.Set(ActionIdle)
+	m.composeFromMenuOpen.Set(false)
 	m.composeOpen.Set(true)
 }
 
-// CycleComposeAccount 在撰写/回复弹窗切换发件账号，并自动将正文签名同步切换为新账号的独立签名。
+// SelectComposeAccount 在撰写/回复弹窗选择指定发件账号，并自动将正文签名同步切换为新账号的独立签名。
+func (m *MailModel) SelectComposeAccount(accountID string) {
+	m.composeFromMenuOpen.Set(false)
+	targetID := strings.TrimSpace(accountID)
+	if targetID == "" {
+		return
+	}
+	accts := m.accounts.Peek()
+	if !hasAccountID(accts, targetID) {
+		return
+	}
+	oldID := m.resolveComposeFromID(m.composeFromID.Peek())
+	if targetID == oldID {
+		return
+	}
+	m.composeFromID.Set(targetID)
+
+	body := m.composeBody.Peek()
+	if oldCfg, ok := m.AccountSignatureFor(oldID); ok {
+		body = stripSignatureBlock(body, oldCfg.Text)
+	}
+	nextBody, sigOn := m.applyDefaultAccountSignature(body, targetID)
+	m.composeSigEnabled.Set(sigOn)
+	m.composeBody.Set(nextBody)
+}
+
+// CycleComposeAccount 在撰写/回复弹窗顺次切换发件账号，并自动将正文签名同步切换为新账号的独立签名。
 func (m *MailModel) CycleComposeAccount() {
 	accts := m.accounts.Peek()
 	if len(accts) <= 1 {
@@ -4831,18 +4861,7 @@ func (m *MailModel) CycleComposeAccount() {
 			break
 		}
 	}
-	if nextID == oldID {
-		return
-	}
-	m.composeFromID.Set(nextID)
-
-	body := m.composeBody.Peek()
-	if oldCfg, ok := m.AccountSignatureFor(oldID); ok {
-		body = stripSignatureBlock(body, oldCfg.Text)
-	}
-	nextBody, sigOn := m.applyDefaultAccountSignature(body, nextID)
-	m.composeSigEnabled.Set(sigOn)
-	m.composeBody.Set(nextBody)
+	m.SelectComposeAccount(nextID)
 }
 
 func (m *MailModel) SendComposedEmail(asDraft bool) {
@@ -4915,6 +4934,7 @@ func (m *MailModel) SendComposedEmail(asDraft bool) {
 			msgTxt = "已保存至草稿箱"
 		}
 		m.appendLocalSent(fromAcct.ID, fromAcct.Label, fromAcct.ColorHex, toList, sub, body, role)
+		m.composeFromMenuOpen.Set(false)
 		m.composeOpen.Set(false)
 		m.composeTo.Set("")
 		m.composeCc.Set("")
@@ -4979,6 +4999,7 @@ func (m *MailModel) SendComposedEmail(asDraft bool) {
 				time.AfterFunc(500*time.Millisecond, func() {
 					m.dispatch(func() {
 						m.composeDraftState.Set(ActionIdle)
+						m.composeFromMenuOpen.Set(false)
 						m.composeOpen.Set(false)
 						m.resetComposeFields()
 					})
@@ -4991,6 +5012,7 @@ func (m *MailModel) SendComposedEmail(asDraft bool) {
 			time.AfterFunc(650*time.Millisecond, func() {
 				m.dispatch(func() {
 					m.composeSendState.Set(ActionIdle)
+					m.composeFromMenuOpen.Set(false)
 					m.composeOpen.Set(false)
 					m.resetComposeFields()
 				})

@@ -764,9 +764,21 @@ func TestPerAccountSignaturesAndComposeSync(t *testing.T) {
 		t.Fatalf("重新开启签名应恢复附加账号 A 签名，body=%q", m.composeBody.Peek())
 	}
 
-	// 4. 在撰写窗内切换发件账号到未配置签名的账号 B，应自动剥离旧签名并切为关闭态
-	m.CycleComposeAccount()
+	// 4. 点击撰写窗内的发件人下拉触发器应弹出账号选择菜单，选择未配置签名的账号 B 后自动剥离旧签名并收起菜单
+	if err := tt.Click(acctA.Email); err != nil {
+		t.Fatalf("点击发件人下拉触发器失败: %v", err)
+	}
 	tt.Advance(200 * time.Millisecond)
+	if !m.composeFromMenuOpen.Peek() {
+		t.Fatal("点击发件人后应展开发件账号下拉选择菜单")
+	}
+	if err := tt.Click(acctB.Email); err != nil {
+		t.Fatalf("在发件人下拉菜单中点击账号 B 失败: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if m.composeFromMenuOpen.Peek() {
+		t.Fatal("选中发件账号后应自动收起下拉选择菜单")
+	}
 	if m.composeFromID.Peek() != acctB.ID {
 		t.Fatalf("切换发件账号后应为 %s，实际=%s", acctB.ID, m.composeFromID.Peek())
 	}
