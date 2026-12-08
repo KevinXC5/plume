@@ -190,10 +190,12 @@ func renderReaderToolbar(m *MailModel) {
 					},
 				},
 				{
-					ID:        "snooze",
-					Icon:      icoClock,
-					Label:     "稍后",
-					AnchorRef: &snoozeBtn,
+					ID:                   "snooze",
+					Icon:                 icoClock,
+					Label:                "稍后",
+					ActiveFn:             m.snoozeMenuOpen.Get,
+					KeepExpandedOnActive: true,
+					AnchorRef:            &snoozeBtn,
 					OnClick: func() {
 						m.snoozeMenuOpen.Set(!m.snoozeMenuOpen.Peek())
 					},
@@ -228,10 +230,21 @@ func renderReaderToolbar(m *MailModel) {
 				})
 			})
 
-			moreBtn := myui.Row().Style(styleToolbarIconBtn).Tooltip("更多操作").OnClick(func() {
-				m.moreMenuOpen.Set(!m.moreMenuOpen.Peek())
-			}).Children(func() {
-				myui.Icon(icoMore).Style(s.Width(15.5), s.Height(15.5), s.TextColor(colTextSecondary))
+			var moreBtn myui.Element
+			moreHovered := myui.NewSignal("")
+			renderArcExpandingButtonGroup(moreHovered, nil, []ArcExpandingAction{
+				{
+					ID:                   "more",
+					Icon:                 icoMore,
+					Label:                "更多",
+					CollapsedWidth:       24,
+					ActiveFn:             m.moreMenuOpen.Get,
+					KeepExpandedOnActive: true,
+					AnchorRef:            &moreBtn,
+					OnClick: func() {
+						m.moreMenuOpen.Set(!m.moreMenuOpen.Peek())
+					},
+				},
 			})
 			myui.Popover(moreBtn, m.moreMenuOpen, func(panel myui.Element) {
 				styleArcPopover(panel, 196)
@@ -282,21 +295,32 @@ func renderReaderToolbar(m *MailModel) {
 			})
 		})
 
-		// 右侧：AI 摘要纯图标按钮（与左侧工具栏图标同风格）
-		myui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
-			myui.Row().Style(styleToolbarIconBtn).Label("AI 摘要").Tooltip("AI 摘要").OnClick(func() {
-				m.ToggleAISummary()
-			}).Children(func() {
-				myui.Icon(icoSparkles).Style(
-					s.Width(15.5),
-					s.Height(15.5),
-					s.TextColor(func() s.Color {
+		// 右侧：AI 摘要可展开胶囊按钮（与左侧操作工具胶囊同源悬停展开与按压回弹动效）
+		myui.Row().Style(s.Align(s.Center), s.Gap(4), s.NoShrink(true)).Children(func() {
+			aiHovered := myui.NewSignal("")
+			renderArcExpandingButtonGroup(aiHovered, nil, []ArcExpandingAction{
+				{
+					ID:             "ai-summary",
+					Icon:           icoSparkles,
+					Label:          "AI 摘要",
+					CollapsedWidth: 24,
+					LabelFn: func() string {
 						if m.aiSummaryOpen.Get() {
+							return "收起摘要"
+						}
+						return "AI 摘要"
+					},
+					IconColorFn: func() s.Color {
+						if m.aiSummaryOpen.Get() || aiHovered.Get() == "ai-summary" {
 							return colAccentIndigo
 						}
 						return colTextSecondary
-					}),
-				)
+					},
+					ActiveFn: m.aiSummaryOpen.Get,
+					OnClick: func() {
+						m.ToggleAISummary()
+					},
+				},
 			})
 		})
 	})

@@ -154,10 +154,13 @@ type MailModel struct {
 	aiSummaryErr      *myui.Signal[string]
 
 	// Arc UI 邮件列表右键菜单与丝滑交互动效状态
-	contextMenu      *myui.Signal[MailContextMenuState]
-	hoveredMessageID *myui.Signal[string]
-	toolbarHoveredID *myui.Signal[string]
-	toolbarConfirmID *myui.Signal[string]
+	contextMenu          *myui.Signal[MailContextMenuState]
+	hoveredMessageID     *myui.Signal[string]
+	toolbarHoveredID     *myui.Signal[string]
+	toolbarConfirmID     *myui.Signal[string]
+	listToolbarHoveredID *myui.Signal[string]
+	listToolbarConfirmID *myui.Signal[string]
+	sidebarConfirmID     *myui.Signal[string]
 
 	// Arc UI 动态过程胶囊按钮状态机（Idle / Pending / Success / Error）
 	composeSendState  *myui.Signal[ActionBtnState]
@@ -607,6 +610,9 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		hoveredMessageID:       myui.NewSignal(""),
 		toolbarHoveredID:       myui.NewSignal(""),
 		toolbarConfirmID:       myui.NewSignal(""),
+		listToolbarHoveredID:   myui.NewSignal(""),
+		listToolbarConfirmID:   myui.NewSignal(""),
+		sidebarConfirmID:       myui.NewSignal(""),
 		composeSendState:       myui.NewSignal(ActionIdle),
 		composeDraftState:      myui.NewSignal(ActionIdle),
 		aiModelsState:          myui.NewSignal(ActionIdle),
@@ -3195,9 +3201,11 @@ func (m *MailModel) RefreshInbox() {
 			}
 			if syncErr != nil && n > 0 {
 				m.Notify(fmt.Sprintf("已完成 %d 个邮箱同步，部分邮箱超时", n))
+				m.flashSidebarConfirm("refresh")
 				return
 			}
 			m.Notify(fmt.Sprintf("已完成 %d 个邮箱同步", max(n, extraDone)))
+			m.flashSidebarConfirm("refresh")
 		})
 
 		// 只要有账号成功连接，即并发后台预热常用文件夹，绝不因单个慢邮箱超时而放弃其他正常邮箱
@@ -4194,6 +4202,7 @@ func (m *MailModel) MarkAllCurrentRead() {
 		}
 	}
 	m.Notify(fmt.Sprintf("已将 %d 封邮件设为已读", len(targets)))
+	m.flashListToolbarConfirm("mark-read")
 
 	if m.engine != nil {
 		go func(items []mail.Message) {
@@ -5526,16 +5535,34 @@ func (m *MailModel) flashActionState(sig *myui.Signal[ActionBtnState], state Act
 	})
 }
 
-// flashToolbarConfirm 为阅读栏 Expanding Button Group 提供点击后的原地确认反馈（1.1s 自动收回）。
-func (m *MailModel) flashToolbarConfirm(id string) {
-	m.toolbarConfirmID.Set(id)
+// flashExpandingConfirm 为 Expanding Button Group 提供点击后的原地绿色确认反馈（1.1s 自动收回）。
+func (m *MailModel) flashExpandingConfirm(sig *myui.Signal[string], id string) {
+	if sig == nil {
+		return
+	}
+	sig.Set(id)
 	time.AfterFunc(1100*time.Millisecond, func() {
 		m.dispatch(func() {
-			if m.toolbarConfirmID.Peek() == id {
-				m.toolbarConfirmID.Set("")
+			if sig.Peek() == id {
+				sig.Set("")
 			}
 		})
 	})
+}
+
+// flashToolbarConfirm 为阅读栏 Expanding Button Group 提供点击后的原地确认反馈（1.1s 自动收回）。
+func (m *MailModel) flashToolbarConfirm(id string) {
+	m.flashExpandingConfirm(m.toolbarConfirmID, id)
+}
+
+// flashListToolbarConfirm 为中栏顶部操作胶囊提供点击后的原地确认反馈（1.1s 自动收回）。
+func (m *MailModel) flashListToolbarConfirm(id string) {
+	m.flashExpandingConfirm(m.listToolbarConfirmID, id)
+}
+
+// flashSidebarConfirm 为左栏顶部刷新胶囊提供同步完成后的原地确认反馈（1.1s 自动收回）。
+func (m *MailModel) flashSidebarConfirm(id string) {
+	m.flashExpandingConfirm(m.sidebarConfirmID, id)
 }
 
 func (m *MailModel) checkUpdate() {

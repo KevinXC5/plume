@@ -226,17 +226,24 @@ func renderArcActionButton(spec ArcActionButtonSpec) {
 
 // ArcExpandingAction 定义 Expanding Button Group 中的单个可展开图标操作项。
 type ArcExpandingAction struct {
-	ID            string
-	Icon          *myui.SVG
-	IconFn        func() *myui.SVG // 可选动态图标（如星标实心/空心）
-	IconColorFn   func() s.Color   // 可选动态图标色
-	Label         string
-	LabelFn       func() string // 可选动态文案（如「标星 / 已标星」）
-	ConfirmLabel  string        // 可选原地确认文案（点击后短暂展开成绿色勾选）
-	ExpandedWidth float32       // 可选覆盖宽度；为 0 时按当前文案字符数精确自适应贴合
-	Danger        bool          // 危险操作（悬停时柔和红调）
-	OnClick       func()
-	AnchorRef     *myui.Element // 可选：传出元素引用供 Popover 锚定
+	ID                   string
+	Icon                 *myui.SVG
+	IconFn               func() *myui.SVG // 可选动态图标（如星标实心/空心）
+	IconColorFn          func() s.Color   // 可选动态图标色
+	IconRotateFn         func() float32   // 可选动态旋转角度（如刷新按钮有界 360° 旋转）
+	Label                string
+	LabelFn              func() string // 可选动态文案（如「标星 / 已标星」）
+	ConfirmLabel         string        // 可选原地确认文案（点击后短暂展开成绿色勾选）
+	Tooltip              string        // 可选提示文案（当空间受限无法展开文字时补充语义）
+	ExpandedWidth        float32       // 可选覆盖宽度；为 0 时按当前文案字符数精确自适应贴合
+	CollapsedWidth       float32       // 可选收起宽度；为 0 时默认 28px
+	Danger               bool          // 危险操作（悬停时柔和红调）
+	ActiveFn             func() bool   // 可选激活态（如 Popover 已打开或功能已开启）
+	KeepExpandedOnActive bool          // 激活态是否保持展宽（用于菜单打开期间维持展开态）
+	CanExpandFn          func() bool   // 可选是否允许展宽（窄宽边界时仅保留悬浮高亮与按压回弹）
+	BadgeDotFn           func() bool   // 可选右上角状态圆点（如筛选条件生效提示）
+	OnClick              func()
+	AnchorRef            *myui.Element // 可选：传出元素引用供 Popover 锚定
 }
 
 // estimateExpandedPillWidth 根据当前可见文案的真实字宽精确计算胶囊展开宽度，做到不截字也不多留空白。
@@ -386,12 +393,15 @@ func renderArcChip(label string, active func() bool, onClick func()) {
 }
 
 // renderArcExpandingButtonGroup 渲染对标 uiarc.dev/components/expanding-button-group 的胶囊按钮组：
-// 悬停某一项时平滑展宽并渐显文字，右侧相邻图标随之自然右移；支持点击后的原地绿色确认态。
+// 悬停某一项时平滑展宽并渐显文字，右侧相邻图标随之自然右移；支持点击后的原地绿色确认态、激活态高亮与图标微动效。
 func renderArcExpandingButtonGroup(
 	hoveredSig *myui.Signal[string],
 	confirmSig *myui.Signal[string],
 	items []ArcExpandingAction,
 ) {
+	if hoveredSig == nil {
+		hoveredSig = myui.NewSignal("")
+	}
 	myui.Row().Style(
 		s.Padding(2),
 		s.Radius(999),
@@ -400,6 +410,7 @@ func renderArcExpandingButtonGroup(
 		s.BorderColor(colBorder),
 		s.Align(s.Center),
 		s.Gap(2),
+		s.NoShrink(true),
 	).OnHover(func(in bool) {
 		if !in {
 			hoveredSig.Set("")
@@ -407,11 +418,29 @@ func renderArcExpandingButtonGroup(
 	}).Children(func() {
 		for _, rawItem := range items {
 			item := rawItem
+			collapsedW := item.CollapsedWidth
+			if collapsedW <= 0 {
+				collapsedW = 28
+			}
+			// 按收起态宽度精确居中 16px 图标，展开时左内边距不变，确保图标纹丝不动、零水平抖动
+			iconPadX := (collapsedW - 2 - 16) / 2
+			if iconPadX < 3 {
+				iconPadX = 3
+			}
 			isConfirm := myui.NewMemo(func() bool {
 				return confirmSig != nil && item.ConfirmLabel != "" && confirmSig.Get() == item.ID
 			})
+			isActive := myui.NewMemo(func() bool {
+				return item.ActiveFn != nil && item.ActiveFn()
+			})
+			isHighlighted := myui.NewMemo(func() bool {
+				return isConfirm.Get() || hoveredSig.Get() == item.ID || isActive.Get()
+			})
 			isExpanded := myui.NewMemo(func() bool {
-				return isConfirm.Get() || hoveredSig.Get() == item.ID
+				if item.CanExpandFn != nil && !item.CanExpandFn() {
+					return false
+				}
+				return isConfirm.Get() || hoveredSig.Get() == item.ID || (item.KeepExpandedOnActive && isActive.Get())
 			})
 			currentLabel := func() string {
 				if isConfirm.Get() {
@@ -427,14 +456,14 @@ func renderArcExpandingButtonGroup(
 				s.Height(24),
 				s.Width(func() s.Length {
 					if isExpanded.Get() {
-						if item.ExpandedWidth > 0 {
+						if item.ExpandedWidth > 0 && !isConfirm.Get() {
 							return s.Px(item.ExpandedWidth)
 						}
 						return s.Px(estimateExpandedPillWidth(currentLabel()))
 					}
-					return s.Px(28)
+					return s.Px(collapsedW)
 				}),
-				s.Padding(0, 5),
+				s.Padding(0, iconPadX),
 				s.Radius(999),
 				s.Align(s.Center),
 				s.Justify(s.Start),
@@ -444,7 +473,7 @@ func renderArcExpandingButtonGroup(
 					if isConfirm.Get() {
 						return colArcSuccessBg
 					}
-					if isExpanded.Get() {
+					if isHighlighted.Get() {
 						if item.Danger {
 							return colDangerSoft
 						}
@@ -457,7 +486,7 @@ func renderArcExpandingButtonGroup(
 					if isConfirm.Get() {
 						return colArcSuccessBorder
 					}
-					if isExpanded.Get() {
+					if isHighlighted.Get() {
 						if item.Danger {
 							return colArcErrorBorder
 						}
@@ -466,12 +495,12 @@ func renderArcExpandingButtonGroup(
 					return s.Transparent
 				}),
 				s.Shadow(func() s.BoxShadow {
-					if isExpanded.Get() && !isConfirm.Get() {
+					if isHighlighted.Get() && !isConfirm.Get() {
 						return s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}
 					}
 					return s.BoxShadow{}
 				}),
-				s.Pressed(s.Scale(0.95)),
+				s.Pressed(s.Scale(0.93)),
 				myui.Animate(trExpandBtn),
 			).OnHover(func(in bool) {
 				if in {
@@ -483,35 +512,59 @@ func renderArcExpandingButtonGroup(
 				if item.OnClick != nil {
 					item.OnClick()
 				}
-			}).Children(func() {
-				myui.Row().Style(s.Width(16), s.Height(16), centerBoth, s.NoShrink(true)).Children(func() {
-					myui.Icon(func() *myui.SVG {
-						if isConfirm.Get() {
-							return icoCheck
+			})
+
+			if item.Tooltip != "" {
+				el.Tooltip(item.Tooltip)
+			}
+
+			el.Children(func() {
+				myui.Box().Style(s.Width(16), s.Height(16), s.NoShrink(true)).Children(func() {
+					myui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), centerBoth).Children(func() {
+						iconAttrs := []s.Attr{
+							s.Width(14),
+							s.Height(14),
+							s.TextColor(func() s.Color {
+								if isConfirm.Get() {
+									return colArcSuccessIcon
+								}
+								if item.Danger && isHighlighted.Get() {
+									return colAccentRed
+								}
+								if item.IconColorFn != nil {
+									return item.IconColorFn()
+								}
+								if isHighlighted.Get() {
+									return colTextPrimary
+								}
+								return colTextSecondary
+							}),
 						}
-						if item.IconFn != nil {
-							return item.IconFn()
+						if item.IconRotateFn != nil {
+							iconAttrs = append(iconAttrs, s.Rotate(item.IconRotateFn), myui.Animate(trSpin))
 						}
-						return item.Icon
-					}).Style(
-						s.Width(14),
-						s.Height(14),
-						s.TextColor(func() s.Color {
+						myui.Icon(func() *myui.SVG {
 							if isConfirm.Get() {
-								return colArcSuccessIcon
+								return icoCheck
 							}
-							if item.Danger && isExpanded.Get() {
-								return colAccentRed
+							if item.IconFn != nil {
+								return item.IconFn()
 							}
-							if item.IconColorFn != nil {
-								return item.IconColorFn()
-							}
-							if isExpanded.Get() {
-								return colTextPrimary
-							}
-							return colTextSecondary
-						}),
-					)
+							return item.Icon
+						}).Style(iconAttrs...)
+					})
+					if item.BadgeDotFn != nil {
+						hasDot := myui.NewMemo(item.BadgeDotFn)
+						myui.Show(hasDot, func() {
+							myui.Box().Style(
+								s.Position(s.Absolute),
+								s.Top(-1), s.Right(-1),
+								s.Width(5.5), s.Height(5.5),
+								s.Radius(3),
+								s.Background(colAccentBlue),
+							)
+						})
+					}
 				})
 
 				myui.Box().Style(

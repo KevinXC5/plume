@@ -89,14 +89,35 @@ func TestPlumeUIInteractionsAndZeroViolations(t *testing.T) {
 		t.Fatalf("关闭「关于」页后右下角悬浮卡片应显示就绪态，实际=%v", mode)
 	}
 
-	// 4.1 触发邮件列表滑动悬停与阅读栏 Expanding Button Group 展开（验证零信号违规）
+	// 4.1 触发邮件列表滑动悬停与三栏顶部 Expanding Button Group 展开/确认反馈（验证零信号违规）
 	m.hoveredMessageID.Set("demo:linear")
 	m.toolbarHoveredID.Set("reply")
 	m.toolbarConfirmID.Set("archive")
+	m.listToolbarHoveredID.Set("filter")
+	m.listToolbarConfirmID.Set("mark-read")
+	m.sidebarConfirmID.Set("refresh")
+	m.sortMenuOpen.Set(true)
+	m.moreMenuOpen.Set(true)
 	tt.Advance(300 * time.Millisecond)
 	m.hoveredMessageID.Set("")
 	m.toolbarHoveredID.Set("")
 	m.toolbarConfirmID.Set("")
+	m.listToolbarHoveredID.Set("")
+	m.listToolbarConfirmID.Set("")
+	m.sidebarConfirmID.Set("")
+	m.sortMenuOpen.Set(false)
+	m.moreMenuOpen.Set(false)
+	tt.Advance(200 * time.Millisecond)
+
+	// 4.2 依次点击顶部升级后的胶囊按钮（排序方式、更多、全部已读、同步）确保无信号违规与点击异常
+	for _, label := range []string{"排序方式", "更多", "全部已读", "同步"} {
+		if err := tt.Click(label); err != nil {
+			t.Fatalf("点击顶部胶囊按钮「%s」失败: %v", label, err)
+		}
+		tt.Advance(220 * time.Millisecond)
+	}
+	m.sortMenuOpen.Set(false)
+	m.moreMenuOpen.Set(false)
 	tt.Advance(200 * time.Millisecond)
 
 	// 5. 切换深色模式（零重建换肤）

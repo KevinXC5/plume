@@ -32,75 +32,237 @@ func renderSidebar(m *MailModel) {
 		s.Height(s.Fill),
 		s.Background(colSidebarBg),
 	).Children(func() {
-		// 顶部标题栏操作区（高 49px，与中栏/右栏顶栏完全齐平）：
-		// - macOS：左侧避让红绿灯（80px），中间保留窗口拖拽区，右侧放置紧凑「写邮件」胶囊 + 正圆「刷新」按钮；
+		// 顶部标题栏操作区（高 51px，与中栏/右栏顶栏视觉齐平）：
+		// - macOS：左侧避让红绿灯（76px），中间保留窗口拖拽区，右侧放置高对比「写邮件」胶囊 + 同源「同步」展开胶囊；
 		// - Windows/Linux：左侧保留轻量 Plume 标识，右侧对齐放置同样两个高频操作按钮。
+		composeHovered := myui.NewSignal(false)
+		refreshHovered := myui.NewSignal("")
+		refreshExpanded := myui.NewMemo(func() bool {
+			return refreshHovered.Get() == "refresh" || m.sidebarConfirmID.Get() == "refresh"
+		})
 		showComposeLabel := myui.NewMemo(func() bool {
+			w := m.sidebarWidth.Get()
 			if isDarwinUI() {
-				return m.sidebarWidth.Get() >= 210
+				// 当右侧刷新胶囊展开且侧栏处于紧凑宽度时，写邮件胶囊丝滑让位成正圆图标，避免挤占红绿灯区域
+				if refreshExpanded.Get() && w < 252 {
+					return false
+				}
+				return w >= 210 || composeHovered.Get()
 			}
-			return m.sidebarWidth.Get() >= 218
+			if refreshExpanded.Get() && w < 268 {
+				return false
+			}
+			return w >= 218 || composeHovered.Get()
 		})
 
 		renderTopActions := func() {
 			myui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
-				// 紧凑高对比胶囊「写邮件」主按钮（28px 高，侧栏拉窄时自动折叠文字为正圆图标按钮）
-				myui.Row().Style(
-					s.Height(28),
-					s.MinWidth(28),
-					s.PaddingX(func() float32 {
+				// 高对比主胶囊「写邮件」按钮（30px 高；悬停微浮起+笔图标微扬，按压弹性回弹，窄栏悬停自动展宽）
+				myui.Row().Label("写邮件").Style(
+					s.Height(30),
+					s.Width(func() s.Length {
 						if showComposeLabel.Get() {
-							return 10
+							return s.Px(73)
 						}
-						return 0
+						return s.Px(30)
 					}),
+					s.Padding(0, 7),
 					s.Radius(999),
-					centerBoth,
-					s.Gap(5),
+					s.Align(s.Center),
+					s.Justify(s.Start),
+					s.Overflow(s.Clip),
 					s.Cursor(s.CursorPointer),
-					s.Background(colArcPrimaryBg),
+					s.Background(func() s.Color {
+						if composeHovered.Get() {
+							return colArcPrimaryHover
+						}
+						return colArcPrimaryBg
+					}),
 					s.BorderWidth(1),
 					s.BorderColor(colArcPrimaryBorder),
-					s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}),
-					s.Hover(s.Background(colArcPrimaryHover)),
-					s.Pressed(s.Scale(0.96)),
-					myui.Animate(trTactile),
-				).Tooltip("写邮件").OnClick(func() {
+					s.Shadow(func() s.BoxShadow {
+						if composeHovered.Get() {
+							return s.BoxShadow{X: 0, Y: 3, Blur: 10, Color: colPopShadow}
+						}
+						return s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}
+					}),
+					s.Hover(s.Scale(1.035), s.Y(-0.5)),
+					s.Pressed(s.Scale(0.93), s.Y(0.5)),
+					myui.Animate(trExpandBtn),
+				).OnHover(func(in bool) {
+					composeHovered.Set(in)
+				}).OnClick(func() {
 					m.OpenCompose("", "", "")
 				}).Children(func() {
-					myui.Icon(icoCompose).Style(s.Width(13), s.Height(13), s.TextColor(colArcPrimaryFg))
-					myui.Show(showComposeLabel, func() {
+					myui.Row().Style(s.Width(14), s.Height(14), centerBoth, s.NoShrink(true)).Children(func() {
+						myui.Icon(icoCompose).Style(
+							s.Width(13),
+							s.Height(13),
+							s.TextColor(colArcPrimaryFg),
+							s.Rotate(func() float32 {
+								if composeHovered.Get() {
+									return -8
+								}
+								return 0
+							}),
+							s.Scale(func() float32 {
+								if composeHovered.Get() {
+									return 1.08
+								}
+								return 1
+							}),
+							myui.Animate(trExpandBtn),
+						)
+					})
+					myui.Box().Style(
+						s.Padding(0, 0, 0, 5),
+						s.NoShrink(true),
+						s.Opacity(func() float32 {
+							if showComposeLabel.Get() {
+								return 1
+							}
+							return 0
+						}),
+						s.X(func() float32 {
+							if showComposeLabel.Get() {
+								return 0
+							}
+							return -3
+						}),
+						myui.Animate(trExpandBtn),
+					).Children(func() {
 						myui.Text("写邮件").Style(
 							s.FontSize(12),
 							s.FontWeight(s.Semibold),
 							s.TextColor(colArcPrimaryFg),
 							s.SingleLine(true),
+							s.NoShrink(true),
 						)
 					})
 				})
 
-				// 正圆刷新按钮（28x28 与左侧小胶囊等高同曲率；有界 520ms 顺时针旋转一次，零后台空转）
-				myui.Row().Style(
-					styleSecondaryBtn,
-					s.Width(28),
-					s.Height(28),
+				// 无外框独立可展开胶囊「同步」按钮（30px 高与左侧写邮件完全齐平；悬停平滑展宽浮现「同步」，点击有界 360° 旋转，完成后原地绿色勾选「已同步」）
+				refreshIsConfirm := myui.NewMemo(func() bool {
+					return m.sidebarConfirmID.Get() == "refresh"
+				})
+				myui.Row().Label("同步").Style(
+					s.Height(30),
+					s.Width(func() s.Length {
+						if refreshIsConfirm.Get() {
+							return s.Px(75)
+						}
+						if refreshExpanded.Get() {
+							return s.Px(63)
+						}
+						return s.Px(30)
+					}),
+					s.Padding(0, 7),
 					s.Radius(999),
-					centerBoth,
-				).Tooltip("同步所有邮箱").OnClick(func() {
+					s.Align(s.Center),
+					s.Justify(s.Start),
+					s.Overflow(s.Clip),
+					s.NoShrink(true),
+					s.Cursor(s.CursorPointer),
+					s.Background(func() s.Color {
+						if refreshIsConfirm.Get() {
+							return colArcSuccessBg
+						}
+						if refreshExpanded.Get() {
+							return colExpandPillBg
+						}
+						return colSecBtnBg
+					}),
+					s.BorderWidth(1),
+					s.BorderColor(func() s.Color {
+						if refreshIsConfirm.Get() {
+							return colArcSuccessBorder
+						}
+						if refreshExpanded.Get() {
+							return colExpandPillBorder
+						}
+						return colBorder
+					}),
+					s.Shadow(func() s.BoxShadow {
+						if refreshIsConfirm.Get() {
+							return s.BoxShadow{}
+						}
+						if refreshExpanded.Get() {
+							return s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colSecBtnShadow}
+						}
+						return s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}
+					}),
+					s.Hover(s.Y(-0.5)),
+					s.Pressed(s.Scale(0.93), s.Y(0.5)),
+					myui.Animate(trExpandBtn),
+				).OnHover(func(in bool) {
+					if in {
+						refreshHovered.Set("refresh")
+					} else if refreshHovered.Peek() == "refresh" {
+						refreshHovered.Set("")
+					}
+				}).OnClick(func() {
 					m.RefreshInbox()
 				}).Children(func() {
-					myui.Icon(icoRefresh).Style(
-						s.Width(13),
-						s.Height(13),
-						s.TextColor(func() s.Color {
-							if m.syncing.Get() {
-								return colAccentIndigo
+					myui.Row().Style(s.Width(14), s.Height(14), centerBoth, s.NoShrink(true)).Children(func() {
+						myui.Icon(func() *myui.SVG {
+							if refreshIsConfirm.Get() {
+								return icoCheck
 							}
-							return colTextSecondary
+							return icoRefresh
+						}).Style(
+							s.Width(13.5),
+							s.Height(13.5),
+							s.TextColor(func() s.Color {
+								if refreshIsConfirm.Get() {
+									return colArcSuccessIcon
+								}
+								if m.syncing.Get() {
+									return colAccentIndigo
+								}
+								if refreshExpanded.Get() {
+									return colTextPrimary
+								}
+								return colTextSecondary
+							}),
+							s.Rotate(m.refreshAngle),
+							myui.Animate(trSpin),
+						)
+					})
+					myui.Box().Style(
+						s.Padding(0, 0, 0, 5),
+						s.NoShrink(true),
+						s.Opacity(func() float32 {
+							if refreshExpanded.Get() {
+								return 1
+							}
+							return 0
 						}),
-						s.Rotate(m.refreshAngle),
-						myui.Animate(trSpin),
-					)
+						s.X(func() float32 {
+							if refreshExpanded.Get() {
+								return 0
+							}
+							return -3
+						}),
+						myui.Animate(trExpandBtn),
+					).Children(func() {
+						myui.Text(func() string {
+							if refreshIsConfirm.Get() {
+								return "已同步"
+							}
+							return "同步"
+						}).Style(
+							s.FontSize(12),
+							s.FontWeight(s.Medium),
+							s.SingleLine(true),
+							s.NoShrink(true),
+							s.TextColor(func() s.Color {
+								if refreshIsConfirm.Get() {
+									return colArcSuccessFg
+								}
+								return colTextPrimary
+							}),
+						)
+					})
 				})
 			})
 		}
@@ -109,7 +271,7 @@ func renderSidebar(m *MailModel) {
 			myui.Row().Style(
 				s.Width(s.Fill),
 				s.Height(51),
-				s.Padding(7, 12, 0, 80),
+				s.Padding(7, 12, 0, 76),
 				s.Align(s.Center),
 				s.Justify(s.End),
 			).DragWindow().Children(func() {

@@ -35,31 +35,88 @@ func renderEmailListPane(m *MailModel) {
 	myui.Column().Style(stylePaneCardShell).Children(func() {
 		myui.Column().Style(stylePaneCard).Children(func() {
 			// 顶部标题栏（可拖动窗口）
+			sortHovered := myui.NewSignal(false)
+			sortHighlighted := myui.NewMemo(func() bool {
+				return sortHovered.Get() || m.sortMenuOpen.Get()
+			})
 			myui.Row().Style(
 				s.Width(s.Fill),
 				s.Height(44),
-				s.Padding(4, 14, 4, 14),
+				s.Padding(4, 14, 4, 10),
+				s.Gap(8),
 				s.Align(s.Center),
 				s.Justify(s.SpaceBetween),
 			).DragWindow().Children(func() {
-				sortTrigger := myui.Row().Style(
-					s.Padding(4, 6),
-					s.Radius(7),
+				sortTrigger := myui.Row().Label("排序方式").Style(
+					s.Height(30),
+					s.Padding(0, 9),
+					s.Radius(999),
+					s.MinWidth(0),
+					s.Shrink(1),
 					s.Align(s.Center),
-					s.Gap(4),
+					s.Gap(5),
 					s.Cursor(s.CursorPointer),
-					s.Hover(s.Background(colSubtleBg)),
-					s.Pressed(s.Scale(0.97)),
-					myui.Animate(trTactile),
-				).OnClick(func() {
+					s.Background(func() s.Color {
+						if m.sortMenuOpen.Get() {
+							return colExpandPillBg
+						}
+						if sortHovered.Get() {
+							return colExpandTrackBg
+						}
+						return s.Transparent
+					}),
+					s.BorderWidth(1),
+					s.BorderColor(func() s.Color {
+						if sortHighlighted.Get() {
+							return colExpandPillBorder
+						}
+						return s.Transparent
+					}),
+					s.Shadow(func() s.BoxShadow {
+						if sortHighlighted.Get() {
+							return s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}
+						}
+						return s.BoxShadow{}
+					}),
+					s.Hover(s.Scale(1.02)),
+					s.Pressed(s.Scale(0.94)),
+					myui.Animate(trExpandBtn),
+				).OnHover(func(in bool) {
+					sortHovered.Set(in)
+				}).OnClick(func() {
 					m.sortMenuOpen.Set(!m.sortMenuOpen.Peek())
 				}).Children(func() {
 					myui.Text(m.currentPaneTitle).Style(
 						s.FontSize(15),
 						s.FontWeight(s.Bold),
 						s.TextColor(colTextPrimary),
+						s.SingleLine(true),
+						s.MinWidth(0),
 					)
-					myui.Icon(icoChevronDown).Style(s.Width(13), s.Height(13), s.TextColor(colTextMuted))
+					myui.Icon(icoChevronDown).Style(
+						s.Width(13),
+						s.Height(13),
+						s.NoShrink(true),
+						s.TextColor(func() s.Color {
+							if sortHighlighted.Get() {
+								return colTextPrimary
+							}
+							return colTextMuted
+						}),
+						s.Rotate(func() float32 {
+							if m.sortMenuOpen.Get() {
+								return 180
+							}
+							return 0
+						}),
+						s.Y(func() float32 {
+							if sortHovered.Get() && !m.sortMenuOpen.Get() {
+								return 1.5
+							}
+							return 0
+						}),
+						myui.Animate(trExpandBtn),
+					)
 				})
 
 				myui.Popover(sortTrigger, m.sortMenuOpen, func(panel myui.Element) {
@@ -78,51 +135,48 @@ func renderEmailListPane(m *MailModel) {
 					})
 				})
 
-				myui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-					myui.Row().Style(
-						styleSecondaryBtn,
-						s.Width(30),
-						s.Height(28),
-						centerBoth,
-					).Tooltip("全部设为已读").OnClick(func() {
-						m.MarkAllCurrentRead()
-					}).Children(func() {
-						myui.Icon(icoCheckDouble).Style(
-							s.Width(14),
-							s.Height(14),
-							s.TextColor(colTextSecondary),
-						)
-					})
-
-					filterBtn := myui.Box().Style(
-						styleSecondaryBtn,
-						s.Width(30),
-						s.Height(28),
-					).Tooltip("筛选条件").OnClick(func() {
-						m.filterMenuOpen.Set(!m.filterMenuOpen.Peek())
-					}).Children(func() {
-						myui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), centerBoth).Children(func() {
-							myui.Icon(icoSliders).Style(
-								s.Width(13.5),
-								s.Height(13.5),
-								s.TextColor(func() s.Color {
-									if m.activeFilterN.Get() > 0 {
-										return colAccentBlue
-									}
-									return colTextSecondary
-								}),
-							)
-						})
-						hasFilters := myui.NewMemo(func() bool { return m.activeFilterN.Get() > 0 })
-						myui.Show(hasFilters, func() {
-							myui.Box().Style(
-								s.Position(s.Absolute),
-								s.Top(3), s.Right(3),
-								s.Width(6), s.Height(6),
-								s.Radius(3),
-								s.Background(colAccentBlue),
-							)
-						})
+				myui.Row().Style(s.Align(s.Center), s.NoShrink(true)).Children(func() {
+					var filterBtn myui.Element
+					// 同源可展开胶囊组：悬停平滑展宽渐显文案，点击「全部已读」支持原地绿色勾选确认反馈
+					renderArcExpandingButtonGroup(m.listToolbarHoveredID, m.listToolbarConfirmID, []ArcExpandingAction{
+						{
+							ID:           "mark-read",
+							Icon:         icoCheckDouble,
+							Label:        "全部已读",
+							ConfirmLabel: "已标已读",
+							OnClick: func() {
+								m.MarkAllCurrentRead()
+							},
+						},
+						{
+							ID:    "filter",
+							Icon:  icoSliders,
+							Label: "筛选",
+							LabelFn: func() string {
+								if n := m.activeFilterN.Get(); n > 0 {
+									return "筛选 · " + strconv.Itoa(n)
+								}
+								return "筛选"
+							},
+							IconColorFn: func() s.Color {
+								if m.activeFilterN.Get() > 0 {
+									return colAccentBlue
+								}
+								if m.listToolbarHoveredID.Get() == "filter" || m.filterMenuOpen.Get() {
+									return colTextPrimary
+								}
+								return colTextSecondary
+							},
+							BadgeDotFn: func() bool {
+								return m.activeFilterN.Get() > 0
+							},
+							ActiveFn:             m.filterMenuOpen.Get,
+							KeepExpandedOnActive: true,
+							AnchorRef:            &filterBtn,
+							OnClick: func() {
+								m.filterMenuOpen.Set(!m.filterMenuOpen.Peek())
+							},
+						},
 					})
 
 					myui.Popover(filterBtn, m.filterMenuOpen, func(panel myui.Element) {
