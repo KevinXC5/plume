@@ -585,6 +585,18 @@ func WrapEmailHTMLWithOptions(rawHTML string, dark bool, seq uint64, blockRemote
     text-decoration: underline;
   }
   blockquote {
+    margin: 0;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: inherit;
+  }
+  blockquote[type="cite"],
+  blockquote.gmail_quote,
+  blockquote.yahoo_quoted,
+  blockquote.protonmail_quote,
+  blockquote.ox-quote,
+  blockquote.plume-quote {
     margin: 10px 0;
     padding: 8px 14px;
     border-left: 3px solid %s;
@@ -627,6 +639,73 @@ func WrapEmailHTMLWithOptions(rawHTML string, dark bool, seq uint64, blockRemote
     if (h > 0 && h !== lastH) {
       lastH = h;
       document.title = 'plume-h:' + seq + ':' + h;
+    }
+  }
+  function hasVisibleBefore(root, target) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+    let node;
+    while ((node = walker.nextNode())) {
+      if (node === target) return false;
+      if (node.nodeType === 3) {
+        const p = node.parentElement;
+        if (p && (p.tagName === 'STYLE' || p.tagName === 'SCRIPT' || p.tagName === 'NOSCRIPT' || p.tagName === 'TITLE')) {
+          continue;
+        }
+        if (node.nodeValue && node.nodeValue.replace(/[\s\u00a0\u200b]+/g, '').length > 0) {
+          return true;
+        }
+      } else if (node.nodeType === 1) {
+        const tag = node.tagName;
+        if (tag === 'IMG' || tag === 'HR' || tag === 'SVG') {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  // 区分真正的回复/正文引用与企业邮箱（Foxmail/Coremail/OA 等）用来做缩进或整信包裹的 blockquote
+  function classifyBlockquotes(root) {
+    if (!root) return;
+    const bqs = root.querySelectorAll('blockquote');
+    for (let i = 0; i < bqs.length; i++) {
+      const bq = bqs[i];
+      const typeAttr = (bq.getAttribute('type') || '').toLowerCase();
+      const cls = bq.classList;
+      const parent = bq.parentElement;
+      const prev = bq.previousElementSibling;
+      const explicitQuote =
+        typeAttr === 'cite' ||
+        cls.contains('gmail_quote') ||
+        cls.contains('yahoo_quoted') ||
+        cls.contains('protonmail_quote') ||
+        cls.contains('ox-quote') ||
+        (parent && parent.classList && (parent.classList.contains('gmail_quote') || parent.classList.contains('yahoo_quoted'))) ||
+        (prev && prev.classList && (prev.classList.contains('moz-cite-prefix') || prev.classList.contains('gmail_attr')));
+      if (explicitQuote) {
+        cls.add('plume-quote');
+        continue;
+      }
+      const blStyle = (bq.style.borderLeftStyle || '').toLowerCase();
+      const blWidthRaw = (bq.style.borderLeftWidth || '').trim();
+      const blWidth = blWidthRaw === '' ? NaN : parseFloat(blWidthRaw);
+      const hasInlineLeftBorder = blStyle && blStyle !== 'none' && blStyle !== 'hidden' && (isNaN(blWidth) || blWidth > 0);
+      if (hasInlineLeftBorder) {
+        cls.add('plume-quote');
+        continue;
+      }
+      // 显式去边框，或仅用 margin-left/padding-left 做编辑器缩进的 blockquote，按普通排版处理
+      const noBorderInline = blStyle === 'none' || blStyle === 'hidden' || bq.style.borderLeftWidth === '0px' || bq.style.borderLeftWidth === '0';
+      const ml = (bq.style.marginLeft || '').trim();
+      const pl = (bq.style.paddingLeft || '').trim();
+      const indentOnlyInline = (ml !== '' && ml !== '0' && ml !== '0px') || (pl !== '' && pl !== '0' && pl !== '0px');
+      if (noBorderInline || indentOnlyInline) {
+        continue;
+      }
+      // 若 blockquote 位于整封邮件最开头（前面无任何可见正文），视为外层容器而非引用块
+      if (!hasVisibleBefore(root, bq)) {
+        continue;
+      }
+      cls.add('plume-quote');
     }
   }
   function wrapWideTables(root) {
@@ -715,9 +794,14 @@ func WrapEmailHTMLWithOptions(rawHTML string, dark bool, seq uint64, blockRemote
       if (bc && bc.a > 0.1 && lum(bc) > 0.68) {
         el.style.setProperty('border-color', '#2E313B', 'important');
       }
+      const blc = parseRGB(cs.borderLeftColor);
+      if (blc && blc.a > 0.1 && parseFloat(cs.borderLeftWidth) > 0 && lum(blc) > 0.68) {
+        el.style.setProperty('border-left-color', '#2E313B', 'important');
+      }
     }
   }
   const root = document.getElementById('plume-mail-root');
+  classifyBlockquotes(root);
   wrapWideTables(root);
   adaptDarkReader(root);
   if (root && typeof ResizeObserver !== 'undefined') {

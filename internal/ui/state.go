@@ -3146,6 +3146,184 @@ func (m *MailModel) ensureSelectionVisible() {
 	m.activeReaderID.Set(list[0].ID)
 }
 
+// selectionSnapshot 记录删除/移除前的列表分组顺序与当前焦点位置，
+// 便于移除后优先顺延选中紧邻的下一封（位于末尾时退选上一封），支持连续快速删除。
+type selectionSnapshot struct {
+	groups         []MessageGroup
+	selectedLeadID string
+	activeReaderID string
+	anchorGroupIdx int
+	anchorMsgIdx   int
+}
+
+func (m *MailModel) captureSelectionSnapshot() selectionSnapshot {
+	groups := m.filteredGroups.Peek()
+	selLead := m.selectedID.Peek()
+	activeID := m.activeReaderID.Peek()
+	if activeID == "" || activeID == readerCollapsedSentinel {
+		activeID = selLead
+	}
+	snap := selectionSnapshot{
+		groups:         groups,
+		selectedLeadID: selLead,
+		activeReaderID: activeID,
+		anchorGroupIdx: -1,
+		anchorMsgIdx:   -1,
+	}
+	for gi, g := range groups {
+		if g.LeadID == selLead {
+			snap.anchorGroupIdx = gi
+			break
+		}
+	}
+	if snap.anchorGroupIdx < 0 && (selLead != "" || activeID != "") {
+		for gi, g := range groups {
+			for mi, msg := range g.Messages {
+				if msg.ID == activeID || msg.ID == selLead {
+					snap.anchorGroupIdx = gi
+					snap.anchorMsgIdx = mi
+					break
+				}
+			}
+			if snap.anchorGroupIdx >= 0 {
+				break
+			}
+		}
+	}
+	if snap.anchorGroupIdx >= 0 && snap.anchorMsgIdx < 0 {
+		for mi, msg := range groups[snap.anchorGroupIdx].Messages {
+			if msg.ID == activeID || msg.ID == selLead {
+				snap.anchorMsgIdx = mi
+				break
+			}
+		}
+		if snap.anchorMsgIdx < 0 {
+			snap.anchorMsgIdx = 0
+		}
+	}
+	return snap
+}
+
+func (m *MailModel) focusAfterRemoval(leadID, readerID string) {
+	m.readerScroll.ScrollTo(0, 0)
+	m.htmlBodyHeight.Set(540)
+	m.aiSummaryErr.Set("")
+	m.selectionAnchorID = leadID
+	m.selectedID.Set(leadID)
+	m.activeReaderID.Set(readerID)
+	m.ensureFullBodyForID(readerID)
+}
+
+func (m *MailModel) selectNextAfterRemoval(snap selectionSnapshot, removedIDs map[string]bool) {
+	newGroups := m.filteredGroups.Peek()
+	if len(newGroups) == 0 {
+		m.selectedID.Set("")
+		m.activeReaderID.Set("")
+		m.selectionAnchorID = ""
+		return
+	}
+
+	// 建立新列表中“任意成员 ID -> 所属新分组 LeadID”的索引，兼容聚合组领头变更场景。
+	memberToNewLead := make(map[string]string, len(newGroups)*2)
+	for _, ng := range newGroups {
+		memberToNewLead[ng.LeadID] = ng.LeadID
+		for _, msg := range ng.Messages {
+			memberToNewLead[msg.ID] = ng.LeadID
+		}
+	}
+
+	// 1. 若删除的是其他非当前选中邮件（例如右键删除未选中行），保持当前阅读焦点不变。
+	curFocus := snap.activeReaderID
+	if curFocus == "" {
+		curFocus = snap.selectedLeadID
+	}
+	if curFocus != "" && !removedIDs[curFocus] {
+		if newLead, ok := memberToNewLead[curFocus]; ok {
+			if m.selectedID.Peek() != newLead {
+				m.selectedID.Set(newLead)
+				m.selectionAnchorID = newLead
+			}
+			if m.activeReaderID.Peek() != curFocus {
+				m.activeReaderID.Set(curFocus)
+			}
+			return
+		}
+	}
+
+	// 2. 若在聚合组内删除了当前展开的单封，但同组仍有剩余邮件，优先顺延至同组下一封（末尾退选上一封）。
+	if snap.anchorGroupIdx >= 0 && snap.anchorGroupIdx < len(snap.groups) {
+		prevMsgs := snap.groups[snap.anchorGroupIdx].Messages
+		if len(prevMsgs) > 1 {
+			msgStart := snap.anchorMsgIdx
+			if msgStart < 0 {
+				msgStart = 0
+			}
+			for i := msgStart + 1; i < len(prevMsgs); i++ {
+				id := prevMsgs[i].ID
+				if newLead, ok := memberToNewLead[id]; ok {
+					m.focusAfterRemoval(newLead, id)
+					return
+				}
+			}
+			for i := msgStart - 1; i >= 0; i-- {
+				id := prevMsgs[i].ID
+				if newLead, ok := memberToNewLead[id]; ok {
+					m.focusAfterRemoval(newLead, id)
+					return
+				}
+			}
+		}
+	}
+
+	// 3. 当前行（或整组）已移出列表：按删除前顺序优先选中紧邻的下一行；若已在末尾则退选上一行。
+	findSurvivingLead := func(g MessageGroup) (string, bool) {
+		if newLead, ok := memberToNewLead[g.LeadID]; ok {
+			return newLead, true
+		}
+		for _, msg := range g.Messages {
+			if newLead, ok := memberToNewLead[msg.ID]; ok {
+				return newLead, true
+			}
+		}
+		return "", false
+	}
+
+	startIdx := snap.anchorGroupIdx
+	if startIdx < 0 && len(removedIDs) > 0 {
+		for gi, g := range snap.groups {
+			if removedIDs[g.LeadID] {
+				startIdx = gi
+				break
+			}
+			for _, msg := range g.Messages {
+				if removedIDs[msg.ID] {
+					startIdx = gi
+					break
+				}
+			}
+			if startIdx >= 0 {
+				break
+			}
+		}
+	}
+	if startIdx >= 0 && startIdx < len(snap.groups) {
+		for i := startIdx + 1; i < len(snap.groups); i++ {
+			if newLead, ok := findSurvivingLead(snap.groups[i]); ok {
+				m.focusAfterRemoval(newLead, newLead)
+				return
+			}
+		}
+		for i := startIdx - 1; i >= 0; i-- {
+			if newLead, ok := findSurvivingLead(snap.groups[i]); ok {
+				m.focusAfterRemoval(newLead, newLead)
+				return
+			}
+		}
+	}
+
+	m.focusAfterRemoval(newGroups[0].LeadID, newGroups[0].LeadID)
+}
+
 func (m *MailModel) mutateMessage(id string, fn func(e *mail.Message)) bool {
 	cur := m.messages.Peek()
 	next := make([]mail.Message, len(cur))
@@ -3286,6 +3464,7 @@ func (m *MailModel) ArchiveMessage(id string) {
 }
 
 func (m *MailModel) DeleteMessage(id string) {
+	snap := m.captureSelectionSnapshot()
 	var (
 		target        *mail.Message
 		prevFolderIDs []string
@@ -3309,7 +3488,7 @@ func (m *MailModel) DeleteMessage(id string) {
 	}) {
 		return
 	}
-	m.ensureSelectionVisible()
+	m.selectNextAfterRemoval(snap, map[string]bool{id: true})
 	if target != nil && m.engine != nil && target.Provider != mail.ProviderDemo {
 		acctID, remoteID := target.AccountID, target.RemoteID
 		go func() {
@@ -3333,7 +3512,9 @@ func (m *MailModel) DeleteMessage(id string) {
 			e.FolderRole = prevRole
 			e.FolderIDs = prevFolderIDs
 		})
+		m.selectionAnchorID = id
 		m.selectedID.Set(id)
+		m.activeReaderID.Set(id)
 		if target != nil && m.engine != nil && target.Provider != mail.ProviderDemo {
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -6346,6 +6527,7 @@ func (m *MailModel) DeleteMessages(primary mail.Message) {
 		}
 		return
 	}
+	snap := m.captureSelectionSnapshot()
 	idSet := make(map[string]bool, len(targets))
 	for _, t := range targets {
 		idSet[t.ID] = true
@@ -6371,7 +6553,7 @@ func (m *MailModel) DeleteMessages(primary mail.Message) {
 	}
 	m.messages.Set(next)
 	m.ClearMultiSelection()
-	m.ensureSelectionVisible()
+	m.selectNextAfterRemoval(snap, idSet)
 	if m.engine != nil {
 		cpTargets := append([]mail.Message(nil), targets...)
 		go func() {
@@ -6545,6 +6727,7 @@ func (m *MailModel) PermanentDeleteMessages(primary mail.Message) {
 	if len(targets) == 0 {
 		return
 	}
+	snap := m.captureSelectionSnapshot()
 	idSet := make(map[string]bool, len(targets))
 	for _, t := range targets {
 		idSet[t.ID] = true
@@ -6558,7 +6741,7 @@ func (m *MailModel) PermanentDeleteMessages(primary mail.Message) {
 	}
 	m.messages.Set(kept)
 	m.ClearMultiSelection()
-	m.ensureSelectionVisible()
+	m.selectNextAfterRemoval(snap, idSet)
 	if m.engine != nil {
 		cpTargets := append([]mail.Message(nil), targets...)
 		go func() {
@@ -6837,6 +7020,7 @@ func (m *MailModel) ExecuteCleanup(permanent bool) {
 	}
 
 	if m.engine == nil || m.isDemoMode.Peek() {
+		snap := m.captureSelectionSnapshot()
 		cur := m.messages.Peek()
 		kept := make([]mail.Message, 0, len(cur))
 		for _, msg := range cur {
@@ -6851,7 +7035,7 @@ func (m *MailModel) ExecuteCleanup(permanent bool) {
 		}
 		m.messages.Set(kept)
 		m.cleanupSelectedIDs.Set(map[string]bool{})
-		m.ensureSelectionVisible()
+		m.selectNextAfterRemoval(snap, sel)
 		m.Notify(fmt.Sprintf("已清理 %d 封邮件，预计释放 %s", len(targets), mail.FormatByteSize(totalBytes)))
 		return
 	}

@@ -1687,3 +1687,124 @@ func TestAISettingsModelPickerAndKeyToggle(t *testing.T) {
 	tt.Advance(200 * time.Millisecond)
 	assertZeroSignalViolations(t, tt)
 }
+
+// TestDeleteSelectsNextMessageForRapidDeletion 验证删除邮件后的默认选中策略：
+// 1. 删除中间邮件自动顺延选中紧邻下一封，支持连续快速删除；
+// 2. 删除末尾邮件回退选中上一封，删空后清空选中；
+// 3. 删除非当前选中邮件时保持当前阅读焦点不变；
+// 4. 多选批量删除与废纸篓彻底删除同样顺延选中下一封；
+// 5. 聚合分组内删除单封时优先顺延同组下一封，同组删空后顺延至下一组。
+func TestDeleteSelectsNextMessageForRapidDeletion(t *testing.T) {
+	base := time.Date(2026, 12, 8, 12, 0, 0, 0, time.Local)
+	makeMsg := func(id, subj, fromEmail string, offsetMin int, threadID string) mail.Message {
+		return mail.Message{
+			ID:         id,
+			AccountID:  "acct-1",
+			RemoteID:   "INBOX\x00" + id,
+			Provider:   mail.ProviderDemo,
+			FolderRole: mail.RoleInbox,
+			FolderIDs:  []string{"INBOX"},
+			FromName:   fromEmail,
+			FromEmail:  fromEmail,
+			Subject:    subj,
+			ThreadID:   threadID,
+			Date:       base.Add(-time.Duration(offsetMin) * time.Minute),
+		}
+	}
+
+	m := NewMailModel(nil, false)
+	m.activeView.Set(ViewAllInbox)
+	m.activeAccountID.Set("")
+	m.activeFolderID.Set("")
+	m.SetGroupByThread(false)
+
+	msgs := []mail.Message{
+		makeMsg("m1", "第一封", "a@example.com", 1, ""),
+		makeMsg("m2", "第二封", "b@example.com", 2, ""),
+		makeMsg("m3", "第三封", "c@example.com", 3, ""),
+		makeMsg("m4", "第四封", "d@example.com", 4, ""),
+	}
+	m.messages.Set(msgs)
+	m.SelectMessage("m2")
+
+	// 1. 删除非当前选中的 m4，应保持当前焦点 m2 不变
+	m.DeleteMessage("m4")
+	if got := m.selectedID.Peek(); got != "m2" {
+		t.Fatalf("删除非当前选中邮件后应保持焦点 m2，实际=%q", got)
+	}
+
+	// 重新还原 4 封，验证连续删除 m2 -> m3 -> m4 -> m1 -> 空
+	m.messages.Set(msgs)
+	m.SelectMessage("m2")
+	m.DeleteMessage("m2")
+	if got := m.selectedID.Peek(); got != "m3" {
+		t.Fatalf("删除 m2 后应顺延选中下一封 m3，实际=%q", got)
+	}
+	if cur := m.selectedMessage.Peek(); cur == nil || cur.ID != "m3" {
+		t.Fatalf("删除 m2 后阅读区应切到 m3，实际=%+v", cur)
+	}
+
+	m.DeleteSelected()
+	if got := m.selectedID.Peek(); got != "m4" {
+		t.Fatalf("继续删除 m3 后应顺延选中 m4，实际=%q", got)
+	}
+
+	m.DeleteSelected()
+	if got := m.selectedID.Peek(); got != "m1" {
+		t.Fatalf("删除末尾 m4 后应退选上一封 m1，实际=%q", got)
+	}
+
+	m.DeleteSelected()
+	if got := m.selectedID.Peek(); got != "" {
+		t.Fatalf("删空列表后应清空选中，实际=%q", got)
+	}
+
+	// 2. 多选批量删除 m2、m3，应顺延选中 m4
+	m.messages.Set(msgs)
+	m.SelectMessage("m2")
+	m.selectedIDs.Set(map[string]bool{"m2": true, "m3": true})
+	m.DeleteMessages(msgs[1])
+	if got := m.selectedID.Peek(); got != "m4" {
+		t.Fatalf("多选删除 m2/m3 后应顺延选中 m4，实际=%q", got)
+	}
+
+	// 3. 废纸篓中彻底删除中间项，应顺延选中下一封；删末尾退选上一封
+	trashMsgs := []mail.Message{
+		{ID: "t1", AccountID: "acct-1", Provider: mail.ProviderDemo, FolderRole: mail.RoleTrash, Deleted: true, Subject: "删1", Date: base.Add(-1 * time.Minute)},
+		{ID: "t2", AccountID: "acct-1", Provider: mail.ProviderDemo, FolderRole: mail.RoleTrash, Deleted: true, Subject: "删2", Date: base.Add(-2 * time.Minute)},
+		{ID: "t3", AccountID: "acct-1", Provider: mail.ProviderDemo, FolderRole: mail.RoleTrash, Deleted: true, Subject: "删3", Date: base.Add(-3 * time.Minute)},
+	}
+	m.activeView.Set(ViewTrash)
+	m.messages.Set(trashMsgs)
+	m.SelectMessage("t2")
+	m.PermanentDeleteMessages(trashMsgs[1])
+	if got := m.selectedID.Peek(); got != "t3" {
+		t.Fatalf("彻底删除 t2 后应顺延选中 t3，实际=%q", got)
+	}
+	m.PermanentDeleteMessages(trashMsgs[2])
+	if got := m.selectedID.Peek(); got != "t1" {
+		t.Fatalf("彻底删除末尾 t3 后应退选上一封 t1，实际=%q", got)
+	}
+
+	// 4. 聚合分组内删除单封时优先顺延同组下一封，同组删空后再顺延至下一组
+	m.activeView.Set(ViewAllInbox)
+	m.SetGroupByThread(true)
+	grouped := []mail.Message{
+		makeMsg("g1-1", "同一会话", "a@example.com", 1, "th-1"),
+		makeMsg("g1-2", "Re: 同一会话", "b@example.com", 2, "th-1"),
+		makeMsg("g2-1", "下一封独立邮件", "c@example.com", 3, "th-2"),
+	}
+	m.messages.Set(grouped)
+	m.SelectMessage("g1-1")
+	m.DeleteMessage("g1-1")
+	if got := m.selectedID.Peek(); got != "g1-2" {
+		t.Fatalf("聚合组内删掉领头 g1-1 后应顺延选中同组 g1-2，实际=%q", got)
+	}
+	if cur := m.selectedMessage.Peek(); cur == nil || cur.ID != "g1-2" {
+		t.Fatalf("聚合组内删掉领头 g1-1 后阅读区应切到 g1-2，实际=%+v", cur)
+	}
+	m.DeleteMessage("g1-2")
+	if got := m.selectedID.Peek(); got != "g2-1" {
+		t.Fatalf("聚合组删空后应顺延选中下一组 g2-1，实际=%q", got)
+	}
+}

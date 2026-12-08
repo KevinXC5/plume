@@ -317,3 +317,26 @@ func TestBuildComposedEmailHTMLSignatureDivider(t *testing.T) {
 		t.Fatalf("回复纯文本邮件带签名时 HTML 应同时包含 <hr> 签名线与引用原文，实际=%q", replyPlainHTML)
 	}
 }
+
+func TestWrapEmailHTMLBlockquoteStyling(t *testing.T) {
+	raw := `<blockquote><div>各位领导、同事：测试正文</div></blockquote>`
+	wrapped := WrapEmailHTMLWithOptions(raw, true, 7, false)
+
+	if strings.Contains(wrapped, "%!") {
+		t.Fatalf("wrapped HTML contains fmt formatting error")
+	}
+	if !strings.Contains(wrapped, "blockquote {\n    margin: 0;\n    padding: 0;\n    border: none;\n    background: transparent;\n    color: inherit;\n  }") {
+		t.Fatalf("expected neutral base blockquote style to avoid styling layout blockquotes as quotes")
+	}
+	for _, want := range []string{
+		`blockquote[type="cite"]`,
+		`blockquote.gmail_quote`,
+		`blockquote.plume-quote`,
+		`classifyBlockquotes(root);`,
+		`border-left-color`,
+	} {
+		if !strings.Contains(wrapped, want) {
+			t.Fatalf("wrapped HTML missing expected quote handling %q", want)
+		}
+	}
+}
