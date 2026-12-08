@@ -437,3 +437,50 @@ func TestImmediateReadClearAndAttachmentContextMenu(t *testing.T) {
 
 	assertZeroSignalViolations(t, tt)
 }
+
+func TestAISettingsSubTabsSeparation(t *testing.T) {
+	m := NewMailModel(nil, true)
+	tt := myui.NewTester(BuildAppView(m), 1440, 900)
+	tt.Advance(150 * time.Millisecond)
+
+	// 1. 打开 AI 助手设置，默认进入「模型供应商」子标签
+	m.OpenAISettings()
+	tt.Advance(200 * time.Millisecond)
+	if m.aiSettingsSubTab.Peek() != "provider" {
+		t.Fatalf("未配置 AI 时默认应进入 provider 子标签，实际=%q", m.aiSettingsSubTab.Peek())
+	}
+
+	// 2. 点击切换到「通用设置」子标签，并独立保存自定义补充指令
+	if err := tt.Click("通用设置"); err != nil {
+		t.Fatalf("点击「通用设置」子标签失败: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if m.aiSettingsSubTab.Peek() != "general" {
+		t.Fatalf("切换后应处于 general 子标签，实际=%q", m.aiSettingsSubTab.Peek())
+	}
+	m.aiCustomPrompt.Set("  重点提取截止日期与待办  ")
+	tt.Advance(100 * time.Millisecond)
+	if err := tt.Click("保存指令"); err != nil {
+		t.Fatalf("点击「保存指令」按钮失败: %v", err)
+	}
+	tt.Advance(150 * time.Millisecond)
+	if got := m.aiCustomPrompt.Peek(); got != "重点提取截止日期与待办" {
+		t.Fatalf("保存补充指令后应自动去除首尾空白，实际=%q", got)
+	}
+	if m.aiPromptSaveState.Peek() != ActionSuccess {
+		t.Fatalf("保存补充指令后按钮状态应切为 ActionSuccess，实际=%v", m.aiPromptSaveState.Peek())
+	}
+
+	// 3. 切回「模型供应商」子标签，确认零信号违规
+	if err := tt.Click("模型供应商"); err != nil {
+		t.Fatalf("切回「模型供应商」子标签失败: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if m.aiSettingsSubTab.Peek() != "provider" {
+		t.Fatalf("切回后应处于 provider 子标签，实际=%q", m.aiSettingsSubTab.Peek())
+	}
+
+	m.CloseSettings()
+	tt.Advance(150 * time.Millisecond)
+	assertZeroSignalViolations(t, tt)
+}

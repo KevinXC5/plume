@@ -2071,6 +2071,45 @@ func renderSettingsNotificationsTab(m *MailModel) {
 }
 
 func renderSettingsAITab(m *MailModel) {
+	myui.Column().Style(s.Width(s.Fill), s.Padding(22, 24), s.Gap(16)).Children(func() {
+		// 顶部双标签切换栏：将「模型供应商」配置与「通用设置」彻底隔离
+		myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
+			renderSettingsSegmentTrack(func() {
+				renderSettingsSegmentOption("模型供应商", func() bool { return m.aiSettingsSubTab.Get() != "general" }, func() {
+					m.aiSettingsSubTab.Set("provider")
+				})
+				renderSettingsSegmentOption("通用设置", func() bool { return m.aiSettingsSubTab.Get() == "general" }, func() {
+					m.aiSettingsSubTab.Set("general")
+				})
+			})
+
+			myui.Show(m.aiKeyConfigured, func() {
+				myui.Row().Style(
+					s.Height(24), s.Padding(0, 10), s.Radius(999), centerBoth, s.Gap(5),
+					s.Background(colSuccessSoft),
+				).Children(func() {
+					myui.Icon(icoCheck).Style(s.Width(11), s.Height(11), s.TextColor(colAccentGreen))
+					myui.Text(func() string {
+						if model := strings.TrimSpace(m.aiModel.Get()); model != "" {
+							return "已就绪 · " + model
+						}
+						return "已就绪"
+					}).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(colAccentGreen))
+				})
+			})
+		})
+
+		myui.DynamicOn(m.aiSettingsSubTab.Get, func(subTab string) {
+			if subTab == "general" {
+				renderSettingsAIGeneralPane(m)
+				return
+			}
+			renderSettingsAIProviderPane(m)
+		})
+	})
+}
+
+func renderSettingsAIProviderPane(m *MailModel) {
 	// 过滤远端拉取或当前预设推荐的模型清单
 	visibleModels := myui.NewMemoFunc(func() []string {
 		fetched := m.aiAvailableModels.Get()
@@ -2091,7 +2130,11 @@ func renderSettingsAITab(m *MailModel) {
 		return out
 	}, slices.Equal)
 
-	myui.Column().Style(s.Width(s.Fill), s.Padding(22, 24), s.Gap(16)).Children(func() {
+	myui.Column().Style(
+		s.Width(s.Fill), s.Gap(16),
+		s.Enter(s.Opacity(0), s.Y(4)),
+		myui.Animate(trReaderEnter),
+	).Children(func() {
 		// 1. 模型供应商选择（含 9 大常用预设与官网获取 Key 快捷入口）
 		myui.Column().Style(
 			s.Width(s.Fill), s.Padding(16, 18), s.Radius(12),
@@ -2099,31 +2142,20 @@ func renderSettingsAITab(m *MailModel) {
 		).Children(func() {
 			myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 				myui.Text("模型供应商").Style(s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
-				myui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-					myui.Show(func() bool { return ai.PresetByID(m.aiProvider.Get()).KeyHelpURL != "" }, func() {
-						myui.Row().Style(
-							s.Height(24), s.Padding(0, 9), s.Radius(6), centerBoth, s.Gap(4),
-							s.Cursor(s.CursorPointer),
-							s.Background(colCardBg), s.BorderWidth(1), s.BorderColor(colBorder),
-							s.Hover(s.Background(colNavHover)),
-							myui.Animate(trTactile),
-						).OnClick(func() {
-							if u := ai.PresetByID(m.aiProvider.Peek()).KeyHelpURL; u != "" {
-								go func() { _ = mygo.Shell.OpenExternal(u) }()
-							}
-						}).Children(func() {
-							myui.Icon(icoGlobe).Style(s.Width(11.5), s.Height(11.5), s.TextColor(colTextSecondary))
-							myui.Text("获取 API Key").Style(s.FontSize(11.5), s.TextColor(colTextSecondary))
-						})
-					})
-					myui.Show(m.aiKeyConfigured, func() {
-						myui.Row().Style(
-							s.Height(22), s.Padding(0, 8), s.Radius(999), centerBoth, s.Gap(4),
-							s.Background(colSuccessSoft),
-						).Children(func() {
-							myui.Icon(icoCheck).Style(s.Width(11), s.Height(11), s.TextColor(colAccentGreen))
-							myui.Text("已就绪").Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(colAccentGreen))
-						})
+				myui.Show(func() bool { return ai.PresetByID(m.aiProvider.Get()).KeyHelpURL != "" }, func() {
+					myui.Row().Style(
+						s.Height(24), s.Padding(0, 9), s.Radius(6), centerBoth, s.Gap(4),
+						s.Cursor(s.CursorPointer),
+						s.Background(colCardBg), s.BorderWidth(1), s.BorderColor(colBorder),
+						s.Hover(s.Background(colNavHover)),
+						myui.Animate(trTactile),
+					).OnClick(func() {
+						if u := ai.PresetByID(m.aiProvider.Peek()).KeyHelpURL; u != "" {
+							go func() { _ = mygo.Shell.OpenExternal(u) }()
+						}
+					}).Children(func() {
+						myui.Icon(icoGlobe).Style(s.Width(11.5), s.Height(11.5), s.TextColor(colTextSecondary))
+						myui.Text("获取 API Key").Style(s.FontSize(11.5), s.TextColor(colTextSecondary))
 					})
 				})
 			})
@@ -2266,7 +2298,72 @@ func renderSettingsAITab(m *MailModel) {
 			})
 		})
 
-		// 3. AI 摘要行为与提示词偏好卡片
+		// 3. 测试与保存状态反馈条
+		myui.Show(func() bool { return strings.TrimSpace(m.aiTestErr.Get()) != "" }, func() {
+			myui.Row().Style(
+				s.Width(s.Fill), s.Padding(9, 12), s.Radius(8),
+				s.Background(colDangerSoft), s.BorderWidth(1), s.BorderColor(colBorder),
+			).Children(func() {
+				myui.Text(m.aiTestErr).Style(s.FontSize(12), s.TextColor(colAccentRed))
+			})
+		})
+		myui.Show(func() bool { return strings.TrimSpace(m.aiTestMsg.Get()) != "" }, func() {
+			myui.Row().Style(
+				s.Width(s.Fill), s.Padding(9, 12), s.Radius(10), s.Align(s.Center), s.Gap(6),
+				s.Background(colArcSuccessBg), s.BorderWidth(1), s.BorderColor(colArcSuccessBorder),
+				s.Enter(s.Opacity(0), s.Y(-4)),
+				s.Exit(s.Opacity(0), s.Y(-4)),
+				myui.Animate(trExpandPanel),
+			).Children(func() {
+				myui.Icon(icoCheck).Style(s.Width(13), s.Height(13), s.TextColor(colArcSuccessIcon))
+				myui.Text(m.aiTestMsg).Style(s.FontSize(12), s.TextColor(colArcSuccessFg))
+			})
+		})
+
+		// 4. 底部操作按钮（Arc 状态过渡胶囊）
+		myui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(10)).Children(func() {
+			renderArcActionButton(ArcActionButtonSpec{
+				State:        m.aiTestState,
+				Variant:      ArcBtnSecondary,
+				Height:       35,
+				PaddingX:     16,
+				FontSize:     13,
+				IconSize:     13.5,
+				IdleLabel:    "测试连接",
+				PendingLabel: "测试中…",
+				SuccessLabel: "连接成功",
+				ErrorLabel:   "连接失败",
+				OnClick: func() {
+					m.TestAIConnection()
+				},
+			})
+
+			renderArcActionButton(ArcActionButtonSpec{
+				State:        m.aiSaveState,
+				Variant:      ArcBtnPrimary,
+				Height:       35,
+				PaddingX:     18,
+				FontSize:     13,
+				IconSize:     13.5,
+				IdleLabel:    "保存配置",
+				PendingLabel: "保存中…",
+				SuccessLabel: "已保存",
+				ErrorLabel:   "保存失败",
+				OnClick: func() {
+					m.SaveAIConfig()
+				},
+			})
+		})
+	})
+}
+
+func renderSettingsAIGeneralPane(m *MailModel) {
+	myui.Column().Style(
+		s.Width(s.Fill), s.Gap(16),
+		s.Enter(s.Opacity(0), s.Y(4)),
+		myui.Animate(trReaderEnter),
+	).Children(func() {
+		// 1. 通用 AI 摘要偏好（修改即自动生效，跨供应商共享）
 		renderSettingsCard(func() {
 			renderSettingsRow("摘要输出语言", "控制 AI 邮件摘要的默认生成语言", func() {
 				renderSettingsSegmentTrack(func() {
@@ -2308,73 +2405,44 @@ func renderSettingsAITab(m *MailModel) {
 					m.SavePrefs()
 				})
 			})
-			renderSettingsDivider()
-			myui.Column().Style(s.Width(s.Fill), s.Padding(12, 0, 14, 0), s.Gap(6)).Children(func() {
-				myui.Text("自定义补充指令（可选）").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
-				myui.TextInputBase(m.aiCustomPrompt).
+		})
+
+		// 2. 自定义补充指令（独立保存，与模型供应商配置解耦）
+		renderSettingsCard(func() {
+			myui.Column().Style(s.Width(s.Fill), s.Padding(12, 0, 14, 0), s.Gap(10)).Children(func() {
+				myui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+					myui.Text("自定义补充指令（可选）").Style(s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+					myui.Text("生成邮件摘要时附加的个性化要求，对所有模型供应商通用").Style(s.FontSize(12), s.TextColor(colTextMuted))
+				})
+				myui.TextAreaBase(m.aiCustomPrompt).
 					Placeholder("例如：重点提取截止日期、金额数字和需要我回复的待办事项").
 					Style(
-						s.Width(s.Fill), s.Height(35), s.Padding(0, 10), s.Radius(8),
-						s.Background(colCardBg), s.BorderWidth(1), s.BorderColor(colBorder),
-						s.FontSize(12.5), s.TextColor(colTextPrimary),
+						s.Width(s.Fill),
+						s.Height(92),
+						s.Padding(10, 12),
+						s.Radius(9),
+						s.Background(colCardBg),
+						s.BorderWidth(1),
+						s.BorderColor(colBorder),
+						s.FontSize(13),
+						s.LineHeight(1.55),
+						s.TextColor(colTextPrimary),
 					)
-			})
-		})
-
-		// 4. 测试与保存状态反馈条
-		myui.Show(func() bool { return strings.TrimSpace(m.aiTestErr.Get()) != "" }, func() {
-			myui.Row().Style(
-				s.Width(s.Fill), s.Padding(9, 12), s.Radius(8),
-				s.Background(colDangerSoft), s.BorderWidth(1), s.BorderColor(colBorder),
-			).Children(func() {
-				myui.Text(m.aiTestErr).Style(s.FontSize(12), s.TextColor(colAccentRed))
-			})
-		})
-		myui.Show(func() bool { return strings.TrimSpace(m.aiTestMsg.Get()) != "" }, func() {
-			myui.Row().Style(
-				s.Width(s.Fill), s.Padding(9, 12), s.Radius(10), s.Align(s.Center), s.Gap(6),
-				s.Background(colArcSuccessBg), s.BorderWidth(1), s.BorderColor(colArcSuccessBorder),
-				s.Enter(s.Opacity(0), s.Y(-4)),
-				s.Exit(s.Opacity(0), s.Y(-4)),
-				myui.Animate(trExpandPanel),
-			).Children(func() {
-				myui.Icon(icoCheck).Style(s.Width(13), s.Height(13), s.TextColor(colArcSuccessIcon))
-				myui.Text(m.aiTestMsg).Style(s.FontSize(12), s.TextColor(colArcSuccessFg))
-			})
-		})
-
-		// 5. 底部操作按钮（Arc 状态过渡胶囊）
-		myui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(10)).Children(func() {
-			renderArcActionButton(ArcActionButtonSpec{
-				State:        m.aiTestState,
-				Variant:      ArcBtnSecondary,
-				Height:       35,
-				PaddingX:     16,
-				FontSize:     13,
-				IconSize:     13.5,
-				IdleLabel:    "测试连接",
-				PendingLabel: "测试中…",
-				SuccessLabel: "连接成功",
-				ErrorLabel:   "连接失败",
-				OnClick: func() {
-					m.TestAIConnection()
-				},
-			})
-
-			renderArcActionButton(ArcActionButtonSpec{
-				State:        m.aiSaveState,
-				Variant:      ArcBtnPrimary,
-				Height:       35,
-				PaddingX:     18,
-				FontSize:     13,
-				IconSize:     13.5,
-				IdleLabel:    "保存配置",
-				PendingLabel: "保存中…",
-				SuccessLabel: "已保存",
-				ErrorLabel:   "保存失败",
-				OnClick: func() {
-					m.SaveAIConfig()
-				},
+				myui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
+					renderArcActionButton(ArcActionButtonSpec{
+						State:        m.aiPromptSaveState,
+						Variant:      ArcBtnPrimary,
+						Height:       33,
+						PaddingX:     16,
+						FontSize:     12.5,
+						IconSize:     13,
+						IdleLabel:    "保存指令",
+						SuccessLabel: "已保存",
+						OnClick: func() {
+							m.SaveAICustomPrompt()
+						},
+					})
+				})
 			})
 		})
 	})
