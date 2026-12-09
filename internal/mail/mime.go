@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/emersion/go-message"
 	"github.com/emersion/go-message/charset"
@@ -45,15 +46,26 @@ var mimeWordDecoder = &mime.WordDecoder{
 	CharsetReader: charset.Reader,
 }
 
-// DecodeHeader 解码 RFC 2047 邮件头（支持 UTF-8 / GBK / GB18030 / Big5 等编码）。
+// DecodeHeader 解码 RFC 2047 邮件头（支持 UTF-8 / GBK / GB18030 / Big5 等编码，
+// 并自动兼容直接写入原始 GBK/GB18030 字节的非规范企业系统邮件头）。
 func DecodeHeader(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
 	}
+	if !utf8.ValidString(raw) {
+		if decodedBytes, err := simplifiedchinese.GB18030.NewDecoder().Bytes([]byte(raw)); err == nil && len(decodedBytes) > 0 {
+			raw = strings.TrimSpace(string(decodedBytes))
+		}
+	}
 	decoded, err := mimeWordDecoder.DecodeHeader(raw)
 	if err != nil {
 		return raw
+	}
+	if !utf8.ValidString(decoded) {
+		if decodedBytes, err := simplifiedchinese.GB18030.NewDecoder().Bytes([]byte(decoded)); err == nil && len(decodedBytes) > 0 {
+			return strings.TrimSpace(string(decodedBytes))
+		}
 	}
 	return decoded
 }
@@ -87,6 +99,36 @@ func ParseAddress(raw string) (name, email string) {
 	return decoded, decoded
 }
 
+// extractFromFromHeader 从原始 RFC 2822 邮件头按优先级（From → Sender → Reply-To → Return-Path）提取发件人，
+// 用于在 IMAP ENVELOPE 遇到不规范企业系统邮件头返回空地址时兜底还原真实发件人。
+func extractFromFromHeader(h message.Header) (name, email string) {
+	for _, key := range []string{"From", "Sender", "Reply-To", "Return-Path"} {
+		val := strings.TrimSpace(h.Get(key))
+		if val == "" || val == "<>" {
+			continue
+		}
+		n, em := ParseAddress(val)
+		n = strings.Trim(strings.TrimSpace(n), `"'<> `)
+		em = strings.Trim(strings.TrimSpace(em), `"'<> `)
+		if n == "" && em == "" {
+			continue
+		}
+		if name == "" {
+			name = n
+		}
+		if email == "" && strings.Contains(em, "@") {
+			email = em
+		}
+		if name != "" && email != "" {
+			return name, email
+		}
+	}
+	if name == "" {
+		name = email
+	}
+	return name, email
+}
+
 // ParseAddressList 解析多个收件人地址。
 func ParseAddressList(raw string) []string {
 	raw = strings.TrimSpace(raw)
@@ -114,12 +156,14 @@ func ParseAddressList(raw string) []string {
 	return out
 }
 
-// ParsedBody 保存解析完整 MIME 邮件后的正文、内联图片与附件列表。
+// ParsedBody 保存解析完整 MIME 邮件后的正文、内联图片、附件元数据及原始邮件头中的发件人兜底信息。
 type ParsedBody struct {
 	Text        string
 	HTML        string
 	Attachments []Attachment
 	InlineData  map[string]string // cid -> data:mime;base64,...
+	FromName    string
+	FromEmail   string
 }
 
 // mimePartCandidate 暂存遍历 MIME 树时遇到的候选附件/内嵌资源，
@@ -146,6 +190,7 @@ func ParseMIMEBody(raw []byte) ParsedBody {
 	if entity == nil {
 		return res
 	}
+	res.FromName, res.FromEmail = extractFromFromHeader(entity.Header)
 	var candidates []mimePartCandidate
 	walkMIMEEntity(entity, &res, &candidates, 0, false)
 

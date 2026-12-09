@@ -945,6 +945,10 @@ func planIncrementalWindow(
 		if !ok {
 			continue
 		}
+		// 若旧缓存因早期不规范 ENVELOPE 丢失了发件人（头像回退为 "?"），重新拉取一次以自动还原真实发件人
+		if strings.TrimSpace(cached.FromName) == "" && strings.TrimSpace(cached.FromEmail) == "" && cached.AvatarText == "?" {
+			continue
+		}
 		if verifyMessageID && item.Envelope != nil {
 			envMsgID := strings.TrimSpace(item.Envelope.MessageID)
 			cachedMsgID := strings.TrimSpace(cached.MessageID)
@@ -1072,24 +1076,23 @@ func roleForIMAPMailbox(box string, folders []Folder) FolderRole {
 
 func (p *IMAPProvider) convertIMAPMessage(buf *imapclient.FetchMessageBuffer, sec *imap.FetchItemBodySection, partialLimit int64, box string, role FolderRole) Message {
 	uidStr := strconv.FormatUint(uint64(buf.UID), 10)
-	fromName, fromEmail := p.account.Email, p.account.Email
+	fromName, fromEmail := "", ""
 	subject := "（无主题）"
 	var toList, ccList []string
 	var msgID string
 	dt := buf.InternalDate
 
+	var parsed ParsedBody
+	raw := buf.FindBodySection(sec)
+	if len(raw) > 0 {
+		parsed = ParseMIMEBody(raw)
+	}
+
 	if env := buf.Envelope; env != nil {
 		if s := DecodeHeader(env.Subject); s != "" {
 			subject = s
 		}
-		if len(env.From) > 0 {
-			a := env.From[0]
-			fromEmail = a.Addr()
-			fromName = DecodeHeader(a.Name)
-			if fromName == "" {
-				fromName = fromEmail
-			}
-		}
+		fromName, fromEmail = resolveIMAPFrom(env, parsed)
 		for _, a := range env.To {
 			if a.Name != "" {
 				toList = append(toList, fmt.Sprintf("%s <%s>", DecodeHeader(a.Name), a.Addr()))
@@ -1104,15 +1107,11 @@ func (p *IMAPProvider) convertIMAPMessage(buf *imapclient.FetchMessageBuffer, se
 		if !env.Date.IsZero() {
 			dt = env.Date
 		}
+	} else {
+		fromName, fromEmail = resolveIMAPFrom(nil, parsed)
 	}
 	if dt.IsZero() {
 		dt = time.Now()
-	}
-
-	var parsed ParsedBody
-	raw := buf.FindBodySection(sec)
-	if len(raw) > 0 {
-		parsed = ParseMIMEBody(raw)
 	}
 	if partialLimit <= 0 {
 		partialLimit = imapSyncPartialBodyBytes
@@ -1157,6 +1156,51 @@ func (p *IMAPProvider) convertIMAPMessage(buf *imapclient.FetchMessageBuffer, se
 	}
 	msg.AISummaryPoints, msg.QuickReplies = BuildLocalSummary(&msg)
 	return msg
+}
+
+// resolveIMAPFrom 依次从 IMAP ENVELOPE（From → Sender → ReplyTo）与原始 RFC 2822 邮件头中解析发件人，
+// 防止企业系统邮件头不规范（如无域名地址或原始 GBK 编码）导致发件人显示为空。
+func resolveIMAPFrom(env *imap.Envelope, parsed ParsedBody) (fromName, fromEmail string) {
+	pick := func(addrs []imap.Address) {
+		for _, a := range addrs {
+			addr := strings.TrimSpace(a.Addr())
+			if addr == "" && strings.TrimSpace(a.Mailbox) != "" {
+				addr = strings.TrimSpace(a.Mailbox)
+			}
+			name := strings.Trim(strings.TrimSpace(DecodeHeader(a.Name)), `"'<> `)
+			if fromEmail == "" && addr != "" {
+				fromEmail = addr
+			}
+			if fromName == "" && name != "" {
+				fromName = name
+			}
+			if fromName != "" && fromEmail != "" {
+				return
+			}
+		}
+	}
+	if env != nil {
+		pick(env.From)
+		if fromName == "" || fromEmail == "" {
+			pick(env.Sender)
+		}
+		if fromName == "" || fromEmail == "" {
+			pick(env.ReplyTo)
+		}
+	}
+	if fromName == "" && strings.TrimSpace(parsed.FromName) != "" {
+		fromName = strings.TrimSpace(parsed.FromName)
+	}
+	if fromEmail == "" && strings.TrimSpace(parsed.FromEmail) != "" {
+		fromEmail = strings.TrimSpace(parsed.FromEmail)
+	}
+	if fromName == "" {
+		fromName = fromEmail
+	}
+	if fromName == "" {
+		fromName = "未知发件人"
+	}
+	return fromName, fromEmail
 }
 
 func splitRemoteID(remoteID string) (box string, uid imap.UID, err error) {

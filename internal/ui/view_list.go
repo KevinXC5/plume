@@ -656,14 +656,11 @@ func renderEmailListPane(m *MailModel) {
 func renderEmailRow(m *MailModel, item *myui.Store[mail.Message]) {
 	snap := item.Peek()
 	id := snap.ID
-	avatarText := snap.AvatarText
 	avatarSeed := snap.FromEmail
 	if avatarSeed == "" {
 		avatarSeed = snap.FromName
 	}
 	avBg, avFg, avBorder := avatarColorsFor(avatarSeed)
-	sender := snap.FromName
-	fromEmail := snap.FromEmail
 	subject := snap.Subject
 	preview := snap.Snippet
 	acctID := snap.AccountID
@@ -792,8 +789,9 @@ func renderEmailRow(m *MailModel, item *myui.Store[mail.Message]) {
 				myui.Icon(icoCheck).Style(s.Width(15), s.Height(15), s.TextColor(colArcPrimaryFg))
 			}, func() {
 				myui.Text(func() string {
-					name, _ := m.ResolveContactDisplay(sender, fromEmail)
-					return contactAvatarInitial(name, avatarText)
+					cur := item.Get()
+					name, _ := m.ResolveContactDisplay(cur.FromName, cur.FromEmail)
+					return contactAvatarInitial(name, cur.AvatarText)
 				}).Style(
 					s.FontSize(13),
 					s.FontWeight(s.Semibold),
@@ -821,7 +819,8 @@ func renderEmailRow(m *MailModel, item *myui.Store[mail.Message]) {
 						)
 					})
 					myui.Text(func() string {
-						name, _ := m.ResolveContactDisplay(sender, fromEmail)
+						cur := item.Get()
+						name, _ := m.ResolveContactDisplay(cur.FromName, cur.FromEmail)
 						return name
 					}).Style(
 						s.FontSize(13),

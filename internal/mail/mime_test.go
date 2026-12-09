@@ -379,3 +379,20 @@ func TestWrapEmailHTMLRewritesInlineImageAndSanitizesLargeDataURI(t *testing.T) 
 		t.Fatalf("8 MiB Base64 HTML 清洗耗时过长: %v", elapsed)
 	}
 }
+
+func TestResolveIMAPFromFallbackAndRawHeader(t *testing.T) {
+	// 1. IMAP ENVELOPE 返回空地址（如系统邮件 From 头不规范），从原始 MIME 头自动还原真实发件人
+	raw := []byte("From: =?UTF-8?B?5Lit56e7572R5aSn?= <wangda@corp.example>\r\nSubject: 学习提醒\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n您好")
+	parsed := ParseMIMEBody(raw)
+	name, email := resolveIMAPFrom(nil, parsed)
+	if name != "中移网大" || email != "wangda@corp.example" {
+		t.Fatalf("应从原始 RFC 2822 邮件头还原发件人，实际 name=%q email=%q", name, email)
+	}
+
+	// 2. 连原始邮件头也没有任何发件人时，应兜底显示「未知发件人」而非空字符串
+	emptyParsed := ParseMIMEBody([]byte("Subject: 无发件人\r\n\r\n正文"))
+	name2, email2 := resolveIMAPFrom(nil, emptyParsed)
+	if name2 != "未知发件人" || email2 != "" {
+		t.Fatalf("空发件人应兜底为未知发件人，实际 name=%q email=%q", name2, email2)
+	}
+}

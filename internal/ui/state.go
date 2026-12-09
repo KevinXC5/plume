@@ -5236,6 +5236,9 @@ func resolveContactWithIndex(nameIdx map[string]string, rawName, rawAddr string)
 			best = email
 		}
 	}
+	if best == "" {
+		best = "未知发件人"
+	}
 	return best, email
 }
 

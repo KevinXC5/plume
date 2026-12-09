@@ -2730,6 +2730,23 @@ func (e *Engine) EnsureFullMessage(ctx context.Context, accountID, messageID str
 	}
 
 	updatedMsg := *target
+	if strings.TrimSpace(updatedMsg.FromName) == "" && strings.TrimSpace(parsed.FromName) != "" {
+		updatedMsg.FromName = strings.TrimSpace(parsed.FromName)
+	}
+	if strings.TrimSpace(updatedMsg.FromEmail) == "" && strings.TrimSpace(parsed.FromEmail) != "" {
+		updatedMsg.FromEmail = strings.TrimSpace(parsed.FromEmail)
+	}
+	if strings.TrimSpace(updatedMsg.FromName) == "" {
+		if updatedMsg.FromEmail != "" {
+			updatedMsg.FromName = updatedMsg.FromEmail
+		} else {
+			updatedMsg.FromName = "未知发件人"
+		}
+	}
+	if updatedMsg.AvatarText == "" || updatedMsg.AvatarText == "?" {
+		updatedMsg.AvatarText = AvatarInitials(updatedMsg.FromName, updatedMsg.FromEmail)
+		updatedMsg.AvatarColorHex = AvatarColorFor(updatedMsg.FromEmail)
+	}
 	if parsed.Text != "" {
 		updatedMsg.BodyText = parsed.Text
 	}

@@ -496,7 +496,7 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 				s.Exit(s.Opacity(0), s.Y(-4)),
 				myui.Animate(trExpandPanel),
 			).Children(func() {
-				renderMetaContactRow(m, "发件人", []string{email.FromName + " <" + email.FromEmail + ">"})
+				renderMetaContactRow(m, "发件人", []string{formatSenderMetaAddr(email.FromName, email.FromEmail)})
 				if len(email.To) > 0 {
 					renderMetaContactRow(m, "收件人", email.To)
 				}
@@ -888,7 +888,7 @@ func renderGroupedAccordionItem(m *MailModel, initial mail.Message) {
 					s.Exit(s.Opacity(0), s.Y(-4)),
 					myui.Animate(trExpandPanel),
 				).Children(func() {
-					renderMetaContactRow(m, "发件人", []string{msg.FromName + " <" + msg.FromEmail + ">"})
+					renderMetaContactRow(m, "发件人", []string{formatSenderMetaAddr(msg.FromName, msg.FromEmail)})
 					if len(msg.To) > 0 {
 						renderMetaContactRow(m, "收件人", msg.To)
 					}
@@ -1359,6 +1359,21 @@ func renderMetaRow(label, value string) {
 }
 
 const metaContactsScrollMaxHeight float32 = 108
+
+func formatSenderMetaAddr(name, email string) string {
+	n := strings.TrimSpace(name)
+	em := strings.TrimSpace(email)
+	if n != "" && em != "" {
+		return n + " <" + em + ">"
+	}
+	if em != "" {
+		return em
+	}
+	if n != "" {
+		return n
+	}
+	return "未知发件人"
+}
 
 func renderMetaContactRow(m *MailModel, label string, addrs []string) {
 	valid := make([]string, 0, len(addrs))

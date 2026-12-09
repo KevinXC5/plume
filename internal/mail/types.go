@@ -166,6 +166,10 @@ func (m Message) NeedsFullBody() bool {
 	if m.HasEmbeddedImageAttachment() {
 		return true
 	}
+	// 旧版缓存若因不规范 ENVELOPE 导致发件人为空，打开时自动补拉原始头还原真实发件人
+	if strings.TrimSpace(m.FromName) == "" && strings.TrimSpace(m.FromEmail) == "" {
+		return true
+	}
 	if m.BodyFullLoaded {
 		return false
 	}
