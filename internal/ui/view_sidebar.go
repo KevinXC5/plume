@@ -3,7 +3,6 @@ package ui
 import (
 	"slices"
 	"strconv"
-	"strings"
 
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
@@ -593,6 +592,12 @@ type sidebarAccountDrag struct {
 	id string
 }
 
+// sidebarFolderDrag 表示侧栏同账号下文件夹拖动排序的拖拽载荷。
+type sidebarFolderDrag struct {
+	acctID   string
+	folderID string
+}
+
 func renderSidebarAccountTree(m *MailModel, acct sidebarAccountItem) {
 	acctID := acct.id
 	provider := acct.provider
@@ -604,39 +609,7 @@ func renderSidebarAccountTree(m *MailModel, acct sidebarAccountItem) {
 	isDragging := myui.NewSignal(false)
 	isDragOver := myui.NewSignal(false)
 	acctUnread := myui.NewMemo(func() int {
-		msgs := m.messages.Get()
-		folders := m.foldersByAcct.Get()[acctID]
-		// 1. 统计本地已同步且未删除/未归档的未读邮件（按消息去重）
-		localUnread := 0
-		syncedFolder := map[string]bool{}
-		for _, msg := range msgs {
-			if msg.AccountID != acctID {
-				continue
-			}
-			for _, fid := range msg.FolderIDs {
-				syncedFolder[strings.ToLower(strings.TrimSpace(fid))] = true
-			}
-			if msg.FolderRole == mail.RoleInbox {
-				syncedFolder["inbox"] = true
-			}
-			if msg.Unread && !msg.Deleted && !msg.Archived {
-				localUnread++
-			}
-		}
-		// 2. 累加尚未点开同步但远端报告有未读的收件箱/自定义分类文件夹未读数
-		extraRemote := 0
-		for _, f := range folders {
-			if f.Unread <= 0 {
-				continue
-			}
-			if f.Role != mail.RoleInbox && f.Role != mail.RoleCustom {
-				continue
-			}
-			if !syncedFolder[strings.ToLower(strings.TrimSpace(f.ID))] {
-				extraRemote += f.Unread
-			}
-		}
-		return localUnread + extraRemote
+		return m.sidebarBadges.Get().acctUnread[acctID]
 	})
 
 	myui.Column().Style(
@@ -687,6 +660,9 @@ func renderSidebarAccountTree(m *MailModel, acct sidebarAccountItem) {
 		).Drag(sidebarAccountDrag{id: acctID}).
 			DragAxis(s.Vertical).
 			OnDragging(func(d bool) { isDragging.Set(d) }).
+			OnPointer(func(ev myui.PointerEvent) {
+				openSidebarAccountMenu(m.sidebarMenu, ev, acctID)
+			}).
 			OnClick(func() {
 				m.ToggleAccountExpanded(acctID)
 			}).Children(func() {
@@ -731,7 +707,7 @@ func renderSidebarAccountTree(m *MailModel, acct sidebarAccountItem) {
 		// 展开后的子文件夹 / Gmail 标签列表（投影稳定字段 + 等值比较，防止后台同步触发折叠树抖动）
 		myui.Show(isExpanded, func() {
 			acctFolders := myui.NewMemoFunc(func() []sidebarFolderItem {
-				list := m.foldersByAcct.Get()[acctID]
+				list := m.OrderedFoldersForAccount(acctID)
 				if len(list) == 0 {
 					return []sidebarFolderItem{
 						{accountID: acctID, id: "INBOX", name: "收件箱", role: mail.RoleInbox},
@@ -771,48 +747,65 @@ func renderSidebarAccountTree(m *MailModel, acct sidebarAccountItem) {
 							m.activeAccountID.Get() == acctID &&
 							m.activeFolderID.Get() == folderID
 					})
-					// 实时计算收件箱与各分类文件夹未读数（已同步目录 0ms 响应已读/未读/删除操作；未同步分类目录直接展示远端 UNSEEN）
+					// O(1) 复用单趟扫描徽章索引，消除每个文件夹行重复全量扫描邮件列表
+					folderBadgeKey := acctFolderKey{acctID: acctID, folderID: folderID}
 					folderUnread := myui.NewMemo(func() int {
 						if folderRole == mail.RoleSent || folderRole == mail.RoleDrafts || folderRole == mail.RoleTrash || folderRole == mail.RoleSpam {
 							return 0
 						}
-						localCount := 0
-						hasLocal := false
-						for _, msg := range m.messages.Get() {
-							if msg.AccountID != acctID {
-								continue
-							}
-							if !matchAccountFolder(msg, folderID, folderRole) {
-								continue
-							}
-							hasLocal = true
-							if msg.Unread && !msg.Deleted {
-								localCount++
-							}
-						}
-						if hasLocal {
-							return localCount
-						}
-						for _, rf := range m.foldersByAcct.Get()[acctID] {
-							if rf.ID == folderID && rf.Unread > 0 {
-								return rf.Unread
-							}
-						}
-						return 0
+						return m.sidebarBadges.Get().folderUnread[folderBadgeKey]
 					})
 					hasFolderUnread := myui.NewMemo(func() bool { return folderUnread.Get() > 0 })
+					isFolderDragging := myui.NewSignal(false)
+					isFolderDragOver := myui.NewSignal(false)
 
-					myui.Box().Style(
+					myui.Column().Style(
 						s.Width(s.Fill),
-						s.Height(29),
-						s.Radius(8),
-						s.Cursor(s.CursorPointer),
-						s.Hover(s.Background(colNavHover)),
-						s.Pressed(s.Scale(0.985)),
+						s.Opacity(func() float32 {
+							if isFolderDragging.Get() {
+								return 0.42
+							}
+							return 1
+						}),
 						myui.Animate(trTactile),
-					).OnClick(func() {
-						m.SelectAccountFolder(acctID, folderID, folderName, folderRole)
+					).OnDragOver(func(v sidebarFolderDrag, over bool) {
+						if v.acctID != acctID || v.folderID == folderID {
+							isFolderDragOver.Set(false)
+							return
+						}
+						isFolderDragOver.Set(over)
+					}).OnDrop(func(v sidebarFolderDrag, _ myui.Point) {
+						isFolderDragOver.Set(false)
+						if v.acctID == acctID && v.folderID != "" && v.folderID != folderID {
+							m.ReorderFolder(acctID, v.folderID, folderID)
+						}
 					}).Children(func() {
+						myui.Show(isFolderDragOver, func() {
+							myui.Box().Style(
+								s.Width(s.Fill),
+								s.Height(2),
+								s.Margin(0, 6, 2, 6),
+								s.Radius(99),
+								s.Background(colArcControlOn),
+							)
+						})
+
+						myui.Box().Style(
+							s.Width(s.Fill),
+							s.Height(29),
+							s.Radius(8),
+							s.Cursor(s.CursorPointer),
+							s.Hover(s.Background(colNavHover)),
+							s.Pressed(s.Scale(0.985)),
+							myui.Animate(trTactile),
+						).Drag(sidebarFolderDrag{acctID: acctID, folderID: folderID}).
+							DragAxis(s.Vertical).
+							OnDragging(func(d bool) { isFolderDragging.Set(d) }).
+							OnPointer(func(ev myui.PointerEvent) {
+								openSidebarFolderMenu(m.sidebarMenu, ev, acctID, folderID, folderName, folderRole)
+							}).OnClick(func() {
+							m.SelectAccountFolder(acctID, folderID, folderName, folderRole)
+						}).Children(func() {
 						myui.Show(isFolderActive, func() {
 							myui.Box().Style(
 								s.Position(s.Absolute),
@@ -882,6 +875,7 @@ func renderSidebarAccountTree(m *MailModel, acct sidebarAccountItem) {
 									)
 								})
 							})
+						})
 						})
 					})
 				})

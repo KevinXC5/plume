@@ -1292,6 +1292,59 @@ func (m *MailDB) UpdateMessageFlags(msg Message) error {
 	return err
 }
 
+// UpdateMessagesFlagsBatch 在单事务内使用预编译语句批量更新多封邮件的目录与标记，
+// 将大批量移动/规则归类的磁盘落盘开销降低 1~2 个数量级。
+func (m *MailDB) UpdateMessagesFlagsBatch(msgs []Message) error {
+	if m == nil || len(msgs) == 0 {
+		return nil
+	}
+	if len(msgs) == 1 {
+		return m.UpdateMessageFlags(msgs[0])
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.db == nil {
+		return sql.ErrConnDone
+	}
+
+	tx, err := m.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.Prepare(`
+		UPDATE messages
+		SET unread = ?, starred = ?, archived = ?, deleted = ?,
+		    folder_role = ?, folder_ids_json = ?, updated_at = ?
+		WHERE id = ?
+	`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	now := time.Now().UnixNano()
+	for _, msg := range msgs {
+		if msg.ID == "" {
+			continue
+		}
+		if _, err := stmt.Exec(
+			boolToInt(msg.Unread),
+			boolToInt(msg.Starred),
+			boolToInt(msg.Archived),
+			boolToInt(msg.Deleted),
+			string(msg.FolderRole),
+			marshalJSONString(msg.FolderIDs, "[]"),
+			now,
+			msg.ID,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // UpdateAccountDisplay 批量刷新指定账号下全部缓存邮件的标签与色值。
 func (m *MailDB) UpdateAccountDisplay(accountID, label, colorHex string) error {
 	if m == nil || accountID == "" {

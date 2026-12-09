@@ -167,6 +167,30 @@ type MailModel struct {
 
 	// Arc UI 邮件列表右键菜单与丝滑交互动效状态
 	contextMenu          *myui.Signal[MailContextMenuState]
+	sidebarMenu          *myui.Signal[SidebarContextMenuState]
+	folderDialogOpen     *myui.Signal[bool]
+	folderDialogMode     *myui.Signal[string] // "create" | "rename" | "delete"
+	folderDialogAcctID   *myui.Signal[string]
+	folderDialogFolderID *myui.Signal[string]
+	folderDialogOldName  *myui.Signal[string]
+	folderDialogName     *myui.Signal[string]
+	folderDialogErr      *myui.Signal[string]
+	folderDialogBusy     *myui.Signal[bool]
+	folderDialogCallback func(mail.Folder)
+
+	autoRules           *myui.Signal[[]mail.AutoMoveRule]
+	folderOrders        *myui.Signal[map[string][]string]
+	rulesFilterAcctID   *myui.Signal[string]
+	ruleRunningID       *myui.Signal[string]
+	ruleDialogOpen      *myui.Signal[bool]
+	ruleDialogAcctID    *myui.Signal[string]
+	ruleDialogMatchType *myui.Signal[mail.AutoMoveRuleType]
+	ruleDialogValue     *myui.Signal[string]
+	ruleDialogDisplay   *myui.Signal[string]
+	ruleDialogTargetID  *myui.Signal[string]
+	ruleDialogApplyNow  *myui.Signal[bool]
+	ruleDialogErr       *myui.Signal[string]
+	ruleDialogBusy      *myui.Signal[bool]
 	hoveredMessageID     *myui.Signal[string]
 	toolbarHoveredID     *myui.Signal[string]
 	toolbarConfirmID     *myui.Signal[string]
@@ -330,6 +354,8 @@ type MailModel struct {
 	winMaxed    bool
 
 	// 派生 Memo
+	sidebarBadges       *myui.Memo[sidebarBadgeIndex]
+	messageIdxByID      *myui.Memo[map[string]int]
 	filteredGroups      *myui.Memo[[]MessageGroup]
 	filteredGroupByLead *myui.Memo[map[string]MessageGroup]
 	filteredMessages    *myui.Memo[[]mail.Message]
@@ -343,6 +369,23 @@ type MailModel struct {
 	expandedReaderID    *myui.Memo[string]
 	selectedMessage     *myui.Memo[*mail.Message]
 	activeFilterN       *myui.Memo[int]
+}
+
+// acctFolderKey 作为零分配复合哈希键替代 "acct\x00folder" 字符串拼接。
+type acctFolderKey struct {
+	acctID   string
+	folderID string
+}
+
+// sidebarBadgeIndex 在单趟线性扫描内一次性汇总全局快捷视图、所有账号及所有文件夹的未读与徽章计数，
+// 将 O((A + F + 4) * N) 重复遍历降为单趟 O(N)，使侧边栏所有徽章均为 O(1) 查表。
+type sidebarBadgeIndex struct {
+	inboxUnread  int
+	allUnread    int
+	flaggedCount int
+	draftsCount  int
+	acctUnread   map[string]int
+	folderUnread map[acctFolderKey]int
 }
 
 // readerCollapsedSentinel 标记用户在聚合阅读区主动收起全部邮件卡片的状态。
@@ -629,6 +672,28 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		aiSummaryLoading:       myui.NewSignal(false),
 		aiSummaryErr:           myui.NewSignal(""),
 		contextMenu:            newMailContextMenuState(),
+		sidebarMenu:            newSidebarContextMenuState(),
+		folderDialogOpen:       myui.NewSignal(false),
+		folderDialogMode:       myui.NewSignal("create"),
+		folderDialogAcctID:     myui.NewSignal(""),
+		folderDialogFolderID:   myui.NewSignal(""),
+		folderDialogOldName:    myui.NewSignal(""),
+		folderDialogName:       myui.NewSignal(""),
+		folderDialogErr:        myui.NewSignal(""),
+		folderDialogBusy:       myui.NewSignal(false),
+		autoRules:              myui.NewSignalFunc(initAutoRules(engine), slices.Equal),
+		folderOrders:           myui.NewSignalFunc(cloneFolderOrders(prefs.FolderOrders), nil),
+		rulesFilterAcctID:      myui.NewSignal(""),
+		ruleRunningID:          myui.NewSignal(""),
+		ruleDialogOpen:         myui.NewSignal(false),
+		ruleDialogAcctID:       myui.NewSignal(""),
+		ruleDialogMatchType:    myui.NewSignal(mail.RuleMatchSender),
+		ruleDialogValue:        myui.NewSignal(""),
+		ruleDialogDisplay:      myui.NewSignal(""),
+		ruleDialogTargetID:     myui.NewSignal(""),
+		ruleDialogApplyNow:     myui.NewSignal(true),
+		ruleDialogErr:          myui.NewSignal(""),
+		ruleDialogBusy:         myui.NewSignal(false),
 		attachContextMenu:      newAttachmentContextMenuState(),
 		savedAttachPaths:       map[string]string{},
 		hoveredMessageID:       myui.NewSignal(""),
@@ -769,50 +834,25 @@ func (m *MailModel) initMemos() {
 		return m.syncingGlobalInbox.Get()
 	})
 
-	// 所有收件箱徽章仅在有未读邮件时显示未读数，全部已读后自动隐藏
-	m.inboxCount = myui.NewMemo(func() int {
-		seen := map[string]bool{}
-		n := 0
-		for _, e := range m.messages.Get() {
-			if matchQuickView(e, ViewAllInbox) && e.Unread && markUniqueMsg(seen, e) {
-				n++
-			}
-		}
-		return n
-	})
+	// 单趟扫描共享徽章索引与 O(1) 邮件 ID 索引
+	m.sidebarBadges = myui.NewMemoFunc(func() sidebarBadgeIndex {
+		return computeSidebarBadgeIndex(m.messages.Get(), m.foldersByAcct.Get())
+	}, nil)
 
-	m.unreadCount = myui.NewMemo(func() int {
-		seen := map[string]bool{}
-		n := 0
-		for _, e := range m.messages.Get() {
-			if matchQuickView(e, ViewAllUnread) && markUniqueMsg(seen, e) {
-				n++
-			}
+	m.messageIdxByID = myui.NewMemoFunc(func() map[string]int {
+		msgs := m.messages.Get()
+		idx := make(map[string]int, len(msgs))
+		for i := range msgs {
+			idx[msgs[i].ID] = i
 		}
-		return n
-	})
+		return idx
+	}, nil)
 
-	m.flaggedCount = myui.NewMemo(func() int {
-		seen := map[string]bool{}
-		n := 0
-		for _, e := range m.messages.Get() {
-			if matchQuickView(e, ViewFlagged) && markUniqueMsg(seen, e) {
-				n++
-			}
-		}
-		return n
-	})
-
-	m.draftsCount = myui.NewMemo(func() int {
-		seen := map[string]bool{}
-		n := 0
-		for _, e := range m.messages.Get() {
-			if matchQuickView(e, ViewDrafts) && markUniqueMsg(seen, e) {
-				n++
-			}
-		}
-		return n
-	})
+	// 所有收件箱 / 未读 / 红旗 / 草稿徽章均直接 O(1) 复用单趟扫描结果
+	m.inboxCount = myui.NewMemo(func() int { return m.sidebarBadges.Get().inboxUnread })
+	m.unreadCount = myui.NewMemo(func() int { return m.sidebarBadges.Get().allUnread })
+	m.flaggedCount = myui.NewMemo(func() int { return m.sidebarBadges.Get().flaggedCount })
+	m.draftsCount = myui.NewMemo(func() int { return m.sidebarBadges.Get().draftsCount })
 
 	m.activeFilterN = myui.NewMemo(func() int {
 		n := 0
@@ -855,13 +895,17 @@ func (m *MailModel) initMemos() {
 
 		list := m.messages.Get()
 		out := make([]mail.Message, 0, len(list))
-		seenQuick := map[string]bool{}
-		for _, e := range list {
+		var seenQuick map[string]bool
+		if scope != ScopeAccountFolder || folderID == "" {
+			seenQuick = make(map[string]bool, len(list))
+		}
+		for i := range list {
+			e := &list[i]
 			if acctID != "" && e.AccountID != acctID {
 				continue
 			}
 			if scope == ScopeAccountFolder && folderID != "" {
-				if !matchAccountFolder(e, folderID, activeFolderRole) {
+				if !matchAccountFolder(*e, folderID, activeFolderRole) {
 					continue
 				}
 			} else {
@@ -870,11 +914,11 @@ func (m *MailModel) initMemos() {
 					if e.Deleted || e.FolderRole == mail.RoleTrash || e.FolderRole == mail.RoleSpam {
 						continue
 					}
-				} else if !matchQuickView(e, view) {
+				} else if !matchQuickView(*e, view) {
 					continue
 				}
 				// 全局快捷视图对跨 Gmail 多标签（如 INBOX 与 所有邮件）同一封邮件去重
-				if !markUniqueMsg(seenQuick, e) {
+				if !markUniqueMsg(seenQuick, *e) {
 					continue
 				}
 			}
@@ -889,24 +933,30 @@ func (m *MailModel) initMemos() {
 			}
 			if q != "" {
 				matchedRemote := remoteQ == q && remoteHits[e.ID]
-				if !matchedRemote && !messageMatchesQuery(e, q) {
+				if !matchedRemote && !messageMatchesQuery(*e, q) {
 					continue
 				}
 			}
-			out = append(out, e)
+			out = append(out, *e)
 		}
 
 		// 按发件人聚合优先于按主题会话聚合；组内统一按时间降序排列（最新一封置顶）
 		groups := make([]MessageGroup, 0, len(out))
 		groupIdx := make(map[string]int, len(out))
-		for _, e := range out {
-			sKey := senderAggregateKey(e.FromName, e.FromEmail)
+		hasAggSenders := len(aggSenders) > 0
+		for i := range out {
+			e := &out[i]
+			var sKey string
 			kind := GroupNone
 			key := "single\x00" + e.ID
-			if len(aggSenders) > 0 && isSenderAggregated(aggSenders, e) && sKey != "" {
-				kind = GroupSender
-				key = "sender\x00" + e.AccountID + "\x00" + sKey
-			} else if groupThread {
+			if hasAggSenders {
+				sKey = senderAggregateKey(e.FromName, e.FromEmail)
+				if isSenderAggregated(aggSenders, *e) && sKey != "" {
+					kind = GroupSender
+					key = "sender\x00" + e.AccountID + "\x00" + sKey
+				}
+			}
+			if kind == GroupNone && groupThread {
 				if norm := normalizeThreadSubject(e.Subject); norm != "" {
 					kind = GroupThread
 					key = "thread\x00" + e.AccountID + "\x00" + norm
@@ -914,14 +964,14 @@ func (m *MailModel) initMemos() {
 			}
 
 			if idx, ok := groupIdx[key]; ok {
-				groups[idx].Messages = append(groups[idx].Messages, e)
+				groups[idx].Messages = append(groups[idx].Messages, *e)
 			} else {
 				groupIdx[key] = len(groups)
 				groups = append(groups, MessageGroup{
 					Key:       key,
 					Kind:      kind,
 					SenderKey: sKey,
-					Messages:  []mail.Message{e},
+					Messages:  []mail.Message{*e},
 				})
 			}
 		}
@@ -1017,8 +1067,8 @@ func (m *MailModel) initMemos() {
 	m.filteredGroupByLead = myui.NewMemoFunc(func() map[string]MessageGroup {
 		groups := m.filteredGroups.Get()
 		idx := make(map[string]MessageGroup, len(groups))
-		for _, g := range groups {
-			idx[g.LeadID] = g
+		for i := range groups {
+			idx[groups[i].LeadID] = groups[i]
 		}
 		return idx
 	}, nil)
@@ -1026,8 +1076,8 @@ func (m *MailModel) initMemos() {
 	m.filteredMessages = myui.NewMemoFunc(func() []mail.Message {
 		groups := m.filteredGroups.Get()
 		out := make([]mail.Message, len(groups))
-		for i, g := range groups {
-			out[i] = g.Lead
+		for i := range groups {
+			out[i] = groups[i].Lead
 		}
 		return out
 	}, nil)
@@ -1036,22 +1086,26 @@ func (m *MailModel) initMemos() {
 		id := m.selectedID.Get()
 		groups := m.filteredGroups.Get()
 		if id != "" {
-			for i := range groups {
-				if groups[i].LeadID == id {
-					cp := groups[i]
-					return &cp
-				}
+			// O(1) 优先直接命中 LeadID 哈希索引
+			if g, ok := m.filteredGroupByLead.Get()[id]; ok {
+				return &g
 			}
 			for i := range groups {
-				for _, msg := range groups[i].Messages {
-					if msg.ID == id {
+				if len(groups[i].Messages) <= 1 {
+					continue
+				}
+				for j := range groups[i].Messages {
+					if groups[i].Messages[j].ID == id {
 						cp := groups[i]
 						return &cp
 					}
 				}
 			}
-			for _, e := range m.messages.Get() {
-				if e.ID == id {
+			// O(1) 查全量邮件索引兜底（如弹窗通知跳转到当前过滤视图外的邮件）
+			if idx, ok := m.messageIdxByID.Get()[id]; ok {
+				msgs := m.messages.Get()
+				if idx >= 0 && idx < len(msgs) {
+					e := msgs[idx]
 					g := MessageGroup{
 						Key:             "single\x00" + e.ID,
 						Kind:            GroupNone,
@@ -1412,6 +1466,7 @@ func (m *MailModel) SavePrefs() {
 		SidebarWidth:        m.sidebarWidth.Peek(),
 		ListWidth:           m.listWidth.Peek(),
 		AggregatedSenders:   m.aggregatedSenders.Peek(),
+		FolderOrders:        cloneFolderOrders(m.folderOrders.Peek()),
 		AutoSyncMinutes:     m.autoSyncMinutes.Peek(),
 		SyncLimit:           m.syncLimit.Peek(),
 		PreferPlainText:     m.preferPlainText.Peek(),
@@ -3091,15 +3146,45 @@ func (m *MailModel) LoadMoreCurrentFolder() {
 		return
 	}
 	ps := m.engine.FolderPage(acctID, folderID)
-	if !ps.HasMore || ps.LoadingMore || ps.OldestSeq <= 1 {
-		m.folderHasMore.Set(false)
+	if ps.LoadingMore {
 		return
 	}
-	m.folderLoadingMore.Set(true)
 	limit := m.syncLimit.Peek()
 	if limit <= 0 {
 		limit = 50
 	}
+	// 当重启后尚未建立分页游标（OldestSeq==0）时，主动同步一次远端目录以刷新真实总数与历史邮件
+	if ps.OldestSeq == 0 {
+		m.folderLoadingMore.Set(true)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+			_, err := m.engine.SyncAccount(ctx, acctID, mail.SyncOptions{
+				FolderID:   folderID,
+				MaxResults: limit,
+				Priority:   true,
+				OnBatch: func(_ []mail.Message) {
+					m.reloadFromEngine()
+				},
+			})
+			m.reloadFromEngine()
+			m.dispatch(func() {
+				m.folderLoadingMore.Set(false)
+				m.syncCurrentFolderPageState()
+				if err != nil {
+					m.Notify("加载更早邮件失败：" + err.Error())
+				} else if !m.folderHasMore.Peek() {
+					m.Notify("已加载全部历史邮件")
+				}
+			})
+		}()
+		return
+	}
+	if !ps.HasMore || ps.OldestSeq <= 1 {
+		m.folderHasMore.Set(false)
+		return
+	}
+	m.folderLoadingMore.Set(true)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
@@ -4131,11 +4216,13 @@ func (m *MailModel) reloadFromEngine() {
 	}
 	accts := m.engine.Accounts()
 	msgs := m.engine.AllMessages()
+	rules := m.engine.Rules("")
 	folders := make(map[string][]mail.Folder, len(accts))
 	for _, a := range accts {
 		folders[a.ID] = m.engine.FoldersFor(a.ID)
 	}
 	m.dispatch(func() {
+		m.autoRules.Set(rules)
 		if len(accts) == 0 {
 			m.isDemoMode.Set(false)
 			m.accounts.Set(nil)
@@ -4171,6 +4258,8 @@ func (m *MailModel) reloadFromEngine() {
 		} else {
 			m.ensureSelectionVisible()
 		}
+		// 后台同步或历史翻页完成后实时对齐当前目录的分页状态，确保底部「加载更早邮件」按钮立即可见
+		m.syncCurrentFolderPageState()
 	})
 }
 

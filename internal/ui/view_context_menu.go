@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -13,7 +14,8 @@ import (
 const (
 	mailContextMenuWidth     float32 = 216
 	mailContextSubmenuWidth  float32 = 164
-	mailContextMenuEstHeight float32 = 486 // 含多选标题、发件人聚合、标为不重要、彻底删除等项
+	mailMoveSubmenuWidth     float32 = 268
+	mailContextMenuEstHeight float32 = 518 // 含多选标题、发件人聚合、移动、标为不重要、彻底删除等项
 	mailContextMenuEdgePad   float32 = 8
 )
 
@@ -95,30 +97,37 @@ func newMailContextMenuState() *myui.Signal[MailContextMenuState] {
 			a.Msg.Deleted == b.Msg.Deleted &&
 			a.Msg.FolderRole == b.Msg.FolderRole &&
 			a.Msg.Subject == b.Msg.Subject &&
-			a.Msg.FromEmail == b.Msg.FromEmail
+			a.Msg.FromEmail == b.Msg.FromEmail &&
+			a.Msg.FromName == b.Msg.FromName &&
+			a.Msg.AccountID == b.Msg.AccountID
 	})
 }
 
 // MailContextMenuActions 定义右键菜单各操作项的业务回调。
 type MailContextMenuActions struct {
-	OnReply           func(msg mail.Message)
-	OnReplyAll        func(msg mail.Message)
-	OnForward         func(msg mail.Message)
-	OnToggleRead      func(msg mail.Message)
-	OnToggleStar      func(msg mail.Message)
-	OnAISummary       func(msg mail.Message)
+	OnReply                 func(msg mail.Message)
+	OnReplyAll              func(msg mail.Message)
+	OnForward               func(msg mail.Message)
+	OnToggleRead            func(msg mail.Message)
+	OnToggleStar            func(msg mail.Message)
+	OnAISummary             func(msg mail.Message)
 	OnContactHistory        func(msg mail.Message)
 	IsSenderAggregated      func(msg mail.Message) bool
 	OnToggleAggregateSender func(msg mail.Message)
 	OnCopySubject           func(msg mail.Message)
-	OnCopySender      func(msg mail.Message)
-	OnArchive         func(msg mail.Message)
-	OnMarkPromotion   func(msg mail.Message)
-	OnMarkSpam        func(msg mail.Message)
-	RestoreLabel      func(msg mail.Message) string
-	OnRestore         func(msg mail.Message)
-	OnTrash           func(msg mail.Message)
-	OnPermanentDelete func(msg mail.Message)
+	OnCopySender            func(msg mail.Message)
+	MovableFolders          func(acctID string) []mail.Folder
+	OnMoveToFolder          func(msg mail.Message, folder mail.Folder)
+	OnAutoMoveSender        func(msg mail.Message)
+	OnAutoMoveSubject       func(msg mail.Message)
+	OnCreateFolder          func(acctID string)
+	OnArchive               func(msg mail.Message)
+	OnMarkPromotion         func(msg mail.Message)
+	OnMarkSpam              func(msg mail.Message)
+	RestoreLabel            func(msg mail.Message) string
+	OnRestore               func(msg mail.Message)
+	OnTrash                 func(msg mail.Message)
+	OnPermanentDelete       func(msg mail.Message)
 }
 
 // isContextMenuTrigger 判断指针按下事件是否为右键点击或 macOS Control+左键点击。
@@ -248,12 +257,63 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 		targetCount := myui.NewMemo(func() int {
 			return state.Get().TargetCount
 		})
-		unimportantSubOpen := myui.NewSignal(false)
+		activeSubmenu := myui.NewSignal("") // "" | "move" | "unimportant"
+		moveSubOpen := myui.NewMemo(func() bool { return activeSubmenu.Get() == "move" })
+		unimportantSubOpen := myui.NewMemo(func() bool { return activeSubmenu.Get() == "unimportant" })
 		closeSubmenu := func() {
-			if unimportantSubOpen.Peek() {
-				unimportantSubOpen.Set(false)
+			if activeSubmenu.Peek() != "" {
+				activeSubmenu.Set("")
 			}
 		}
+		moveFolders := myui.NewMemoFunc(func() []mail.Folder {
+			if actions.MovableFolders == nil {
+				return nil
+			}
+			return actions.MovableFolders(state.Get().Msg.AccountID)
+		}, slices.Equal)
+		autoMoveSenderLabel := myui.NewMemo(func() string {
+			msg := state.Get().Msg
+			name := strings.TrimSpace(msg.FromName)
+			if name == "" {
+				name = strings.TrimSpace(msg.FromEmail)
+			}
+			runes := []rune(name)
+			if len(runes) > 8 {
+				name = string(runes[:7]) + "…"
+			}
+			if name == "" {
+				return "自动移动该发件人的所有邮件"
+			}
+			return "自动移动" + name + "的所有邮件"
+		})
+		moveSubmenuPos := myui.NewMemo(func() myui.Point {
+			p := menuPos.Get()
+			sz := winSize.Get()
+			subX := p.X + mailContextMenuWidth - 4
+			if sz.Width > 0 && subX+mailMoveSubmenuWidth+mailContextMenuEdgePad > sz.Width {
+				if flipped := p.X - mailMoveSubmenuWidth + 4; flipped >= mailContextMenuEdgePad {
+					subX = flipped
+				} else {
+					subX = sz.Width - mailMoveSubmenuWidth - mailContextMenuEdgePad
+				}
+			}
+			rowOffset := float32(340)
+			if targetCount.Get() > 1 {
+				rowOffset += 28
+			}
+			subY := p.Y + rowOffset
+			estH := float32(126 + len(moveFolders.Get())*31)
+			if estH > 380 {
+				estH = 380
+			}
+			if sz.Height > 0 && subY+estH+mailContextMenuEdgePad > sz.Height {
+				subY = sz.Height - estH - mailContextMenuEdgePad
+			}
+			if subY < mailContextMenuEdgePad {
+				subY = mailContextMenuEdgePad
+			}
+			return myui.Point{X: subX, Y: subY}
+		})
 		submenuPos := myui.NewMemo(func() myui.Point {
 			p := menuPos.Get()
 			sz := winSize.Get()
@@ -267,7 +327,7 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 				}
 			}
 			// 对齐主菜单中的「标为不重要」行位置
-			rowOffset := float32(372)
+			rowOffset := float32(403)
 			if targetCount.Get() > 1 {
 				rowOffset += 28
 			}
@@ -407,7 +467,51 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 
 					renderMailContextMenuDivider()
 
-					// 组 4：归档、标为不重要（含推广邮件 / 垃圾邮件二级菜单）、移至废纸篓、彻底删除
+					// 组 4：移动（含自动移动规则与目标文件夹二级菜单）、归档、标为不重要、移至废纸篓、彻底删除
+					myui.Row().
+						Role(myui.RoleMenuItem).
+						Label("移动").
+						Style(
+							styleMailContextMenuItem,
+							s.Justify(s.SpaceBetween),
+							s.Background(func() s.Color {
+								if moveSubOpen.Get() {
+									return colNavHover
+								}
+								return s.Transparent
+							}),
+						).
+						OnHover(func(in bool) {
+							if in {
+								activeSubmenu.Set("move")
+							}
+						}).
+						OnClick(func() {
+							activeSubmenu.Set("move")
+						}).
+						Children(func() {
+							myui.Row().Style(s.Align(s.Center), s.Gap(9)).Children(func() {
+								myui.Icon(icoFolderMove).Style(
+									s.Width(13.5),
+									s.Height(13.5),
+									s.NoShrink(true),
+									s.TextColor(colTextSecondary),
+								)
+								myui.Text("移动").Style(
+									s.FontSize(12.5),
+									s.FontWeight(s.Regular),
+									s.TextColor(colTextPrimary),
+									s.SingleLine(true),
+								)
+							})
+							myui.Icon(icoChevronRt).Style(
+								s.Width(12.5),
+								s.Height(12.5),
+								s.NoShrink(true),
+								s.TextColor(colTextMuted),
+							)
+						})
+
 					renderMailContextMenuItem(icoArchive, colTextSecondary, "归档", false, closeSubmenu, func() {
 						invoke(actions.OnArchive)
 					})
@@ -426,11 +530,11 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 						).
 						OnHover(func(in bool) {
 							if in {
-								unimportantSubOpen.Set(true)
+								activeSubmenu.Set("unimportant")
 							}
 						}).
 						OnClick(func() {
-							unimportantSubOpen.Set(true)
+							activeSubmenu.Set("unimportant")
 						}).
 						Children(func() {
 							myui.Row().Style(s.Align(s.Center), s.Gap(9)).Children(func() {
@@ -474,6 +578,101 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 						invoke(actions.OnPermanentDelete)
 					})
 				})
+
+			// 二级子菜单：移动 -> 自动移动策略 + 目标文件夹列表 + 新建文件夹
+			myui.Show(moveSubOpen, func() {
+				myui.Column().
+					Role(myui.RoleMenu).
+					Style(
+						styleMailContextMenuPanel,
+						s.Width(mailMoveSubmenuWidth),
+						s.Left(func() float32 { return moveSubmenuPos.Get().X }),
+						s.Top(func() float32 { return moveSubmenuPos.Get().Y }),
+					).
+					Children(func() {
+						renderMailContextMenuDynamicItem(
+							func() *myui.SVG { return icoWandRule },
+							nil,
+							func() string { return autoMoveSenderLabel.Get() },
+							nil,
+							func() {
+								invoke(actions.OnAutoMoveSender)
+							},
+						)
+						renderMailContextMenuItem(icoSliders, colTextSecondary, "自动移动特定主题关键词的邮件", false, nil, func() {
+							invoke(actions.OnAutoMoveSubject)
+						})
+
+						renderMailContextMenuDivider()
+
+						myui.ScrollView().Style(
+							s.Width(s.Fill),
+							s.MaxHeight(260),
+						).Children(func() {
+							myui.Column().Style(s.Width(s.Fill), s.Gap(1)).Children(func() {
+								myui.For(moveFolders, func(f mail.Folder) string { return f.AccountID + ":" + f.ID }, func(f mail.Folder) {
+									folderSnap := f
+									inCur := myui.NewMemo(func() bool {
+										return IsMessageInFolder(state.Get().Msg, folderSnap.ID)
+									})
+									myui.Row().
+										Role(myui.RoleMenuItem).
+										Label(folderSnap.Name).
+										Style(
+											styleMailContextMenuItem,
+											s.Justify(s.SpaceBetween),
+										).
+										OnClick(func() {
+											msg := state.Peek().Msg
+											closeMenu()
+											if actions.OnMoveToFolder != nil {
+												actions.OnMoveToFolder(msg, folderSnap)
+											}
+										}).
+										Children(func() {
+											myui.Row().Style(s.Align(s.Center), s.Gap(8), s.Grow(1), s.MinWidth(0)).Children(func() {
+												myui.Icon(folderIcon(folderSnap.Role)).Style(
+													s.Width(13.5),
+													s.Height(13.5),
+													s.NoShrink(true),
+													s.TextColor(colTextSecondary),
+												)
+												myui.Text(folderSnap.Name).Style(
+													s.FontSize(12.5),
+													s.FontWeight(s.Regular),
+													s.TextColor(func() s.Color {
+														if inCur.Get() {
+															return colTextMuted
+														}
+														return colTextPrimary
+													}),
+													s.SingleLine(true),
+												)
+											})
+											myui.Show(inCur, func() {
+												myui.Icon(icoCheck).Style(
+													s.Width(12.5),
+													s.Height(12.5),
+													s.NoShrink(true),
+													s.TextColor(colTextMuted),
+												)
+											})
+										})
+								})
+							})
+						})
+
+						renderMailContextMenuDivider()
+
+						renderMailContextMenuItem(icoFolderPlus, colAccentBlue, "新建文件夹", false, nil, func() {
+							acctID := state.Peek().Msg.AccountID
+							closeMenu()
+							if actions.OnCreateFolder != nil {
+								actions.OnCreateFolder(acctID)
+							}
+						})
+					})
+			})
 
 			// 二级子菜单：标为不重要 -> 推广邮件 / 垃圾邮件
 			myui.Show(unimportantSubOpen, func() {

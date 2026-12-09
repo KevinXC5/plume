@@ -95,7 +95,10 @@ func renderOverlays(m *MailModel) {
 	renderContactHistoryDialog(m)
 	renderManageAccountsDialog(m)
 	renderSettingsDialog(m)
+	renderAutoRuleDialog(m)
+	renderFolderDialog(m)
 	renderCommandPalette(m)
+	renderSidebarContextMenuOverlay(m)
 	renderNewMailBanner(
 		m.newMailPopup,
 		func() bool { return m.updateFloatingCardMode() != updateBannerNone },
@@ -144,6 +147,21 @@ func renderOverlays(m *MailModel) {
 		},
 		OnCopySender: func(msg mail.Message) {
 			m.CopyToClipboard(msg.FromEmail, "发件人邮箱")
+		},
+		MovableFolders: func(acctID string) []mail.Folder {
+			return m.MovableFoldersForAccount(acctID)
+		},
+		OnMoveToFolder: func(msg mail.Message, folder mail.Folder) {
+			m.MoveMessagesToFolder(msg, folder)
+		},
+		OnAutoMoveSender: func(msg mail.Message) {
+			m.OpenCreateAutoRuleFromMessage(msg, mail.RuleMatchSender)
+		},
+		OnAutoMoveSubject: func(msg mail.Message) {
+			m.OpenCreateAutoRuleFromMessage(msg, mail.RuleMatchSubject)
+		},
+		OnCreateFolder: func(acctID string) {
+			m.OpenCreateFolderDialog(acctID, nil)
 		},
 		OnArchive: func(msg mail.Message) {
 			m.ArchiveMessages(msg)
@@ -1986,6 +2004,7 @@ func renderSettingsDialog(m *MailModel) {
 				myui.Column().Style(s.Width(s.Fill), s.Padding(10), s.Gap(3)).Children(func() {
 					renderSettingsNavItem(m, "general", "通用与外观", icoSun)
 					renderSettingsNavItem(m, "reading", "阅读与聚合", icoLayers)
+					renderSettingsNavItem(m, "rules", "自动规则", icoWandRule)
 					renderSettingsNavItem(m, "compose", "撰写与签名", icoCompose)
 					renderSettingsNavItem(m, "notifications", "通知提醒", icoBell)
 					renderSettingsNavItem(m, "ai", "AI 助手", icoSparkles)
@@ -2010,6 +2029,8 @@ func renderSettingsDialog(m *MailModel) {
 						switch m.settingsTab.Get() {
 						case "reading":
 							return "阅读与聚合"
+						case "rules":
+							return "自动规则"
 						case "compose":
 							return "撰写与签名"
 						case "notifications":
@@ -2048,6 +2069,8 @@ func renderSettingsDialog(m *MailModel) {
 						switch tab {
 						case "reading":
 							renderSettingsReadingTab(m)
+						case "rules":
+							renderSettingsRulesTab(m)
 						case "compose":
 							renderSettingsComposeTab(m)
 						case "notifications":

@@ -36,6 +36,7 @@ type Prefs struct {
 	SidebarWidth        float32                     `json:"sidebarWidth,omitempty"`
 	ListWidth           float32                     `json:"listWidth,omitempty"`
 	AggregatedSenders   map[string]bool             `json:"aggregatedSenders,omitempty"`
+	FolderOrders        map[string][]string         `json:"folderOrders,omitempty"`
 	AutoSyncMinutes     int                         `json:"autoSyncMinutes"` // 0 表示手动同步，默认 3
 	PreferPlainText     bool                        `json:"preferPlainText,omitempty"`
 	DemoDismissed       bool                        `json:"demoDismissed,omitempty"`

@@ -1622,6 +1622,452 @@ func (p *IMAPProvider) UntrashTo(ctx context.Context, remoteID, destBox string) 
 	})
 }
 
+const (
+	imapMoveBatchChunkSize     = 200
+	imapEnvelopeScanChunkSize  = 500
+	imapRuleFallbackMaxScanSeq = 2000 // 当服务端不支持非 ASCII UID SEARCH 时，轻量信封扫描上限（最新 2000 封）
+)
+
+func sanitizeFolderName(name string) (string, error) {
+	clean := strings.TrimSpace(name)
+	if clean == "" {
+		return "", errors.New("文件夹名称不能为空")
+	}
+	if strings.ContainsAny(clean, "\r\n\x00") {
+		return "", errors.New("文件夹名称包含非法字符")
+	}
+	if len([]rune(clean)) > 64 {
+		return "", errors.New("文件夹名称不能超过 64 个字符")
+	}
+	return clean, nil
+}
+
+func isProtectedSystemRole(role FolderRole) bool {
+	switch role {
+	case RoleInbox, RoleStarred, RoleSent, RoleDrafts, RoleTrash, RoleSpam, RoleArchive:
+		return true
+	default:
+		return false
+	}
+}
+
+func detectMailboxPrefix(folders []Folder) string {
+	for _, f := range folders {
+		if strings.HasPrefix(f.ID, "INBOX.") {
+			return "INBOX."
+		}
+		if strings.HasPrefix(f.ID, "INBOX/") {
+			return "INBOX/"
+		}
+	}
+	return ""
+}
+
+func buildRenamedMailboxID(oldID, newName string) string {
+	if idx := strings.LastIndexAny(oldID, "/."); idx >= 0 {
+		return oldID[:idx+1] + newName
+	}
+	return newName
+}
+
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 128 {
+			return false
+		}
+	}
+	return true
+}
+
+// CreateFolder 在 IMAP 服务端真实创建新文件夹，自动兼容带 INBOX. 前缀的邮局并刷新文件夹列表缓存。
+func (p *IMAPProvider) CreateFolder(ctx context.Context, name string) (Folder, []Folder, error) {
+	cleanName, err := sanitizeFolderName(name)
+	if err != nil {
+		return Folder{}, nil, err
+	}
+	var (
+		created Folder
+		folders []Folder
+	)
+	err = p.withPriorityClient(ctx, func(c *imapclient.Client) error {
+		existing, _ := p.listFoldersLocked(c, false, true)
+		targetID := cleanName
+		if err := c.Create(targetID, nil).Wait(); err != nil {
+			// 部分 Dovecot/企业邮局要求自定义目录位于 INBOX. 命名空间下，自动探测回退一次
+			prefix := detectMailboxPrefix(existing)
+			if prefix != "" && !strings.HasPrefix(cleanName, prefix) {
+				altID := prefix + cleanName
+				if err2 := c.Create(altID, nil).Wait(); err2 == nil {
+					targetID = altID
+				} else {
+					return fmt.Errorf("云端创建文件夹失败: %w", err)
+				}
+			} else {
+				return fmt.Errorf("云端创建文件夹失败: %w", err)
+			}
+		}
+		_ = c.Subscribe(targetID).Wait()
+		refreshed, rerr := p.listFoldersLocked(c, true, false)
+		if rerr == nil {
+			folders = refreshed
+			for _, f := range refreshed {
+				if f.ID == targetID || strings.EqualFold(f.Name, cleanName) {
+					created = f
+					break
+				}
+			}
+		}
+		if created.ID == "" {
+			acct := p.accountConfig()
+			created = Folder{
+				ID:        targetID,
+				AccountID: acct.ID,
+				Name:      cleanName,
+				Role:      RoleCustom,
+				ColorHex:  AvatarColorFor(cleanName),
+			}
+		}
+		log.Printf("[mail] IMAP CREATE 文件夹成功: id=%q name=%q", created.ID, created.Name)
+		return nil
+	})
+	return created, folders, err
+}
+
+// RenameFolder 在 IMAP 服务端重命名自定义文件夹并同步刷新文件夹列表缓存。
+func (p *IMAPProvider) RenameFolder(ctx context.Context, oldID, newName string) (Folder, []Folder, error) {
+	oldID = strings.TrimSpace(oldID)
+	if oldID == "" {
+		return Folder{}, nil, errors.New("未指定待重命名的文件夹")
+	}
+	cleanName, err := sanitizeFolderName(newName)
+	if err != nil {
+		return Folder{}, nil, err
+	}
+	var (
+		renamed Folder
+		folders []Folder
+	)
+	err = p.withPriorityClient(ctx, func(c *imapclient.Client) error {
+		existing, _ := p.listFoldersLocked(c, false, true)
+		if isProtectedSystemRole(roleForIMAPMailbox(oldID, existing)) || strings.EqualFold(oldID, "INBOX") {
+			return errors.New("系统默认文件夹不支持重命名")
+		}
+		newID := buildRenamedMailboxID(oldID, cleanName)
+		if newID == oldID {
+			for _, f := range existing {
+				if f.ID == oldID {
+					renamed = f
+					break
+				}
+			}
+			folders = existing
+			return nil
+		}
+		// 切回只读 INBOX，避免部分服务器拒绝重命名当前 SELECTED 的目录
+		_, _ = c.Select("INBOX", &imap.SelectOptions{ReadOnly: true}).Wait()
+		if err := c.Rename(oldID, newID).Wait(); err != nil {
+			return fmt.Errorf("云端重命名文件夹失败: %w", err)
+		}
+		_ = c.Unsubscribe(oldID).Wait()
+		_ = c.Subscribe(newID).Wait()
+		refreshed, rerr := p.listFoldersLocked(c, true, false)
+		if rerr == nil {
+			folders = refreshed
+			for _, f := range refreshed {
+				if f.ID == newID {
+					renamed = f
+					break
+				}
+			}
+		}
+		if renamed.ID == "" {
+			acct := p.accountConfig()
+			renamed = Folder{
+				ID:        newID,
+				AccountID: acct.ID,
+				Name:      cleanName,
+				Role:      RoleCustom,
+				ColorHex:  AvatarColorFor(cleanName),
+			}
+		}
+		log.Printf("[mail] IMAP RENAME 文件夹成功: old=%q new=%q", oldID, renamed.ID)
+		return nil
+	})
+	return renamed, folders, err
+}
+
+// DeleteFolder 在 IMAP 服务端删除自定义文件夹并刷新文件夹列表缓存。
+func (p *IMAPProvider) DeleteFolder(ctx context.Context, folderID string) ([]Folder, error) {
+	folderID = strings.TrimSpace(folderID)
+	if folderID == "" {
+		return nil, errors.New("未指定待删除的文件夹")
+	}
+	var folders []Folder
+	err := p.withPriorityClient(ctx, func(c *imapclient.Client) error {
+		existing, _ := p.listFoldersLocked(c, false, true)
+		if isProtectedSystemRole(roleForIMAPMailbox(folderID, existing)) || strings.EqualFold(folderID, "INBOX") {
+			return errors.New("系统默认文件夹不支持删除")
+		}
+		// 删除前先切离待删目录，避免服务器拒绝删除当前选中状态下的文件夹
+		_, _ = c.Select("INBOX", &imap.SelectOptions{ReadOnly: true}).Wait()
+		if err := c.Delete(folderID).Wait(); err != nil {
+			return fmt.Errorf("云端删除文件夹失败: %w", err)
+		}
+		_ = c.Unsubscribe(folderID).Wait()
+		if refreshed, rerr := p.listFoldersLocked(c, true, false); rerr == nil {
+			folders = refreshed
+		}
+		log.Printf("[mail] IMAP DELETE 文件夹成功: id=%q", folderID)
+		return nil
+	})
+	return folders, err
+}
+
+// Move 将单封邮件在云端移动到指定目标文件夹。
+func (p *IMAPProvider) Move(ctx context.Context, remoteID, destBox string) error {
+	_, err := p.MoveBatch(ctx, []string{remoteID}, destBox)
+	return err
+}
+
+// MoveBatch 按源文件夹聚合 UID 批量执行云端 UID MOVE（每源目录仅 1 次 SELECT，按 200 封分块移动），
+// 相比逐封移动减少 1~2 个数量级网络往返。返回成功移出的 remoteID 列表。
+func (p *IMAPProvider) MoveBatch(ctx context.Context, remoteIDs []string, destBox string) ([]string, error) {
+	destBox = strings.TrimSpace(destBox)
+	if destBox == "" {
+		return nil, errors.New("目标文件夹不能为空")
+	}
+	if len(remoteIDs) == 0 {
+		return nil, nil
+	}
+
+	type groupedItem struct {
+		uid      imap.UID
+		remoteID string
+	}
+	groups := make(map[string][]groupedItem)
+	order := make([]string, 0, 2)
+	for _, rid := range remoteIDs {
+		box, uid, err := splitRemoteID(rid)
+		if err != nil || uid == 0 {
+			continue
+		}
+		if strings.EqualFold(box, destBox) {
+			continue
+		}
+		if _, exists := groups[box]; !exists {
+			order = append(order, box)
+		}
+		groups[box] = append(groups[box], groupedItem{uid: uid, remoteID: rid})
+	}
+	if len(order) == 0 {
+		return nil, nil
+	}
+
+	moved := make([]string, 0, len(remoteIDs))
+	err := p.withPriorityClient(ctx, func(c *imapclient.Client) error {
+		for _, srcBox := range order {
+			items := groups[srcBox]
+			if len(items) == 0 {
+				continue
+			}
+			if _, err := c.Select(srcBox, nil).Wait(); err != nil {
+				return fmt.Errorf("打开源文件夹 %s 失败: %w", srcBox, err)
+			}
+			for start := 0; start < len(items); start += imapMoveBatchChunkSize {
+				end := start + imapMoveBatchChunkSize
+				if end > len(items) {
+					end = len(items)
+				}
+				var uidSet imap.UIDSet
+				for _, it := range items[start:end] {
+					uidSet.AddNum(it.uid)
+				}
+				if err := p.moveUIDLocked(c, uidSet, destBox); err != nil {
+					return err
+				}
+				for _, it := range items[start:end] {
+					moved = append(moved, it.remoteID)
+				}
+			}
+		}
+		return nil
+	})
+	return moved, err
+}
+
+// SearchAndMove 在指定源文件夹（通常为 INBOX）中免正文下载检索全部命中 rule 的历史邮件，
+// 并按批量 UID MOVE 一次性移至 destBox，返回已移动的源 remoteID 列表。
+func (p *IMAPProvider) SearchAndMove(ctx context.Context, srcBox, destBox string, rule AutoMoveRule) ([]string, error) {
+	srcBox = strings.TrimSpace(srcBox)
+	if srcBox == "" {
+		srcBox = "INBOX"
+	}
+	destBox = strings.TrimSpace(destBox)
+	if destBox == "" || strings.EqualFold(srcBox, destBox) {
+		return nil, nil
+	}
+	if !rule.Enabled {
+		rule.Enabled = true
+	}
+
+	var moved []string
+	err := p.withPriorityClient(ctx, func(c *imapclient.Client) error {
+		sel, err := c.Select(srcBox, nil).Wait()
+		if err != nil {
+			return fmt.Errorf("打开文件夹 %s 失败: %w", srcBox, err)
+		}
+		if sel == nil || sel.NumMessages == 0 {
+			return nil
+		}
+
+		matchedUIDs, err := p.findMatchingUIDsLocked(c, sel.NumMessages, rule)
+		if err != nil {
+			return err
+		}
+		if len(matchedUIDs) == 0 {
+			return nil
+		}
+		log.Printf("[mail] 规则云端命中 %d 封历史邮件: src=%q dest=%q rule=%q", len(matchedUIDs), srcBox, destBox, rule.Name)
+		for start := 0; start < len(matchedUIDs); start += imapMoveBatchChunkSize {
+			end := start + imapMoveBatchChunkSize
+			if end > len(matchedUIDs) {
+				end = len(matchedUIDs)
+			}
+			var uidSet imap.UIDSet
+			for _, u := range matchedUIDs[start:end] {
+				uidSet.AddNum(u)
+			}
+			if err := p.moveUIDLocked(c, uidSet, destBox); err != nil {
+				return err
+			}
+			for _, u := range matchedUIDs[start:end] {
+				moved = append(moved, srcBox+"\x00"+strconv.FormatUint(uint64(u), 10))
+			}
+		}
+		return nil
+	})
+	return moved, err
+}
+
+// findMatchingUIDsLocked 优先走服务端 UID SEARCH（零正文流量），对非 ASCII 关键词或不支持的服务器优雅降级为轻量 ENVELOPE 批扫描。
+func (p *IMAPProvider) findMatchingUIDsLocked(c *imapclient.Client, total uint32, rule AutoMoveRule) ([]imap.UID, error) {
+	val := strings.TrimSpace(rule.MatchValue)
+	if val == "" || total == 0 {
+		return nil, nil
+	}
+	headerKey := "From"
+	if rule.MatchType == RuleMatchSubject {
+		headerKey = "Subject"
+	}
+
+	// 1. ASCII 条件（绝大多数邮箱地址与英文关键词）直接用服务端 UID SEARCH，毫秒级完成
+	if isASCIIString(val) {
+		crit := &imap.SearchCriteria{
+			Header: []imap.SearchCriteriaHeaderField{{Key: headerKey, Value: val}},
+		}
+		if sr, err := c.UIDSearch(crit, nil).Wait(); err == nil {
+			uids := sr.AllUIDs()
+			if len(uids) == 0 {
+				return nil, nil
+			}
+			// 对发件人匹配做一次极轻量的 ENVELOPE 核验，避免子串误杀（例如 a@x.com 误匹配 ba@x.com）
+			if rule.MatchType == RuleMatchSender {
+				return verifyUIDsByEnvelopeLocked(c, uids, rule), nil
+			}
+			return uids, nil
+		}
+	} else {
+		// 2. 非 ASCII（如中文主题关键词）：先尝试标准 UID SEARCH；部分邮局支持 UTF-8 直接命中
+		crit := &imap.SearchCriteria{
+			Header: []imap.SearchCriteriaHeaderField{{Key: headerKey, Value: val}},
+		}
+		if sr, err := c.UIDSearch(crit, nil).Wait(); err == nil {
+			if uids := sr.AllUIDs(); len(uids) > 0 {
+				return verifyUIDsByEnvelopeLocked(c, uids, rule), nil
+			}
+		}
+	}
+
+	// 3. 优雅回退：分批仅拉取 UID + ENVELOPE（极小信封头，零正文/附件下载）在本地精准匹配
+	startSeq := uint32(1)
+	if total > imapRuleFallbackMaxScanSeq {
+		startSeq = total - imapRuleFallbackMaxScanSeq + 1
+	}
+	var matched []imap.UID
+	for hi := total; hi >= startSeq; {
+		lo := startSeq
+		if hi > startSeq+imapEnvelopeScanChunkSize-1 {
+			lo = hi - imapEnvelopeScanChunkSize + 1
+		}
+		var seqSet imap.SeqSet
+		seqSet.AddRange(lo, hi)
+		items, err := c.Fetch(seqSet, &imap.FetchOptions{
+			UID:      true,
+			Envelope: true,
+		}).Collect()
+		if err != nil {
+			return matched, err
+		}
+		for _, item := range items {
+			if item.UID == 0 || item.Envelope == nil {
+				continue
+			}
+			if envelopeMatchesRule(item.Envelope, rule) {
+				matched = append(matched, item.UID)
+			}
+		}
+		if lo <= startSeq {
+			break
+		}
+		hi = lo - 1
+	}
+	return matched, nil
+}
+
+func verifyUIDsByEnvelopeLocked(c *imapclient.Client, uids []imap.UID, rule AutoMoveRule) []imap.UID {
+	if len(uids) == 0 {
+		return nil
+	}
+	var verified []imap.UID
+	for start := 0; start < len(uids); start += imapEnvelopeScanChunkSize {
+		end := start + imapEnvelopeScanChunkSize
+		if end > len(uids) {
+			end = len(uids)
+		}
+		var uidSet imap.UIDSet
+		for _, u := range uids[start:end] {
+			uidSet.AddNum(u)
+		}
+		items, err := c.Fetch(uidSet, &imap.FetchOptions{
+			UID:      true,
+			Envelope: true,
+		}).Collect()
+		if err != nil {
+			// 校验拉取失败时保守退回原 SEARCH 结果，避免丢漏
+			return uids
+		}
+		for _, item := range items {
+			if item.UID != 0 && item.Envelope != nil && envelopeMatchesRule(item.Envelope, rule) {
+				verified = append(verified, item.UID)
+			}
+		}
+	}
+	return verified
+}
+
+func envelopeMatchesRule(env *imap.Envelope, rule AutoMoveRule) bool {
+	if env == nil {
+		return false
+	}
+	subject := DecodeHeader(env.Subject)
+	var fromName, fromEmail string
+	if len(env.From) > 0 {
+		fromEmail = env.From[0].Addr()
+		fromName = DecodeHeader(env.From[0].Name)
+	}
+	return rule.MatchesFields(fromName, fromEmail, subject)
+}
+
 func (p *IMAPProvider) Send(ctx context.Context, req SendRequest) (*Message, error) {
 	acct := p.accountConfig()
 	rawMsg := BuildRFC2822Message(acct.DisplayName, acct.Email, req)

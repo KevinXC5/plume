@@ -106,6 +106,7 @@ type Engine struct {
 	pendingReadSeq    uint64                       // 已读状态操作单调递增序号，防止旧请求覆盖新操作
 	pendingMoves      map[string]pendingMoveOp     // "accountID\x00folderID\x00matchKey" -> 刚迁移邮件的异步索引保护
 	trashOrigins      map[string]TrashOriginRecord // "accountID\x00matchKey" -> 移入废纸篓前的原文件夹记录
+	rules             []AutoMoveRule               // 自动移动分类规则列表（持久化于 rules.json）
 
 	// 独立推送管理锁（绝不与 mu 嵌套加锁，杜绝死锁并支持动态增删账号启停 IDLE）
 	pushMu            sync.Mutex
@@ -152,6 +153,7 @@ func NewEngine(st *store.Store) (*Engine, error) {
 		}
 		return nil, err
 	}
+	e.loadRules()
 	e.loadCaches()
 	return e, nil
 }
@@ -244,12 +246,16 @@ func (e *Engine) loadCaches() {
 			log.Printf("[mail] 加载 SQLite 缓存失败 (account=%s): %v", acct.ID, err)
 			continue
 		}
+		localByFolder := make(map[string]int, len(folders))
 		for i := range msgs {
 			if acct.Label != "" {
 				msgs[i].AccountLabel = acct.Label
 			}
 			if acct.ColorHex != "" {
 				msgs[i].AccountColorHex = acct.ColorHex
+			}
+			for _, fid := range msgs[i].FolderIDs {
+				localByFolder[fid]++
 			}
 		}
 		e.mu.Lock()
@@ -262,6 +268,27 @@ func (e *Engine) loadCaches() {
 				}
 				if !f.LastSyncedAt.IsZero() {
 					e.lastFolderSync[key] = f.LastSyncedAt
+				}
+				// 重启后从持久化总数与本地实际缓存封数恢复历史分页游标，确保底部「加载更早邮件」立即可用
+				if f.Total > 0 {
+					localCnt := localByFolder[f.ID]
+					if localCnt < f.Total {
+						oldest := uint32(f.Total - localCnt + 1)
+						if oldest < 2 {
+							oldest = 2
+						}
+						e.folderPages[key] = FolderPageState{
+							TotalMessages: uint32(f.Total),
+							OldestSeq:     oldest,
+							HasMore:       true,
+						}
+					} else {
+						e.folderPages[key] = FolderPageState{
+							TotalMessages: uint32(f.Total),
+							OldestSeq:     1,
+							HasMore:       false,
+						}
+					}
 				}
 			}
 		}
@@ -692,6 +719,16 @@ func (e *Engine) RemoveAccount(accountID string) error {
 		if strings.HasPrefix(k, prefix) {
 			delete(e.trashOrigins, k)
 		}
+	}
+	if len(e.rules) > 0 {
+		keptRules := e.rules[:0]
+		for _, r := range e.rules {
+			if r.AccountID != accountID {
+				keptRules = append(keptRules, r)
+			}
+		}
+		e.rules = keptRules
+		_ = e.saveRulesLocked()
 	}
 	oldProv := e.providers[accountID]
 	delete(e.providers, accountID)
@@ -1146,7 +1183,9 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 	log.Printf("[mail] 同步账号 %s (%s) 完成: %d 封邮件 (复用=%d 新拉=%d), %d 个文件夹, total=%d oldest=%d hasMore=%v",
 		acct.Email, targetBox, len(res.Messages), res.ReusedCount, res.FetchedCount, len(res.Folders), res.TotalMessages, res.OldestSeq, res.HasMore)
 	if trackNewMail {
-		e.emitNewMailNotifications(acct, res.Messages, beforeRemoteIDs, latestInboxDate, hasInboxBaseline)
+		// 收件箱同步完成后，先执行已启用的自动移动规则（零规则 O(1) 跳过），再对留在收件箱的新邮件发提醒。
+		notifyMsgs, _ := e.applyInboxAutoMoveRules(ctx, accountID, res.Messages)
+		e.emitNewMailNotifications(acct, notifyMsgs, beforeRemoteIDs, latestInboxDate, hasInboxBaseline)
 	}
 	return res, nil
 }
