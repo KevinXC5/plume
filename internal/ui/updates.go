@@ -31,7 +31,14 @@ const (
 	updateInitialDelay     = 1500 * time.Millisecond
 	updateRetryDelay       = 30 * time.Second
 	updateCheckInterval    = 5 * time.Minute
+	updateAutoRestartDelay = 5 * time.Second
 
+	autoRestartStateNone      = ""
+	autoRestartStateScheduled = "scheduled"
+	autoRestartStateDeferred  = "deferred"
+
+	// UpdatePolicyAutoRestart 启动与每 5 分钟自动检测并静默下载，就绪后自动重启应用。
+	UpdatePolicyAutoRestart = "auto_restart"
 	// UpdatePolicyAutoDownload 启动与每 5 分钟自动检测并静默下载更新（默认）。
 	UpdatePolicyAutoDownload = "auto_download"
 	// UpdatePolicyCheckOnly 启动与每 5 分钟仅自动检测更新，不自动下载。
@@ -42,6 +49,8 @@ const (
 
 func normalizeUpdatePolicy(raw string) string {
 	switch strings.TrimSpace(raw) {
+	case UpdatePolicyAutoRestart:
+		return UpdatePolicyAutoRestart
 	case UpdatePolicyCheckOnly:
 		return UpdatePolicyCheckOnly
 	case UpdatePolicyManual:
@@ -490,6 +499,10 @@ func (u *UpdateManager) runAutoCheckCycle(stopCh <-chan struct{}) bool {
 		return true
 	}
 	if status.Available == "" || (status.Installed && !status.HasSupersedingUpdate()) {
+		// 若已有已安装就绪的更新且当前为自动重启策略，交由上层按是否延后/跳过决定是否补触发自动重启。
+		if status.Installed && policy == UpdatePolicyAutoRestart && u.readyFn != nil {
+			u.readyFn(status)
+		}
 		return false
 	}
 
@@ -501,7 +514,7 @@ func (u *UpdateManager) runAutoCheckCycle(stopCh <-chan struct{}) bool {
 		return false
 	}
 
-	// 自动下载模式（默认）：发现新版本后自动静默下载并在完成后提示重启。
+	// 自动下载 / 自动更新并重启模式：发现新版本后自动静默下载，就绪后由 readyFn 通知界面或安排自动重启。
 	if u.availableFn != nil {
 		u.availableFn(status)
 	}

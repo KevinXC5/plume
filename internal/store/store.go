@@ -63,7 +63,7 @@ type Prefs struct {
 	WindowY             int             `json:"windowY,omitempty"`
 	WindowHasPos        bool            `json:"windowHasPos,omitempty"`
 	WindowMaximized     bool            `json:"windowMaximized,omitempty"`
-	UpdatePolicy        string          `json:"updatePolicy,omitempty"` // "auto_download" | "check_only" | "manual"
+	UpdatePolicy        string          `json:"updatePolicy,omitempty"` // "auto_restart" | "auto_download" | "check_only" | "manual"
 	NotifyEnabled       bool            `json:"notifyEnabled"`
 	NotifySystem        bool            `json:"notifySystem"`
 	NotifyInAppPopup    bool            `json:"notifyInAppPopup"`

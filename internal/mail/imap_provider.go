@@ -88,6 +88,87 @@ func closeIMAPClientSafe(c *imapclient.Client, conn deadlineCloser) {
 	}
 }
 
+// collectFetchSafe 安全收集 IMAP FETCH 响应，规避 go-imap/v2 在读取正文 literal 途中遭遇断线/超时/取消时，
+// 因 FetchMessageData.Collect() 触发 defer discard() 与 handleFetch 相互等待导致的永久死锁：
+// 一旦读取 literal 发生错误或 ctx 已取消，直接返回（不调用 discard/Close），交由外层销毁断连并毫秒级退出。
+func collectFetchSafe(ctx context.Context, cmd *imapclient.FetchCommand) ([]*imapclient.FetchMessageBuffer, error) {
+	var out []*imapclient.FetchMessageBuffer
+	for {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+		msg := cmd.Next()
+		if msg == nil {
+			break
+		}
+		buf := &imapclient.FetchMessageBuffer{SeqNum: msg.SeqNum}
+		for {
+			if err := ctx.Err(); err != nil {
+				return out, err
+			}
+			item := msg.Next()
+			if item == nil {
+				break
+			}
+			switch v := item.(type) {
+			case imapclient.FetchItemDataBodySection:
+				var b []byte
+				if v.Literal != nil {
+					var err error
+					b, err = io.ReadAll(v.Literal)
+					if err != nil {
+						if cerr := ctx.Err(); cerr != nil {
+							return out, cerr
+						}
+						return out, err
+					}
+				}
+				buf.BodySection = append(buf.BodySection, imapclient.FetchBodySectionBuffer{
+					Section: v.Section,
+					Bytes:   b,
+				})
+			case imapclient.FetchItemDataBinarySection:
+				var b []byte
+				if v.Literal != nil {
+					var err error
+					b, err = io.ReadAll(v.Literal)
+					if err != nil {
+						if cerr := ctx.Err(); cerr != nil {
+							return out, cerr
+						}
+						return out, err
+					}
+				}
+				buf.BinarySection = append(buf.BinarySection, imapclient.FetchBinarySectionBuffer{
+					Section: v.Section,
+					Bytes:   b,
+				})
+			case imapclient.FetchItemDataFlags:
+				buf.Flags = v.Flags
+			case imapclient.FetchItemDataEnvelope:
+				buf.Envelope = v.Envelope
+			case imapclient.FetchItemDataInternalDate:
+				buf.InternalDate = v.Time
+			case imapclient.FetchItemDataRFC822Size:
+				buf.RFC822Size = v.Size
+			case imapclient.FetchItemDataUID:
+				buf.UID = v.UID
+			case imapclient.FetchItemDataBodyStructure:
+				buf.BodyStructure = v.BodyStructure
+			case imapclient.FetchItemDataBinarySectionSize:
+				buf.BinarySectionSize = append(buf.BinarySectionSize, v)
+			case imapclient.FetchItemDataModSeq:
+				buf.ModSeq = v.ModSeq
+			}
+		}
+		out = append(out, buf)
+	}
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
+	return out, cmd.Close()
+}
+
 func NewIMAPProvider(account AccountConfig, secrets AccountSecrets) *IMAPProvider {
 	ApplyPreset(&account)
 	return &IMAPProvider{
@@ -476,6 +557,9 @@ func (p *IMAPProvider) withPriorityClientConn(ctx context.Context, fn func(c *im
 	if dc != nil && !p.isClosed() {
 		_ = dc.SetDeadline(time.Time{})
 	}
+	if err != nil && opCtx.Err() != nil {
+		return opCtx.Err()
+	}
 	return err
 }
 
@@ -573,10 +657,16 @@ func (p *IMAPProvider) runInPoolLocked(ctx context.Context, fn func(c *imapclien
 			p.pooledLastUsed = time.Now()
 			if err2 := runWithDeadline(c2); err2 != nil {
 				p.resetConnLocked()
+				if opCtx.Err() != nil {
+					return opCtx.Err()
+				}
 				return err2
 			}
 			p.pooledLastUsed = time.Now()
 			return nil
+		}
+		if opCtx.Err() != nil {
+			return opCtx.Err()
 		}
 		return err
 	}
@@ -738,7 +828,7 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 						var seqSet imap.SeqSet
 						seqSet.AddNum(chunk...)
 						applyConnDeadline(ctx, conn, 15*time.Second)
-						fetched, ferr := c.Fetch(seqSet, fetchOpts).Collect()
+						fetched, ferr := collectFetchSafe(ctx, c.Fetch(seqSet, fetchOpts))
 						if ferr != nil {
 							return fmt.Errorf("拉取邮件内容失败: %w", ferr)
 						}
@@ -847,7 +937,7 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 						Envelope: verifyMsgID,
 					}
 					applyConnDeadline(ctx, conn, 15*time.Second)
-					metaFetched, merr := c.Fetch(metaSet, metaOpts).Collect()
+					metaFetched, merr := collectFetchSafe(ctx, c.Fetch(metaSet, metaOpts))
 					if merr != nil {
 						return fmt.Errorf("校验文件夹增量列表失败: %w", merr)
 					}
@@ -881,7 +971,7 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 
 					// 每批单独续期连接超时，避免大批量同步被单次默认超时误杀
 					applyConnDeadline(ctx, conn, 20*time.Second)
-					fetched, err := c.Fetch(batchSet, fetchOpts).Collect()
+					fetched, err := collectFetchSafe(ctx, c.Fetch(batchSet, fetchOpts))
 					if err != nil {
 						return fmt.Errorf("拉取邮件内容失败: %w", err)
 					}
@@ -1521,25 +1611,255 @@ func (p *IMAPProvider) Trash(ctx context.Context, remoteID string) error {
 
 // PermanentDelete 直接在云端对邮件标记 \Deleted 并执行 EXPUNGE，立即永久删除以释放邮箱服务器配额。
 func (p *IMAPProvider) PermanentDelete(ctx context.Context, remoteID string) error {
-	box, uid, err := splitRemoteID(remoteID)
+	return p.PermanentDeleteBatch(ctx, []string{remoteID}, nil)
+}
+
+const imapBatchOpChunkSize = 100
+
+type imapBoxUIDItem struct {
+	uid      imap.UID
+	remoteID string
+}
+
+// groupRemoteIDsByBox 按远端文件夹聚合去重 UID，保留首次出现的目录顺序，便于单次 SELECT 批量操作。
+func groupRemoteIDsByBox(remoteIDs []string) ([]string, map[string][]imapBoxUIDItem, error) {
+	var boxOrder []string
+	byBox := make(map[string][]imapBoxUIDItem)
+	seen := make(map[string]bool, len(remoteIDs))
+	var firstErr error
+	for _, rid := range remoteIDs {
+		if seen[rid] {
+			continue
+		}
+		seen[rid] = true
+		box, uid, err := splitRemoteID(rid)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if _, ok := byBox[box]; !ok {
+			boxOrder = append(boxOrder, box)
+		}
+		byBox[box] = append(byBox[box], imapBoxUIDItem{uid: uid, remoteID: rid})
+	}
+	return boxOrder, byBox, firstErr
+}
+
+// PermanentDeleteBatch 按文件夹聚合 UID，单次 SELECT 后按每批 100 封使用 UID STORE + UID EXPUNGE 批量彻底删除。
+func (p *IMAPProvider) PermanentDeleteBatch(ctx context.Context, remoteIDs []string, onChunkDone func(doneRemoteIDs []string)) error {
+	if len(remoteIDs) == 0 {
+		return nil
+	}
+	boxOrder, byBox, parseErr := groupRemoteIDsByBox(remoteIDs)
+	if len(boxOrder) == 0 {
+		return parseErr
+	}
+	var firstErr = parseErr
+	err := p.withPriorityClientConn(ctx, func(c *imapclient.Client, conn deadlineCloser) error {
+		for _, box := range boxOrder {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			applyConnDeadline(ctx, conn, 20*time.Second)
+			if _, err := c.Select(box, nil).Wait(); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			items := byBox[box]
+			for start := 0; start < len(items); start += imapBatchOpChunkSize {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				end := min(start+imapBatchOpChunkSize, len(items))
+				chunk := items[start:end]
+				var uidSet imap.UIDSet
+				doneIDs := make([]string, len(chunk))
+				for i, it := range chunk {
+					uidSet.AddNum(it.uid)
+					doneIDs[i] = it.remoteID
+				}
+				applyConnDeadline(ctx, conn, 25*time.Second)
+				if err := c.Store(uidSet, &imap.StoreFlags{
+					Op:     imap.StoreFlagsAdd,
+					Silent: true,
+					Flags:  []imap.Flag{imap.FlagDeleted},
+				}, nil).Close(); err != nil {
+					return err
+				}
+				if err := p.expungeUIDLocked(c, uidSet); err != nil {
+					return err
+				}
+				if onChunkDone != nil {
+					onChunkDone(doneIDs)
+				}
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	return p.withPriorityClient(ctx, func(c *imapclient.Client) error {
-		if _, err := c.Select(box, nil).Wait(); err != nil {
-			return err
+	return firstErr
+}
+
+// TrashBatch 按文件夹聚合 UID，单次 SELECT 后按每批 100 封使用 UID MOVE（或回退 COPY+STORE+EXPUNGE）批量移至废纸篓；
+// 若源目录本身已是废纸篓或服务器无废纸篓目录，则直接批量彻底删除。
+func (p *IMAPProvider) TrashBatch(ctx context.Context, remoteIDs []string, onChunkDone func(doneRemoteIDs []string)) error {
+	if len(remoteIDs) == 0 {
+		return nil
+	}
+	boxOrder, byBox, parseErr := groupRemoteIDsByBox(remoteIDs)
+	if len(boxOrder) == 0 {
+		return parseErr
+	}
+	var firstErr = parseErr
+	err := p.withPriorityClientConn(ctx, func(c *imapclient.Client, conn deadlineCloser) error {
+		applyConnDeadline(ctx, conn, 20*time.Second)
+		trashBox, folders, err := p.resolveRoleBoxLocked(c, RoleTrash)
+		if err != nil {
+			return fmt.Errorf("定位云端废纸篓目录失败: %w", err)
 		}
-		var uidSet imap.UIDSet
-		uidSet.AddNum(uid)
-		if err := c.Store(uidSet, &imap.StoreFlags{
-			Op:     imap.StoreFlagsAdd,
-			Silent: true,
-			Flags:  []imap.Flag{imap.FlagDeleted},
-		}, nil).Close(); err != nil {
-			return err
+		for _, box := range boxOrder {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			inTrash := (trashBox != "" && strings.EqualFold(box, trashBox)) || roleForIMAPMailbox(box, folders) == RoleTrash
+			applyConnDeadline(ctx, conn, 20*time.Second)
+			if _, err := c.Select(box, nil).Wait(); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			items := byBox[box]
+			for start := 0; start < len(items); start += imapBatchOpChunkSize {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				end := min(start+imapBatchOpChunkSize, len(items))
+				chunk := items[start:end]
+				var uidSet imap.UIDSet
+				doneIDs := make([]string, len(chunk))
+				for i, it := range chunk {
+					uidSet.AddNum(it.uid)
+					doneIDs[i] = it.remoteID
+				}
+				applyConnDeadline(ctx, conn, 25*time.Second)
+				if inTrash || trashBox == "" {
+					if err := c.Store(uidSet, &imap.StoreFlags{
+						Op:     imap.StoreFlagsAdd,
+						Silent: true,
+						Flags:  []imap.Flag{imap.FlagDeleted},
+					}, nil).Close(); err != nil {
+						return err
+					}
+					if err := p.expungeUIDLocked(c, uidSet); err != nil {
+						return err
+					}
+				} else {
+					if err := p.moveUIDLocked(c, uidSet, trashBox); err != nil {
+						return err
+					}
+				}
+				if onChunkDone != nil {
+					onChunkDone(doneIDs)
+				}
+			}
 		}
-		return p.expungeUIDLocked(c, uidSet)
+		return nil
 	})
+	if err != nil {
+		return err
+	}
+	return firstErr
+}
+
+// ClearFolderAll 使用 IMAP 范围命令（1:N）秒级清空指定非收件箱远端文件夹的全部邮件：
+// - 严禁对 INBOX / RoleInbox 执行整目录清空；
+// - permanent=false 且源目录非废纸篓时全部移至废纸篓；
+// - permanent=true 或源目录本身为废纸篓/无废纸篓目录时直接 STORE \Deleted + EXPUNGE 彻底清除。
+func (p *IMAPProvider) ClearFolderAll(ctx context.Context, folderID string, permanent bool) (int, error) {
+	targetBox := strings.TrimSpace(folderID)
+	if targetBox == "" || strings.EqualFold(targetBox, "INBOX") {
+		return 0, errors.New("禁止一键清空收件箱")
+	}
+
+	var clearedCount int
+	err := p.withPriorityClientConn(ctx, func(c *imapclient.Client, conn deadlineCloser) error {
+		applyConnDeadline(ctx, conn, 20*time.Second)
+		trashBox, folders, err := p.resolveRoleBoxLocked(c, RoleTrash)
+		if err != nil {
+			if !permanent {
+				return fmt.Errorf("定位云端废纸篓目录失败: %w", err)
+			}
+			folders, _ = p.listFoldersLocked(c, false, true)
+		}
+		if roleForIMAPMailbox(targetBox, folders) == RoleInbox {
+			return errors.New("禁止一键清空收件箱")
+		}
+
+		applyConnDeadline(ctx, conn, 20*time.Second)
+		sel, err := c.Select(targetBox, nil).Wait()
+		if err != nil {
+			return fmt.Errorf("打开文件夹 %s 失败: %w", targetBox, err)
+		}
+		if sel.NumMessages == 0 {
+			clearedCount = 0
+			return nil
+		}
+
+		var allSeq imap.SeqSet
+		allSeq.AddRange(1, sel.NumMessages)
+		inTrash := (trashBox != "" && strings.EqualFold(targetBox, trashBox)) || roleForIMAPMailbox(targetBox, folders) == RoleTrash
+
+		applyConnDeadline(ctx, conn, 45*time.Second)
+		if permanent || inTrash || trashBox == "" {
+			if err := c.Store(allSeq, &imap.StoreFlags{
+				Op:     imap.StoreFlagsAdd,
+				Silent: true,
+				Flags:  []imap.Flag{imap.FlagDeleted},
+			}, nil).Close(); err != nil {
+				return fmt.Errorf("标记文件夹邮件删除失败: %w", err)
+			}
+			if err := c.Expunge().Close(); err != nil {
+				return fmt.Errorf("彻底清除文件夹邮件失败: %w", err)
+			}
+		} else {
+			caps := c.Caps()
+			moved := false
+			if caps != nil && (caps.Has(imap.CapIMAP4rev2) || caps.Has(imap.CapMove)) {
+				if _, merr := c.Move(allSeq, trashBox).Wait(); merr == nil {
+					moved = true
+				} else {
+					log.Printf("[mail] IMAP 整目录 MOVE 失败回退 COPY: src=%q dest=%q count=%d err=%v", targetBox, trashBox, sel.NumMessages, merr)
+				}
+			}
+			if !moved {
+				if _, cerr := c.Copy(allSeq, trashBox).Wait(); cerr != nil {
+					return fmt.Errorf("复制文件夹邮件至废纸篓失败: %w", cerr)
+				}
+				if err := c.Store(allSeq, &imap.StoreFlags{
+					Op:     imap.StoreFlagsAdd,
+					Silent: true,
+					Flags:  []imap.Flag{imap.FlagDeleted},
+				}, nil).Close(); err != nil {
+					return fmt.Errorf("标记源文件夹邮件删除失败: %w", err)
+				}
+				if err := c.Expunge().Close(); err != nil {
+					return fmt.Errorf("清除源文件夹邮件失败: %w", err)
+				}
+			}
+		}
+
+		clearedCount = int(sel.NumMessages)
+		log.Printf("[mail] 清空文件夹完成: folder=%q permanent=%v count=%d", targetBox, permanent || inTrash, clearedCount)
+		return nil
+	})
+	return clearedCount, err
 }
 
 // MarkSpam 将邮件标为垃圾邮件：自动定位云端垃圾箱（Spam/Junk/垃圾邮件）并移动，同时标为已读。
@@ -2254,7 +2574,7 @@ func (p *IMAPProvider) FetchMessageBody(ctx context.Context, remoteID string) (P
 		var uidSet imap.UIDSet
 		uidSet.AddNum(uid)
 		sec := &imap.FetchItemBodySection{Peek: true}
-		items, err := c.Fetch(uidSet, &imap.FetchOptions{BodySection: []*imap.FetchItemBodySection{sec}}).Collect()
+		items, err := collectFetchSafe(ctx, c.Fetch(uidSet, &imap.FetchOptions{BodySection: []*imap.FetchItemBodySection{sec}}))
 		if err != nil || len(items) == 0 {
 			return fmt.Errorf("拉取完整邮件正文失败: %w", err)
 		}
@@ -2281,7 +2601,7 @@ func (p *IMAPProvider) DownloadAttachment(ctx context.Context, remoteID, attachm
 		var uidSet imap.UIDSet
 		uidSet.AddNum(uid)
 		sec := &imap.FetchItemBodySection{Peek: true}
-		items, err := c.Fetch(uidSet, &imap.FetchOptions{BodySection: []*imap.FetchItemBodySection{sec}}).Collect()
+		items, err := collectFetchSafe(ctx, c.Fetch(uidSet, &imap.FetchOptions{BodySection: []*imap.FetchItemBodySection{sec}}))
 		if err != nil || len(items) == 0 {
 			return fmt.Errorf("拉取附件所在邮件失败: %w", err)
 		}

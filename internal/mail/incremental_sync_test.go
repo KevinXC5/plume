@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -694,5 +696,236 @@ func TestPendingMoveProtectsAgainstDelayedRemoteTrashIndex(t *testing.T) {
 	}
 	if eng.HasPendingMoveInFolder(acct.ID, "已删除") {
 		t.Fatal("远端已返回对应邮件后应自动解除 pendingMove 保护")
+	}
+}
+
+// TestSyncFolderAllPaginatesReconcilesAndCancels 验证 SyncFolderAll 与 SyncTargetsAll：
+// 1. 跨越多个分页（140 封 / 每页 60 封）自动连续向前翻页直至 OldestSeq==1，流式汇报进度；
+// 2. 扫完整个目录后自动清理远端已删除的历史幽灵邮件，同时保留多标签邮件在其他目录中的归属；
+// 3. 若恰好撞上同目录在途同步，零轮询等待前序完成后继续执行，不提前误判结束；
+// 4. 中途取消 ctx 时立即停止翻页且保留已落库邮件，绝不误删本地历史邮件。
+func TestSyncFolderAllPaginatesReconcilesAndCancels(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New failed: %v", err)
+	}
+	eng, err := NewEngine(st)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	defer eng.Close()
+
+	acct := AccountConfig{
+		ID:       "acct-full",
+		Email:    "full@example.com",
+		Provider: ProviderIMAP,
+	}
+	const totalMsgs = 140
+	baseTime := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+
+	var (
+		mu             sync.Mutex
+		calls          []uint32
+		gateFirstPage  chan struct{}
+		firstPageReady chan struct{}
+		cancelAtPage2  context.CancelFunc
+	)
+	prov := &incrementalStubProvider{
+		syncFn: func(ctx context.Context, opts SyncOptions) (*SyncResult, error) {
+			mu.Lock()
+			calls = append(calls, opts.BeforeSeq)
+			gate := gateFirstPage
+			ready := firstPageReady
+			cancelFn := cancelAtPage2
+			mu.Unlock()
+
+			if opts.BeforeSeq == 0 && ready != nil && gate != nil {
+				close(ready)
+				<-gate
+			}
+			if opts.BeforeSeq > 0 && cancelFn != nil {
+				cancelFn()
+				return nil, ctx.Err()
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+
+			var end uint32 = totalMsgs
+			if opts.BeforeSeq > 0 {
+				end = opts.BeforeSeq - 1
+			}
+			limit := opts.MaxResults
+			if limit <= 0 {
+				limit = 60
+			}
+			var start uint32 = 1
+			if end > uint32(limit) {
+				start = end - uint32(limit) + 1
+			}
+			msgs := make([]Message, 0, end-start+1)
+			for seq := end; seq >= start; seq-- {
+				uid := seq + 100
+				msgs = append(msgs, Message{
+					ID:         fmt.Sprintf("%s:INBOX:%d", acct.ID, uid),
+					AccountID:  acct.ID,
+					RemoteID:   fmt.Sprintf("INBOX\x00%d", uid),
+					Subject:    fmt.Sprintf("历史邮件 #%d", seq),
+					Date:       baseTime.Add(-time.Duration(totalMsgs-seq) * time.Minute),
+					FolderRole: RoleInbox,
+					FolderIDs:  []string{"INBOX"},
+				})
+			}
+			if opts.OnBatch != nil && len(msgs) > 0 {
+				opts.OnBatch(msgs)
+			}
+			return &SyncResult{
+				Messages:      msgs,
+				SyncedAt:      time.Now(),
+				TotalMessages: totalMsgs,
+				OldestSeq:     start,
+				HasMore:       start > 1,
+				UIDValidity:   20261209,
+				FetchedCount:  len(msgs),
+			}, nil
+		},
+	}
+
+	eng.mu.Lock()
+	eng.accounts = []AccountConfig{acct}
+	eng.providers[acct.ID] = prov
+	eng.folders[acct.ID] = []Folder{
+		{ID: "INBOX", AccountID: acct.ID, Name: "收件箱", Role: RoleInbox},
+		{ID: "Archive", AccountID: acct.ID, Name: "归档", Role: RoleArchive},
+	}
+	// 预置 1 封处于历史区间（UID < 最新窗口）且远端已删的纯 INBOX 幽灵邮件 + 1 封同时在 INBOX 与 Archive 的多标签邮件
+	eng.messages[acct.ID] = []Message{
+		{
+			ID:         acct.ID + ":INBOX:10",
+			AccountID:  acct.ID,
+			RemoteID:   "INBOX\x0010",
+			Subject:    "远端已删历史幽灵",
+			Date:       baseTime.Add(-48 * time.Hour),
+			FolderRole: RoleInbox,
+			FolderIDs:  []string{"INBOX"},
+		},
+		{
+			ID:         acct.ID + ":INBOX:20",
+			AccountID:  acct.ID,
+			RemoteID:   "INBOX\x0020",
+			Subject:    "仅从收件箱移出的多标签邮件",
+			Date:       baseTime.Add(-24 * time.Hour),
+			FolderRole: RoleArchive,
+			FolderIDs:  []string{"INBOX", "Archive"},
+		},
+	}
+	eng.mu.Unlock()
+	if eng.db != nil {
+		if err := eng.db.UpsertMessages(eng.AllMessages()); err != nil {
+			t.Fatalf("seed db failed: %v", err)
+		}
+	}
+
+	// 1. 并发启动一次在途普通同步，验证 SyncFolderAll 会阻塞等待它完成后再拉全 3 页
+	gateFirstPage = make(chan struct{})
+	firstPageReady = make(chan struct{})
+	inFlightDone := make(chan struct{})
+	go func() {
+		defer close(inFlightDone)
+		_, _ = eng.SyncAccount(context.Background(), acct.ID, SyncOptions{FolderID: "INBOX", MaxResults: 20})
+	}()
+	<-firstPageReady
+
+	var progressSnapshots []FolderAllSyncProgress
+	fullDone := make(chan struct{})
+	var (
+		fullProg FolderAllSyncProgress
+		fullErr  error
+	)
+	go func() {
+		defer close(fullDone)
+		fullProg, fullErr = eng.SyncFolderAll(context.Background(), acct.ID, "INBOX", func(p FolderAllSyncProgress) {
+			progressSnapshots = append(progressSnapshots, p)
+		}, nil)
+	}()
+
+	// 放行前序在途同步，并清除门闩让后续全量翻页直接跑通
+	mu.Lock()
+	g := gateFirstPage
+	gateFirstPage = nil
+	firstPageReady = nil
+	mu.Unlock()
+	close(g)
+	<-inFlightDone
+	<-fullDone
+
+	if fullErr != nil {
+		t.Fatalf("SyncFolderAll failed: %v", fullErr)
+	}
+	if fullProg.Total != totalMsgs || fullProg.Synced != totalMsgs {
+		t.Fatalf("全量同步进度应达到 %d/%d，实际=%+v", totalMsgs, totalMsgs, fullProg)
+	}
+	if len(progressSnapshots) == 0 {
+		t.Fatal("全量同步应持续回报进度快照")
+	}
+
+	ps := eng.FolderPage(acct.ID, "INBOX")
+	if ps.HasMore || ps.OldestSeq != 1 || ps.TotalMessages != totalMsgs {
+		t.Fatalf("全量同步完成后分页游标应归零到底，实际=%+v", ps)
+	}
+
+	var inboxCount int
+	var foundGhost, foundMultiArchive, multiStillInInbox bool
+	for _, m := range eng.AllMessages() {
+		if m.ID == acct.ID+":INBOX:10" {
+			foundGhost = true
+		}
+		if m.ID == acct.ID+":INBOX:20" {
+			for _, fid := range m.FolderIDs {
+				if fid == "Archive" {
+					foundMultiArchive = true
+				}
+				if fid == "INBOX" {
+					multiStillInInbox = true
+				}
+			}
+		}
+		for _, fid := range m.FolderIDs {
+			if fid == "INBOX" {
+				inboxCount++
+				break
+			}
+		}
+	}
+	if inboxCount != totalMsgs {
+		t.Fatalf("INBOX 全量同步后应正好保留 %d 封邮件，实际=%d", totalMsgs, inboxCount)
+	}
+	if foundGhost {
+		t.Fatal("远端已删除的历史幽灵邮件应在全量同步完成后被彻底清理")
+	}
+	if !foundMultiArchive || multiStillInInbox {
+		t.Fatalf("多标签邮件应仅剥离 INBOX 标签并保留 Archive 归属，archive=%v inbox=%v", foundMultiArchive, multiStillInInbox)
+	}
+
+	// 2. 验证中途取消时立即停止且绝不误删本地历史邮件
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	mu.Lock()
+	cancelAtPage2 = cancel
+	mu.Unlock()
+	_, cerr := eng.SyncFolderAll(cancelCtx, acct.ID, "INBOX", nil, nil)
+	if !errors.Is(cerr, context.Canceled) {
+		t.Fatalf("取消全量同步应返回 context.Canceled，实际=%v", cerr)
+	}
+	afterCancelCount := 0
+	for _, m := range eng.AllMessages() {
+		for _, fid := range m.FolderIDs {
+			if fid == "INBOX" {
+				afterCancelCount++
+				break
+			}
+		}
+	}
+	if afterCancelCount != totalMsgs {
+		t.Fatalf("中途取消全量同步不应清理本地已有历史邮件，期望=%d 实际=%d", totalMsgs, afterCancelCount)
 	}
 }

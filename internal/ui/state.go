@@ -114,6 +114,16 @@ type MailModel struct {
 	presyncing          atomic.Bool
 	refreshAngle        *myui.Signal[float32]
 
+	// 当前文件夹全量同步状态（支持实时进度展示、点击取消与不同视图隔离）
+	fullSyncActive          *myui.Signal[bool]
+	fullSyncScopeKey        *myui.Signal[string]
+	fullSyncSynced          *myui.Signal[int]
+	fullSyncTotal           *myui.Signal[int]
+	activeFolderFullSyncing *myui.Memo[bool]
+	fullSyncMu              sync.Mutex
+	fullSyncCancel          context.CancelFunc
+	fullSyncSeq             uint64
+
 	// 三栏宽度与侧栏账号展开映射
 	sidebarWidth *myui.Signal[float32]
 	listWidth    *myui.Signal[float32]
@@ -235,7 +245,12 @@ type MailModel struct {
 	// 弹出菜单
 	composeMenuOpen *myui.Signal[bool]
 	sortMenuOpen    *myui.Signal[bool]
-	filterMenuOpen  *myui.Signal[bool]
+	filterMenuOpen         *myui.Signal[bool]
+	clearFolderMenuOpen    *myui.Signal[bool]
+	clearFolderConfirmMode *myui.Signal[string] // "" | "trash" | "permanent"
+	clearFolderBusy        *myui.Signal[bool]
+	canClearCurrentFolder  *myui.Memo[bool]
+	currentFolderIsTrash   *myui.Memo[bool]
 	snoozeMenuOpen  *myui.Signal[bool]
 	moreMenuOpen    *myui.Signal[bool]
 
@@ -295,22 +310,29 @@ type MailModel struct {
 	notifyTestState        *myui.Signal[ActionBtnState]
 	notifyTestMsg          *myui.Signal[string]
 	notifyTestErr          *myui.Signal[string]
-	updatePolicy           *myui.Signal[string] // "auto_download" | "check_only" | "manual"
-	checkingUpdateSig      *myui.Signal[bool]
-	updateNativeEnabledSig *myui.Signal[bool]
-	updateAvailableSig     *myui.Signal[string]
-	updateInstalledSig     *myui.Signal[bool]
-	updateInstalledVerSig  *myui.Signal[string]
-	updateCanReinstallSig  *myui.Signal[bool]
-	updateDownloadingSig   *myui.Signal[bool]
-	updateDownloadedSig    *myui.Signal[int64]
-	updateTotalSig         *myui.Signal[int64]
-	updateMaxRatioSig      *myui.Signal[float64]
-	updateNotesSig         *myui.Signal[string]
-	updateExpandedVers     *myui.Signal[map[string]bool]
-	updateErrSig           *myui.Signal[string]
-	updateResultSig        *myui.Signal[*updater.CheckResult]
-	updateMarkdownOpts     markdown.Options
+	updatePolicy            *myui.Signal[string] // "auto_restart" | "auto_download" | "check_only" | "manual"
+	updateAutoRestartState  *myui.Signal[string] // "" | "scheduled" | "deferred"
+	checkingUpdateSig       *myui.Signal[bool]
+	updateNativeEnabledSig  *myui.Signal[bool]
+	updateAvailableSig      *myui.Signal[string]
+	updateInstalledSig      *myui.Signal[bool]
+	updateInstalledVerSig   *myui.Signal[string]
+	updateCanReinstallSig   *myui.Signal[bool]
+	updateDownloadingSig    *myui.Signal[bool]
+	updateDownloadedSig     *myui.Signal[int64]
+	updateTotalSig          *myui.Signal[int64]
+	updateMaxRatioSig       *myui.Signal[float64]
+	updateNotesSig          *myui.Signal[string]
+	updateExpandedVers      *myui.Signal[map[string]bool]
+	updateErrSig            *myui.Signal[string]
+	updateResultSig         *myui.Signal[*updater.CheckResult]
+	autoRestartMu           sync.Mutex
+	autoRestartTimer        *time.Timer
+	autoRestartSeq          uint64
+	autoRestartScheduledVer string
+	autoRestartDismissedVer string
+	autoRestartDelay        time.Duration
+	updateMarkdownOpts      markdown.Options
 	aiMarkdownOpts         markdown.Options
 
 	// ⌘K 命令面板、Toast 与右上角实时新邮件通知卡片
@@ -620,6 +642,10 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		syncingRoles:           myui.NewSignalFunc(map[mail.FolderRole]bool{}, nil),
 		syncingGlobalInbox:     myui.NewSignal(false),
 		refreshAngle:           myui.NewSignal[float32](0),
+		fullSyncActive:         myui.NewSignal(false),
+		fullSyncScopeKey:       myui.NewSignal(""),
+		fullSyncSynced:         myui.NewSignal(0),
+		fullSyncTotal:          myui.NewSignal(0),
 		sidebarWidth:           myui.NewSignal(prefs.SidebarWidth),
 		listWidth:              myui.NewSignal(prefs.ListWidth),
 		expandedAcct:           myui.NewSignalFunc(initExpanded, nil),
@@ -730,6 +756,9 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		composeMenuOpen:        myui.NewSignal(false),
 		sortMenuOpen:           myui.NewSignal(false),
 		filterMenuOpen:         myui.NewSignal(false),
+		clearFolderMenuOpen:    myui.NewSignal(false),
+		clearFolderConfirmMode: myui.NewSignal(""),
+		clearFolderBusy:        myui.NewSignal(false),
 		snoozeMenuOpen:         myui.NewSignal(false),
 		moreMenuOpen:           myui.NewSignal(false),
 		composeOpen:            myui.NewSignal(false),
@@ -784,6 +813,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		notifyTestMsg:          myui.NewSignal(""),
 		notifyTestErr:          myui.NewSignal(""),
 		updatePolicy:           myui.NewSignal(normalizeUpdatePolicy(prefs.UpdatePolicy)),
+		updateAutoRestartState: myui.NewSignal(autoRestartStateNone),
 		checkingUpdateSig:      myui.NewSignal(false),
 		updateNativeEnabledSig: myui.NewSignal(false),
 		updateAvailableSig:     myui.NewSignal(""),
@@ -798,6 +828,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		updateExpandedVers:     myui.NewSignalFunc(map[string]bool{}, nil),
 		updateErrSig:           myui.NewSignal(""),
 		updateResultSig:        myui.NewSignal[*updater.CheckResult](nil),
+		autoRestartDelay:       updateAutoRestartDelay,
 		palette:                command.NewState(),
 		toastSig:               myui.NewSignal(toastEvent{}),
 		newMailPopup:           myui.NewSignal[*NewMailPopupItem](nil),
@@ -832,6 +863,51 @@ func (m *MailModel) initMemos() {
 			return m.syncingRoles.Get()[role]
 		}
 		return m.syncingGlobalInbox.Get()
+	})
+
+	m.activeFolderFullSyncing = myui.NewMemo(func() bool {
+		if !m.fullSyncActive.Get() {
+			return false
+		}
+		key := m.fullSyncScopeKey.Get()
+		return key != "" && key == m.currentFullSyncScopeKeyReactive()
+	})
+
+	// 除收件箱/未读/红旗外的文件夹才允许一键清空，严防误删收件箱邮件
+	m.canClearCurrentFolder = myui.NewMemo(func() bool {
+		if m.activeScope.Get() == ScopeAccountFolder {
+			acctID := strings.TrimSpace(m.activeAccountID.Get())
+			folderID := strings.TrimSpace(m.activeFolderID.Get())
+			if acctID == "" || folderID == "" || strings.EqualFold(folderID, "INBOX") {
+				return false
+			}
+			for _, f := range m.foldersByAcct.Get()[acctID] {
+				if f.ID == folderID {
+					return f.Role != mail.RoleInbox
+				}
+			}
+			return true
+		}
+		switch m.activeView.Get() {
+		case ViewSent, ViewDrafts, ViewArchive, ViewTrash:
+			return true
+		default:
+			return false
+		}
+	})
+
+	m.currentFolderIsTrash = myui.NewMemo(func() bool {
+		if m.activeScope.Get() == ScopeAccountFolder {
+			acctID := strings.TrimSpace(m.activeAccountID.Get())
+			folderID := strings.TrimSpace(m.activeFolderID.Get())
+			for _, f := range m.foldersByAcct.Get()[acctID] {
+				if f.ID == folderID {
+					return f.Role == mail.RoleTrash
+				}
+			}
+			return false
+		}
+		return m.activeView.Get() == ViewTrash
 	})
 
 	// 单趟扫描共享徽章索引与 O(1) 邮件 ID 索引
@@ -2989,6 +3065,8 @@ func (m *MailModel) accountFolderIDByRole(acctID string, role mail.FolderRole) s
 // SelectQuickView 点击顶部「快捷视图」：查看全部邮箱汇总，独立于下方具体邮箱文件夹，并按需并发流式同步对应远端目录。
 func (m *MailModel) SelectQuickView(v QuickViewID) {
 	m.ClearMultiSelection()
+	m.clearFolderMenuOpen.Set(false)
+	m.clearFolderConfirmMode.Set("")
 	m.activeScope.Set(ScopeQuick)
 	m.activeView.Set(v)
 	m.activeAccountID.Set("")
@@ -3006,6 +3084,8 @@ func (m *MailModel) SelectQuickView(v QuickViewID) {
 // SelectAccount 切换中栏顶部账号分段过滤器（保持当前快捷视图）。
 func (m *MailModel) SelectAccount(acctID string) {
 	m.ClearMultiSelection()
+	m.clearFolderMenuOpen.Set(false)
+	m.clearFolderConfirmMode.Set("")
 	m.activeAccountID.Set(acctID)
 	if acctID == "" && m.activeScope.Peek() == ScopeAccountFolder {
 		m.activeScope.Set(ScopeQuick)
@@ -3055,6 +3135,8 @@ func (m *MailModel) syncQuickViewRole(role mail.FolderRole, onlyAccountID string
 // SelectAccountFolder 点击左侧具体某个邮箱下的文件夹：与上方「快捷视图」彻底分开，不联动高亮上方。
 func (m *MailModel) SelectAccountFolder(acctID, folderID, folderName string, _ mail.FolderRole) {
 	m.ClearMultiSelection()
+	m.clearFolderMenuOpen.Set(false)
+	m.clearFolderConfirmMode.Set("")
 	m.activeScope.Set(ScopeAccountFolder)
 	m.activeAccountID.Set(acctID)
 	m.activeFolderID.Set(folderID)
@@ -3132,7 +3214,7 @@ func (m *MailModel) syncSpecificFolder(acctID, folderID string) {
 
 // LoadMoreCurrentFolder 滚动接近分类文件夹（或单账号收件箱）底部时自动按页拉取更早的历史邮件。
 func (m *MailModel) LoadMoreCurrentFolder() {
-	if m.engine == nil || m.isDemoMode.Peek() || m.folderLoadingMore.Peek() {
+	if m.engine == nil || m.isDemoMode.Peek() || m.folderLoadingMore.Peek() || m.activeFolderFullSyncing.Peek() {
 		return
 	}
 	acctID := m.activeAccountID.Peek()
@@ -3198,6 +3280,399 @@ func (m *MailModel) LoadMoreCurrentFolder() {
 			m.syncCurrentFolderPageState()
 			if err != nil {
 				m.Notify("加载更早邮件失败：" + err.Error())
+			}
+		})
+	}()
+}
+
+func formatFullSyncScopeKey(scope NavScope, view QuickViewID, acctID, folderID string) string {
+	if scope == ScopeAccountFolder {
+		f := strings.TrimSpace(folderID)
+		if f == "" {
+			f = "INBOX"
+		}
+		return "folder:" + strings.TrimSpace(acctID) + "\x00" + f
+	}
+	return "quick:" + string(view) + "\x00" + strings.TrimSpace(acctID)
+}
+
+func (m *MailModel) currentFullSyncScopeKeyReactive() string {
+	return formatFullSyncScopeKey(
+		m.activeScope.Get(),
+		m.activeView.Get(),
+		m.activeAccountID.Get(),
+		m.activeFolderID.Get(),
+	)
+}
+
+func (m *MailModel) currentFullSyncScopeKeyPeek() string {
+	return formatFullSyncScopeKey(
+		m.activeScope.Peek(),
+		m.activeView.Peek(),
+		m.activeAccountID.Peek(),
+		m.activeFolderID.Peek(),
+	)
+}
+
+func (m *MailModel) accountDisplayLabelPeek(acctID string) string {
+	for _, a := range m.accounts.Peek() {
+		if a.ID == acctID {
+			if a.Label != "" {
+				return a.Label
+			}
+			if a.DisplayName != "" {
+				return a.DisplayName
+			}
+			return a.Email
+		}
+	}
+	return ""
+}
+
+// resolveCurrentFolderSyncTargets 解析当前列表视图对应的全部待同步远端文件夹与友好标题。
+func (m *MailModel) resolveCurrentFolderSyncTargets() ([]mail.FolderSyncTarget, string) {
+	scope := m.activeScope.Peek()
+	acctID := strings.TrimSpace(m.activeAccountID.Peek())
+
+	if scope == ScopeAccountFolder {
+		folderID := strings.TrimSpace(m.activeFolderID.Peek())
+		if folderID == "" {
+			folderID = "INBOX"
+		}
+		if acctID == "" {
+			return nil, ""
+		}
+		title := strings.TrimSpace(m.activeFolderTxt.Peek())
+		if title == "" {
+			title = folderID
+		}
+		if len(m.accounts.Peek()) > 1 {
+			if lbl := m.accountDisplayLabelPeek(acctID); lbl != "" {
+				title = lbl + " · " + title
+			}
+		}
+		return []mail.FolderSyncTarget{{AccountID: acctID, FolderID: folderID}}, title
+	}
+
+	view := m.activeView.Peek()
+	var title string
+	switch view {
+	case ViewAllUnread:
+		title = "所有未读"
+	case ViewFlagged:
+		title = "红旗邮件"
+	case ViewDrafts:
+		title = "草稿箱"
+	case ViewSent:
+		title = "已发送"
+	case ViewArchive:
+		title = "归档"
+	case ViewTrash:
+		title = "已删除"
+	default:
+		title = "所有收件箱"
+	}
+	if acctID != "" {
+		if lbl := m.accountDisplayLabelPeek(acctID); lbl != "" {
+			title = lbl + " · " + title
+		}
+	}
+
+	allAccts := m.accounts.Peek()
+	var targetAccts []mail.AccountConfig
+	if acctID != "" {
+		for _, a := range allAccts {
+			if a.ID == acctID {
+				targetAccts = append(targetAccts, a)
+				break
+			}
+		}
+	} else {
+		targetAccts = allAccts
+	}
+
+	role := quickViewFolderRole(view)
+	targets := make([]mail.FolderSyncTarget, 0, len(targetAccts))
+	for _, a := range targetAccts {
+		var folderID string
+		switch {
+		case role == "":
+			folderID = m.accountFolderIDByRole(a.ID, mail.RoleInbox)
+			if folderID == "" {
+				folderID = "INBOX"
+			}
+		case role == mail.RoleStarred:
+			// 部分标准 IMAP 邮局没有独立红旗目录，回退同步其收件箱以确保红旗邮件完整拉取
+			folderID = m.accountFolderIDByRole(a.ID, mail.RoleStarred)
+			if folderID == "" {
+				folderID = m.accountFolderIDByRole(a.ID, mail.RoleInbox)
+			}
+			if folderID == "" {
+				folderID = "INBOX"
+			}
+		default:
+			folderID = m.accountFolderIDByRole(a.ID, role)
+		}
+		if folderID != "" {
+			targets = append(targets, mail.FolderSyncTarget{
+				AccountID: a.ID,
+				FolderID:  folderID,
+			})
+		}
+	}
+	return targets, title
+}
+
+// CancelFullFolderSync 停止当前正在执行的文件夹全量同步（已同步落库的邮件完整保留）。
+func (m *MailModel) CancelFullFolderSync() {
+	m.fullSyncMu.Lock()
+	cancel := m.fullSyncCancel
+	m.fullSyncCancel = nil
+	m.fullSyncMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// SyncAllCurrentFolder 将当前列表所在文件夹的全部远端邮件增量同步到本地；若当前文件夹正在全量同步中，则点击停止。
+func (m *MailModel) SyncAllCurrentFolder() {
+	if m.engine == nil || m.isDemoMode.Peek() {
+		m.Notify("当前处于演示模式")
+		return
+	}
+	if len(m.accounts.Peek()) == 0 {
+		m.Notify("尚未添加邮箱账号，点击「+ 添加邮箱」接入真实邮箱")
+		return
+	}
+
+	scopeKey := m.currentFullSyncScopeKeyPeek()
+	if m.fullSyncActive.Peek() && m.fullSyncScopeKey.Peek() == scopeKey {
+		m.CancelFullFolderSync()
+		return
+	}
+
+	targets, title := m.resolveCurrentFolderSyncTargets()
+	if len(targets) == 0 {
+		m.Notify("当前视图没有可同步的远端文件夹")
+		return
+	}
+
+	// 若此前有其他目录在后台全量同步，先取消旧任务（已入库数据完整保留），由当前目录接管
+	ctx, cancel := context.WithCancel(context.Background())
+	m.fullSyncMu.Lock()
+	prevCancel := m.fullSyncCancel
+	m.fullSyncSeq++
+	seq := m.fullSyncSeq
+	m.fullSyncCancel = cancel
+	m.fullSyncMu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+
+	go func() {
+		select {
+		case <-m.stopCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	m.fullSyncActive.Set(true)
+	m.fullSyncScopeKey.Set(scopeKey)
+	m.fullSyncSynced.Set(0)
+	m.fullSyncTotal.Set(0)
+	for _, tgt := range targets {
+		m.beginFolderSyncOp(tgt.AccountID, tgt.FolderID)
+	}
+
+	go func() {
+		defer cancel()
+		var (
+			lastSynced = -1
+			lastTotal  = -1
+			progMu     sync.Mutex
+		)
+		prog, doneCount, syncErr := m.engine.SyncTargetsAll(ctx, targets, func(p mail.FolderAllSyncProgress) {
+			progMu.Lock()
+			changed := p.Synced != lastSynced || p.Total != lastTotal
+			if changed {
+				lastSynced = p.Synced
+				lastTotal = p.Total
+			}
+			progMu.Unlock()
+			if !changed {
+				return
+			}
+			m.dispatch(func() {
+				m.fullSyncMu.Lock()
+				current := m.fullSyncSeq == seq
+				m.fullSyncMu.Unlock()
+				if !current {
+					return
+				}
+				m.fullSyncSynced.Set(p.Synced)
+				m.fullSyncTotal.Set(p.Total)
+			})
+		}, func() {
+			m.reloadFromEngine()
+		})
+
+		m.reloadFromEngine()
+		ok := syncErr == nil || errors.Is(syncErr, context.Canceled)
+		for _, tgt := range targets {
+			m.endFolderSyncOp(tgt.AccountID, tgt.FolderID, ok)
+		}
+
+		m.dispatch(func() {
+			m.fullSyncMu.Lock()
+			isLatest := m.fullSyncSeq == seq
+			if isLatest {
+				m.fullSyncCancel = nil
+			}
+			m.fullSyncMu.Unlock()
+			if !isLatest {
+				return
+			}
+			m.fullSyncActive.Set(false)
+			m.fullSyncScopeKey.Set("")
+			m.fullSyncSynced.Set(0)
+			m.fullSyncTotal.Set(0)
+			m.syncCurrentFolderPageState()
+
+			switch {
+			case errors.Is(syncErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
+				if prog.Synced > 0 {
+					m.Notify(fmt.Sprintf("已停止同步「%s」，已保留 %d 封邮件", title, prog.Synced))
+				} else {
+					m.Notify(fmt.Sprintf("已停止同步「%s」", title))
+				}
+			case doneCount == 0 && syncErr != nil:
+				m.Notify(fmt.Sprintf("同步「%s」失败：%s", title, syncErr.Error()))
+			case syncErr != nil && doneCount > 0:
+				m.Notify(fmt.Sprintf("「%s」已同步 %d 封，部分账号同步失败", title, prog.Synced))
+			default:
+				m.flashListToolbarConfirm("sync-all")
+				total := max(prog.Synced, prog.Total)
+				if total == 0 {
+					m.Notify(fmt.Sprintf("「%s」暂无邮件", title))
+				} else {
+					m.Notify(fmt.Sprintf("已同步「%s」全部 %d 封邮件", title, total))
+				}
+			}
+		})
+	}()
+}
+
+// ClearCurrentFolderAll 清空当前非收件箱文件夹的全部邮件：
+// permanent=false 全部移至废纸篓，permanent=true 云端彻底删除；严禁对收件箱执行。
+func (m *MailModel) ClearCurrentFolderAll(permanent bool) {
+	if !m.canClearCurrentFolder.Peek() {
+		m.Notify("不支持一键清空收件箱")
+		return
+	}
+	if m.clearFolderBusy.Peek() {
+		return
+	}
+	m.clearFolderMenuOpen.Set(false)
+	m.clearFolderConfirmMode.Set("")
+
+	inTrash := m.currentFolderIsTrash.Peek()
+	effectivePerm := permanent || inTrash
+
+	// 演示模式直接更新内存列表
+	if m.engine == nil || m.isDemoMode.Peek() {
+		list := m.filteredMessages.Peek()
+		if len(list) == 0 {
+			m.Notify("当前文件夹暂无邮件")
+			return
+		}
+		idSet := make(map[string]bool, len(list))
+		for _, item := range list {
+			idSet[item.ID] = true
+		}
+		snap := m.captureSelectionSnapshot()
+		cur := m.messages.Peek()
+		next := make([]mail.Message, 0, len(cur))
+		for _, msg := range cur {
+			if idSet[msg.ID] {
+				if !effectivePerm {
+					msg.Deleted = true
+					msg.Archived = false
+					msg.FolderRole = mail.RoleTrash
+					next = append(next, msg)
+				}
+				continue
+			}
+			next = append(next, msg)
+		}
+		m.messages.Set(next)
+		m.ClearMultiSelection()
+		m.selectNextAfterRemoval(snap, idSet)
+		m.flashListToolbarConfirm("clear-folder")
+		if effectivePerm {
+			m.Notify(fmt.Sprintf("已彻底清空 %d 封邮件", len(list)))
+		} else {
+			m.Notify(fmt.Sprintf("已将全部 %d 封邮件移至废纸篓", len(list)))
+		}
+		return
+	}
+
+	if len(m.accounts.Peek()) == 0 {
+		m.Notify("尚未添加邮箱账号")
+		return
+	}
+	targets, title := m.resolveCurrentFolderSyncTargets()
+	// 二次安全护栏：过滤掉任何误入的收件箱目标
+	safeTargets := make([]mail.FolderSyncTarget, 0, len(targets))
+	for _, t := range targets {
+		if strings.EqualFold(strings.TrimSpace(t.FolderID), "INBOX") {
+			continue
+		}
+		safeTargets = append(safeTargets, t)
+	}
+	if len(safeTargets) == 0 {
+		m.Notify("当前文件夹没有可清空的远端目录")
+		return
+	}
+
+	m.clearFolderBusy.Set(true)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		go func() {
+			select {
+			case <-m.stopCh:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+
+		cleared, failed, touchedAccts, firstErr := m.engine.ClearTargetsAllMessages(ctx, safeTargets, effectivePerm)
+		if !effectivePerm {
+			for _, acctID := range touchedAccts {
+				m.syncAccountTrashFolderSilent(acctID)
+			}
+		}
+		m.reloadFromEngine()
+		m.dispatch(func() {
+			m.clearFolderBusy.Set(false)
+			m.ClearMultiSelection()
+			m.syncCurrentFolderPageState()
+			m.ensureSelectionVisible()
+			m.RefreshLocalStorageStats()
+			if failed > 0 && len(touchedAccts) == 0 && firstErr != nil {
+				m.Notify(fmt.Sprintf("清空「%s」失败：%s", title, firstErr.Error()))
+				return
+			}
+			m.flashListToolbarConfirm("clear-folder")
+			if cleared == 0 {
+				m.Notify(fmt.Sprintf("「%s」暂无邮件", title))
+				return
+			}
+			if effectivePerm {
+				m.Notify(fmt.Sprintf("已彻底清空「%s」全部 %d 封邮件", title, cleared))
+			} else {
+				m.Notify(fmt.Sprintf("已将「%s」全部 %d 封邮件移至废纸篓", title, cleared))
 			}
 		})
 	}()
@@ -6151,6 +6626,20 @@ func (m *MailModel) SetUpdatePolicy(policy string) {
 	}
 	m.updatePolicy.Set(norm)
 	m.SavePrefs()
+	if norm == UpdatePolicyAutoRestart {
+		m.clearAutoRestartDismissed()
+		if m.updateInstalledSig.Peek() {
+			m.maybeScheduleAutoRestart(true)
+			return
+		}
+		if m.updater != nil && m.updateNativeEnabledSig.Peek() &&
+			strings.TrimSpace(m.updateAvailableSig.Peek()) != "" &&
+			!m.updateDownloadingSig.Peek() {
+			m.installNativeUpdate()
+		}
+		return
+	}
+	m.cancelAutoRestart(false)
 }
 
 func (m *MailModel) ToggleUpdateNoteVersion(ver string) {
@@ -6227,6 +6716,7 @@ func (m *MailModel) bindUpdater(u *UpdateManager) {
 			m.updateDownloadingSig.Set(false)
 			m.updateMaxRatioSig.Set(1.0)
 			m.applyUpdateStatus(s)
+			m.maybeScheduleAutoRestart(false)
 		})
 	}
 	u.installFailFn = func() {
@@ -6252,6 +6742,150 @@ func (m *MailModel) readyUpdateVersion() string {
 		return v
 	}
 	return strings.TrimSpace(m.updateAvailableSig.Get())
+}
+
+func (m *MailModel) readyUpdateVersionPeek() string {
+	if v := strings.TrimSpace(m.updateInstalledVerSig.Peek()); v != "" {
+		return v
+	}
+	return strings.TrimSpace(m.updateAvailableSig.Peek())
+}
+
+// isAutoRestartBlocked 判断当前是否处于不宜中断的用户操作（写邮件、发信、配置账号或批量清空文件夹）。
+func (m *MailModel) isAutoRestartBlocked() bool {
+	return m.composeOpen.Peek() ||
+		m.composeSending.Peek() ||
+		m.imapBusy.Peek() ||
+		m.clearFolderBusy.Peek()
+}
+
+func (m *MailModel) clearAutoRestartDismissed() {
+	m.autoRestartMu.Lock()
+	m.autoRestartDismissedVer = ""
+	m.autoRestartMu.Unlock()
+}
+
+func (m *MailModel) cancelAutoRestartTimerLocked() {
+	if m.autoRestartTimer != nil {
+		m.autoRestartTimer.Stop()
+		m.autoRestartTimer = nil
+	}
+	m.autoRestartScheduledVer = ""
+	m.autoRestartSeq++
+}
+
+// cancelAutoRestart 取消当前已安排或延后的自动重启；dismissVersion 为 true 时记住当前就绪版本，避免后台周期重复触发。
+func (m *MailModel) cancelAutoRestart(dismissVersion bool) {
+	readyVer := m.readyUpdateVersionPeek()
+	m.autoRestartMu.Lock()
+	m.cancelAutoRestartTimerLocked()
+	if dismissVersion && readyVer != "" {
+		m.autoRestartDismissedVer = readyVer
+	}
+	m.autoRestartMu.Unlock()
+	if m.updateAutoRestartState.Peek() != autoRestartStateNone {
+		m.updateAutoRestartState.Set(autoRestartStateNone)
+		m.syncMenu()
+	}
+}
+
+// deferAutoRestartForCurrentUpdate 跳过当前已就绪版本的自动重启，保留策略不变，等待用户手动重启或下一新版本。
+func (m *MailModel) deferAutoRestartForCurrentUpdate() {
+	m.cancelAutoRestart(true)
+}
+
+// handleAutoRestartBusyChange 响应写邮件/发信/账号配置等阻塞状态变化：
+// 进入阻塞态时立即暂停自动重启倒计时并转为延后态；退出阻塞态时若存在延后重启则自动恢复安排。
+func (m *MailModel) handleAutoRestartBusyChange(busy bool) {
+	if busy {
+		if m.updateAutoRestartState.Peek() == autoRestartStateScheduled {
+			m.autoRestartMu.Lock()
+			m.cancelAutoRestartTimerLocked()
+			m.autoRestartMu.Unlock()
+			m.updateAutoRestartState.Set(autoRestartStateDeferred)
+			m.syncMenu()
+		}
+		return
+	}
+	if m.updateAutoRestartState.Peek() == autoRestartStateDeferred {
+		m.maybeScheduleAutoRestart(false)
+	}
+}
+
+// maybeScheduleAutoRestart 在策略为「自动更新并重启」且更新已安装就绪时安排短暂缓冲后重启；
+// 若用户正在写邮件或执行关键操作则自动转为延后态，待操作结束后再重启。
+func (m *MailModel) maybeScheduleAutoRestart(force bool) {
+	if normalizeUpdatePolicy(m.updatePolicy.Peek()) != UpdatePolicyAutoRestart ||
+		!m.updateInstalledSig.Peek() ||
+		m.updater == nil {
+		m.cancelAutoRestart(false)
+		return
+	}
+	readyVer := m.readyUpdateVersionPeek()
+	if readyVer == "" {
+		m.cancelAutoRestart(false)
+		return
+	}
+
+	m.autoRestartMu.Lock()
+	if !force && m.autoRestartDismissedVer == readyVer {
+		m.autoRestartMu.Unlock()
+		return
+	}
+	if m.isAutoRestartBlocked() {
+		m.cancelAutoRestartTimerLocked()
+		m.autoRestartMu.Unlock()
+		if m.updateAutoRestartState.Peek() != autoRestartStateDeferred {
+			m.updateAutoRestartState.Set(autoRestartStateDeferred)
+			m.syncMenu()
+		}
+		return
+	}
+	if m.autoRestartTimer != nil && m.autoRestartScheduledVer == readyVer {
+		m.autoRestartMu.Unlock()
+		if m.updateAutoRestartState.Peek() != autoRestartStateScheduled {
+			m.updateAutoRestartState.Set(autoRestartStateScheduled)
+			m.syncMenu()
+		}
+		return
+	}
+	m.cancelAutoRestartTimerLocked()
+	seq := m.autoRestartSeq
+	m.autoRestartScheduledVer = readyVer
+	delay := m.autoRestartDelay
+	if delay <= 0 {
+		delay = updateAutoRestartDelay
+	}
+	m.autoRestartTimer = time.AfterFunc(delay, func() {
+		m.dispatch(func() {
+			m.autoRestartMu.Lock()
+			if m.autoRestartSeq != seq {
+				m.autoRestartMu.Unlock()
+				return
+			}
+			m.autoRestartTimer = nil
+			m.autoRestartScheduledVer = ""
+			m.autoRestartMu.Unlock()
+
+			if normalizeUpdatePolicy(m.updatePolicy.Peek()) != UpdatePolicyAutoRestart || !m.updateInstalledSig.Peek() {
+				m.updateAutoRestartState.Set(autoRestartStateNone)
+				m.syncMenu()
+				return
+			}
+			if m.isAutoRestartBlocked() {
+				m.updateAutoRestartState.Set(autoRestartStateDeferred)
+				m.syncMenu()
+				return
+			}
+			m.updateAutoRestartState.Set(autoRestartStateNone)
+			m.syncMenu()
+			m.restartForUpdate()
+		})
+	})
+	m.autoRestartMu.Unlock()
+
+	m.updateAutoRestartState.Set(autoRestartStateScheduled)
+	m.syncMenu()
 }
 
 func (m *MailModel) hasSupersedingUpdate() bool {
@@ -6397,6 +7031,7 @@ func (m *MailModel) installNativeUpdate() {
 			}
 			m.updateMaxRatioSig.Set(1.0)
 			m.applyUpdateStatus(st)
+			m.maybeScheduleAutoRestart(false)
 		})
 	}()
 }
@@ -6413,6 +7048,7 @@ func (m *MailModel) restartForUpdate() {
 	if m.updater == nil {
 		return
 	}
+	m.cancelAutoRestart(false)
 	if err := m.updater.Restart(); err != nil {
 		m.Notify(err.Error())
 	}
@@ -6665,23 +7301,18 @@ func (m *MailModel) DeleteMessages(primary mail.Message) {
 	if m.engine != nil {
 		cpTargets := append([]mail.Message(nil), targets...)
 		go func() {
-			touchedAccts := map[string]bool{}
-			failedCount := 0
-			for _, t := range cpTargets {
-				if t.Provider == mail.ProviderDemo {
-					continue
+			timeout := max(45*time.Second, time.Duration(len(cpTargets)/100+2)*25*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			go func() {
+				select {
+				case <-m.stopCh:
+					cancel()
+				case <-ctx.Done():
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-				err := m.engine.Trash(ctx, t.AccountID, t.RemoteID)
-				cancel()
-				if err != nil {
-					failedCount++
-					log.Printf("[mail] 批量移至废纸篓失败 (%s): %s", t.ID, applog.Sanitize(err.Error()))
-					continue
-				}
-				touchedAccts[t.AccountID] = true
-			}
-			for acctID := range touchedAccts {
+			}()
+			_, failedCount, touchedAccts := m.engine.TrashMessagesBatch(ctx, cpTargets, nil)
+			for _, acctID := range touchedAccts {
 				m.syncAccountTrashFolderSilent(acctID)
 			}
 			if failedCount > 0 {
@@ -6853,15 +7484,21 @@ func (m *MailModel) PermanentDeleteMessages(primary mail.Message) {
 	if m.engine != nil {
 		cpTargets := append([]mail.Message(nil), targets...)
 		go func() {
-			for _, t := range cpTargets {
-				if t.Provider == mail.ProviderDemo {
-					continue
+			timeout := max(45*time.Second, time.Duration(len(cpTargets)/100+2)*25*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			go func() {
+				select {
+				case <-m.stopCh:
+					cancel()
+				case <-ctx.Done():
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-				if err := m.engine.PermanentDeleteMessage(ctx, t); err != nil {
-					log.Printf("[mail] 彻底删除邮件失败 (%s): %s", t.ID, applog.Sanitize(err.Error()))
-				}
-				cancel()
+			}()
+			_, failedCount := m.engine.PermanentDeleteMessagesBatch(ctx, cpTargets, nil)
+			if failedCount > 0 {
+				m.dispatch(func() {
+					m.Notify(fmt.Sprintf("%d 封邮件彻底删除失败，请稍后重试", failedCount))
+				})
 			}
 		}()
 	}
@@ -7156,26 +7793,35 @@ func (m *MailModel) ExecuteCleanup(permanent bool) {
 	targetStateSig.Set(ActionPending)
 	m.cleanupProgressText.Set(fmt.Sprintf("正在清理 0 / %d…", len(targets)))
 	go func() {
-		done := 0
-		failed := 0
-		for i, msg := range targets {
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			var err error
-			if permanent {
-				err = m.engine.PermanentDeleteMessage(ctx, msg)
-			} else {
-				err = m.engine.Trash(ctx, msg.AccountID, msg.RemoteID)
+		timeout := max(60*time.Second, time.Duration(len(targets)/100+2)*30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		go func() {
+			select {
+			case <-m.stopCh:
+				cancel()
+			case <-ctx.Done():
 			}
-			cancel()
-			if err != nil {
-				failed++
-			} else {
-				done++
-			}
-			curIdx := i + 1
+		}()
+
+		onProgress := func(curDone int) {
 			m.dispatch(func() {
-				m.cleanupProgressText.Set(fmt.Sprintf("正在清理 %d / %d…", curIdx, len(targets)))
+				m.cleanupProgressText.Set(fmt.Sprintf("正在清理 %d / %d…", curDone, len(targets)))
 			})
+		}
+
+		var (
+			done         int
+			failed       int
+			touchedAccts []string
+		)
+		if permanent {
+			done, failed = m.engine.PermanentDeleteMessagesBatch(ctx, targets, onProgress)
+		} else {
+			done, failed, touchedAccts = m.engine.TrashMessagesBatch(ctx, targets, onProgress)
+			for _, acctID := range touchedAccts {
+				m.syncAccountTrashFolderSilent(acctID)
+			}
 		}
 		m.reloadFromEngine()
 		m.dispatch(func() {

@@ -530,6 +530,9 @@ func (c *appMenuController) updateMenuBadge() string {
 		return ""
 	}
 	if c.model.updateInstalledSig.Peek() {
+		if c.model.updateAutoRestartState.Peek() == autoRestartStateScheduled {
+			return "即将重启"
+		}
 		return "待重启"
 	}
 	if c.model.updateDownloadingSig.Peek() {

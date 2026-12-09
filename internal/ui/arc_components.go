@@ -259,7 +259,9 @@ type ArcExpandingAction struct {
 	DisabledFn           func() bool   // 可选禁用态（半透明、不可点击且不展宽）
 	BadgeDotFn           func() bool   // 可选右上角状态圆点（如筛选条件生效提示）
 	OnClick              func()
-	AnchorRef            *myui.Element // 可选：传出元素引用供 Popover 锚定
+	AnchorRef            *myui.Element            // 可选：传出元素引用供 Popover 锚定
+	PopoverOpen          *myui.Signal[bool]       // 可选：内联锚定 Popover 开关（适用于带 VisibleFn 条件挂载的按钮）
+	PopoverFn            func(panel myui.Element) // 可选：内联锚定 Popover 内容渲染函数
 }
 
 // estimateExpandedPillWidth 根据当前可见文案的真实字宽精确计算默认内边距（5px）下的胶囊展开宽度。
@@ -274,8 +276,12 @@ func estimateExpandedPillWidthWithPad(label string, iconPadX float32) float32 {
 		switch {
 		case r == ' ' || r == '·' || r == '.' || r == ',':
 			textW += 3.6
-		case r == 'I' || r == 'i' || r == 'l' || r == '1' || r == '|':
+		case r == 'I' || r == 'i' || r == 'l' || r == '|':
 			textW += 3.6
+		case r == '/':
+			textW += 4.6
+		case r >= '0' && r <= '9':
+			textW += 6.8
 		case r <= 0x7F:
 			textW += 6.8
 		default:
@@ -797,5 +803,8 @@ func renderArcExpandingButtonItem(
 	})
 	if item.AnchorRef != nil {
 		*item.AnchorRef = el
+	}
+	if item.PopoverOpen != nil && item.PopoverFn != nil {
+		myui.Popover(el, item.PopoverOpen, item.PopoverFn)
 	}
 }

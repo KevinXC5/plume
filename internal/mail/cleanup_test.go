@@ -5,10 +5,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/KevinXC5/plume/internal/applog"
+	"github.com/KevinXC5/plume/internal/store"
 )
 
 func TestEstimateMessageBytes(t *testing.T) {
@@ -493,6 +495,173 @@ func assertCandidateIDs(t *testing.T, label string, summary CleanupSummary, want
 	for i, want := range wantIDs {
 		if got := summary.Candidates[i].Message.ID; got != want {
 			t.Fatalf("%s 第 %d 项不符: got %q, want %q", label, i, got, want)
+		}
+	}
+}
+
+type batchStubProvider struct {
+	incrementalStubProvider
+	mu            sync.Mutex
+	permBatchCall int
+	permBatchIDs  []string
+	trashBatchCnt int
+	trashBatchIDs []string
+	clearCalls    []struct {
+		folder    string
+		permanent bool
+	}
+	clearResult int
+}
+
+func (p *batchStubProvider) PermanentDeleteBatch(_ context.Context, remoteIDs []string, onChunkDone func([]string)) error {
+	p.mu.Lock()
+	p.permBatchCall++
+	p.permBatchIDs = append(p.permBatchIDs, remoteIDs...)
+	p.mu.Unlock()
+	if onChunkDone != nil {
+		onChunkDone(remoteIDs)
+	}
+	return nil
+}
+
+func (p *batchStubProvider) TrashBatch(_ context.Context, remoteIDs []string, onChunkDone func([]string)) error {
+	p.mu.Lock()
+	p.trashBatchCnt++
+	p.trashBatchIDs = append(p.trashBatchIDs, remoteIDs...)
+	p.mu.Unlock()
+	if onChunkDone != nil {
+		onChunkDone(remoteIDs)
+	}
+	return nil
+}
+
+func (p *batchStubProvider) ClearFolderAll(_ context.Context, folderID string, permanent bool) (int, error) {
+	p.mu.Lock()
+	p.clearCalls = append(p.clearCalls, struct {
+		folder    string
+		permanent bool
+	}{folder: folderID, permanent: permanent})
+	res := p.clearResult
+	p.mu.Unlock()
+	return res, nil
+}
+
+// TestBatchDeleteAndClearFolderAllMessages 验证：
+// 1. groupRemoteIDsByBox 按文件夹聚合且去重；
+// 2. PermanentDeleteMessagesBatch / TrashMessagesBatch 走单次批量通道而非逐封串行，且多账号并发正确落盘；
+// 3. ClearFolderAllMessages 严禁清空收件箱，对非收件箱目录支持移至废纸篓与彻底清空并清零计数与分页游标。
+func TestBatchDeleteAndClearFolderAllMessages(t *testing.T) {
+	// 1. 分组去重校验
+	order, byBox, err := groupRemoteIDsByBox([]string{"INBOX\x001", "JIRA\x008", "INBOX\x002", "INBOX\x001", "JIRA\x009"})
+	if err != nil {
+		t.Fatalf("groupRemoteIDsByBox unexpected err: %v", err)
+	}
+	if len(order) != 2 || order[0] != "INBOX" || order[1] != "JIRA" || len(byBox["INBOX"]) != 2 || len(byBox["JIRA"]) != 2 {
+		t.Fatalf("groupRemoteIDsByBox 分组异常: order=%v byBox=%+v", order, byBox)
+	}
+
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New failed: %v", err)
+	}
+	eng, err := NewEngine(st)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	defer eng.Close()
+
+	acctA := AccountConfig{ID: "acct-a", Email: "a@example.com", Provider: ProviderIMAP}
+	acctB := AccountConfig{ID: "acct-b", Email: "b@example.com", Provider: Provider163}
+	provA := &batchStubProvider{clearResult: 120}
+	provB := &batchStubProvider{clearResult: 30}
+	now := time.Now()
+
+	eng.mu.Lock()
+	eng.accounts = []AccountConfig{acctA, acctB}
+	eng.providers[acctA.ID] = provA
+	eng.providers[acctB.ID] = provB
+	eng.folders[acctA.ID] = []Folder{
+		{ID: "INBOX", AccountID: acctA.ID, Name: "收件箱", Role: RoleInbox, Total: 5, Unread: 1},
+		{ID: "宣传邮件", AccountID: acctA.ID, Name: "宣传邮件", Role: RoleCustom, Total: 120, Unread: 3},
+		{ID: "已删除", AccountID: acctA.ID, Name: "已删除", Role: RoleTrash, Total: 2},
+	}
+	eng.folders[acctB.ID] = []Folder{
+		{ID: "INBOX", AccountID: acctB.ID, Name: "收件箱", Role: RoleInbox},
+		{ID: "Trash", AccountID: acctB.ID, Name: "已删除", Role: RoleTrash},
+	}
+	eng.messages[acctA.ID] = []Message{
+		{ID: "a:1", AccountID: acctA.ID, RemoteID: "INBOX\x001", MessageID: "<a1@ex>", FolderRole: RoleInbox, FolderIDs: []string{"INBOX"}, Date: now},
+		{ID: "a:2", AccountID: acctA.ID, RemoteID: "INBOX\x002", MessageID: "<a2@ex>", FolderRole: RoleInbox, FolderIDs: []string{"INBOX"}, Date: now},
+		{ID: "a:p1", AccountID: acctA.ID, RemoteID: "宣传邮件\x0010", MessageID: "<ap1@ex>", FolderRole: RoleCustom, FolderIDs: []string{"宣传邮件"}, Date: now},
+		{ID: "a:p2", AccountID: acctA.ID, RemoteID: "宣传邮件\x0011", MessageID: "<ap2@ex>", FolderRole: RoleCustom, FolderIDs: []string{"宣传邮件"}, Date: now},
+		{ID: "a:t1", AccountID: acctA.ID, RemoteID: "已删除\x0099", MessageID: "<at1@ex>", Deleted: true, FolderRole: RoleTrash, FolderIDs: []string{"已删除"}, Date: now},
+	}
+	eng.messages[acctB.ID] = []Message{
+		{ID: "b:1", AccountID: acctB.ID, RemoteID: "Trash\x005", Deleted: true, FolderRole: RoleTrash, FolderIDs: []string{"Trash"}, Date: now},
+		{ID: "b:2", AccountID: acctB.ID, RemoteID: "Trash\x006", Deleted: true, FolderRole: RoleTrash, FolderIDs: []string{"Trash"}, Date: now},
+	}
+	eng.folderPages[acctA.ID+"\x00宣传邮件"] = FolderPageState{TotalMessages: 120, OldestSeq: 70, HasMore: true}
+	eng.mu.Unlock()
+	if eng.db != nil {
+		_ = eng.db.UpsertMessages(eng.AllMessages())
+	}
+
+	// 2. 多账号并发批量彻底删除（3 封跨越 2 账号 -> 每个账号各仅调 1 次批量方法）
+	var lastProg int
+	done, fail := eng.PermanentDeleteMessagesBatch(context.Background(), []Message{
+		{ID: "a:t1", AccountID: acctA.ID, RemoteID: "已删除\x0099"},
+		{ID: "b:1", AccountID: acctB.ID, RemoteID: "Trash\x005"},
+		{ID: "b:2", AccountID: acctB.ID, RemoteID: "Trash\x006"},
+	}, func(cur int) {
+		lastProg = cur
+	})
+	if done != 3 || fail != 0 || lastProg != 3 {
+		t.Fatalf("批量彻底删除统计异常: done=%d fail=%d prog=%d", done, fail, lastProg)
+	}
+	if provA.permBatchCall != 1 || provB.permBatchCall != 1 {
+		t.Fatalf("每账号应只调用 1 次批量彻底删除，实际 provA=%d provB=%d", provA.permBatchCall, provB.permBatchCall)
+	}
+
+	// 3. 批量移至废纸篓（单次批量调用并登记 pendingMove）
+	done, fail, touched := eng.TrashMessagesBatch(context.Background(), []Message{
+		{ID: "a:1", AccountID: acctA.ID, RemoteID: "INBOX\x001", MessageID: "<a1@ex>", FolderIDs: []string{"INBOX"}},
+		{ID: "a:2", AccountID: acctA.ID, RemoteID: "INBOX\x002", MessageID: "<a2@ex>", FolderIDs: []string{"INBOX"}},
+	}, nil)
+	if done != 2 || fail != 0 || len(touched) != 1 || provA.trashBatchCnt != 1 {
+		t.Fatalf("批量移至废纸篓异常: done=%d fail=%d touched=%v calls=%d", done, fail, touched, provA.trashBatchCnt)
+	}
+	if !eng.HasPendingMoveInFolder(acctA.ID, "已删除") {
+		t.Fatal("批量移至废纸篓后应登记废纸篓目录 pendingMove 保护")
+	}
+
+	// 4. ClearFolderAllMessages 严禁清空收件箱
+	if _, err := eng.ClearFolderAllMessages(context.Background(), acctA.ID, "INBOX", false); err == nil {
+		t.Fatal("ClearFolderAllMessages 必须拒绝清空 INBOX")
+	}
+
+	// 5. 清空自定义目录「宣传邮件」全部移至废纸篓
+	n, err := eng.ClearFolderAllMessages(context.Background(), acctA.ID, "宣传邮件", false)
+	if err != nil || n != 120 {
+		t.Fatalf("清空「宣传邮件」至废纸篓失败: n=%d err=%v", n, err)
+	}
+	if ps := eng.FolderPage(acctA.ID, "宣传邮件"); ps.TotalMessages != 0 || ps.HasMore {
+		t.Fatalf("清空目录后分页状态应清零，实际=%+v", ps)
+	}
+	for _, m := range eng.AllMessages() {
+		if m.ID == "a:p1" || m.ID == "a:p2" {
+			if !m.Deleted || m.FolderRole != RoleTrash {
+				t.Fatalf("移至废纸篓后邮件 %s 应处于废纸篓状态，实际=%+v", m.ID, m)
+			}
+		}
+	}
+
+	// 6. 彻底清空「已删除」废纸篓
+	if _, err := eng.ClearFolderAllMessages(context.Background(), acctA.ID, "已删除", true); err != nil {
+		t.Fatalf("彻底清空废纸篓失败: %v", err)
+	}
+	for _, m := range eng.AllMessages() {
+		if m.AccountID == acctA.ID && m.FolderRole == RoleTrash {
+			t.Fatalf("彻底清空废纸篓后不应残留废纸篓邮件: %+v", m)
 		}
 	}
 }

@@ -591,6 +591,7 @@ func Run(opts RunOptions) error {
 
 	mygo.App.OnBeforeQuit(func(_ *mygo.QuitEvent) {
 		quitting.Store(true)
+		model.cancelAutoRestart(false)
 		if model.win != nil && !model.win.IsDestroyed() && !model.win.IsMinimized() && !model.win.IsFullScreen() {
 			b := model.win.Bounds()
 			model.RecordWindowBounds(b.X, b.Y, b.Width, b.Height, model.win.IsMaximized())

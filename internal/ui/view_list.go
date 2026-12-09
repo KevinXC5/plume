@@ -135,9 +135,173 @@ func renderEmailListPane(m *MailModel) {
 					})
 				})
 
-				myui.Row().Style(s.Align(s.Center), s.NoShrink(true)).Children(func() {
+				myui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
+					// 独立同源可展开胶囊「同步全部」按钮（紧贴操作胶囊组左侧，高 30px 完全齐平）：
+					// 静置为紧凑圆形图标，悬停展宽「同步全部」；全量同步进行中自动展宽显示实时进度（悬停可点停），完成后短暂绿色勾选确认。
+					syncAllHovered := myui.NewSignal(false)
+					syncAllRunning := m.activeFolderFullSyncing
+					syncAllConfirm := myui.NewMemo(func() bool {
+						return !syncAllRunning.Get() && m.listToolbarConfirmID.Get() == "sync-all"
+					})
+					syncAllStopHover := myui.NewMemo(func() bool {
+						return syncAllRunning.Get() && syncAllHovered.Get()
+					})
+					syncAllShowSpinner := myui.NewMemo(func() bool {
+						return syncAllRunning.Get() && !syncAllHovered.Get()
+					})
+					syncAllShowIcon := myui.NewMemo(func() bool {
+						return !syncAllShowSpinner.Get()
+					})
+					syncAllExpanded := myui.NewMemo(func() bool {
+						return syncAllRunning.Get() || syncAllConfirm.Get() || syncAllHovered.Get()
+					})
+					syncAllLabel := myui.NewMemo(func() string {
+						if syncAllConfirm.Get() {
+							return "已同步全部"
+						}
+						if syncAllStopHover.Get() {
+							return "停止同步"
+						}
+						if syncAllRunning.Get() {
+							synced := m.fullSyncSynced.Get()
+							total := m.fullSyncTotal.Get()
+							if total > 0 {
+								return strconv.Itoa(synced) + "/" + strconv.Itoa(total)
+							}
+							if synced > 0 {
+								return "已同步 " + strconv.Itoa(synced)
+							}
+							return "同步中…"
+						}
+						return "同步全部"
+					})
+
+					myui.Row().Label("同步全部").Tooltip("同步当前文件夹所有邮件").Style(
+						s.Height(30),
+						s.Width(func() s.Length {
+							if syncAllExpanded.Get() {
+								return s.Px(estimateExpandedPillWidthWithPad(syncAllLabel.Get(), 7))
+							}
+							return s.Px(30)
+						}),
+						s.Padding(0, 7),
+						s.Radius(999),
+						s.Align(s.Center),
+						s.Justify(s.Start),
+						s.Overflow(s.Clip),
+						s.NoShrink(true),
+						s.Cursor(s.CursorPointer),
+						s.Background(func() s.Color {
+							if syncAllConfirm.Get() {
+								return colArcSuccessBg
+							}
+							if syncAllStopHover.Get() {
+								return colDangerSoft
+							}
+							if syncAllExpanded.Get() {
+								return colExpandPillBg
+							}
+							return colSecBtnBg
+						}),
+						s.BorderWidth(1),
+						s.BorderColor(func() s.Color {
+							if syncAllConfirm.Get() {
+								return colArcSuccessBorder
+							}
+							if syncAllStopHover.Get() {
+								return colArcErrorBorder
+							}
+							if syncAllExpanded.Get() {
+								return colExpandPillBorder
+							}
+							return colBorder
+						}),
+						s.Shadow(func() s.BoxShadow {
+							if syncAllConfirm.Get() {
+								return s.BoxShadow{}
+							}
+							if syncAllExpanded.Get() {
+								return s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colSecBtnShadow}
+							}
+							return s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}
+						}),
+						s.Pressed(s.Scale(0.93)),
+						myui.Animate(trExpandBtn),
+					).OnHover(func(in bool) {
+						syncAllHovered.Set(in)
+					}).OnClick(func() {
+						m.SyncAllCurrentFolder()
+					}).Children(func() {
+						myui.Row().Style(s.Width(14), s.Height(14), centerBoth, s.NoShrink(true)).Children(func() {
+							// 仅全量同步运行期间挂载 Spinner，结束或悬停切换停止图标时立即卸载，严守静置零 CPU 红线
+							myui.Show(syncAllShowSpinner, func() {
+								myui.Spinner().Style(s.FontSize(11.5), s.TextColor(colAccentIndigo))
+							})
+							myui.Show(syncAllShowIcon, func() {
+								myui.Icon(func() *myui.SVG {
+									if syncAllConfirm.Get() {
+										return icoCheck
+									}
+									if syncAllStopHover.Get() {
+										return icoClose
+									}
+									return icoCloudDownload
+								}).Style(
+									s.Width(14),
+									s.Height(14),
+									s.TextColor(func() s.Color {
+										if syncAllConfirm.Get() {
+											return colArcSuccessIcon
+										}
+										if syncAllStopHover.Get() {
+											return colAccentRed
+										}
+										if syncAllHovered.Get() {
+											return colTextPrimary
+										}
+										return colTextSecondary
+									}),
+								)
+							})
+						})
+						myui.Box().Style(
+							s.Padding(0, 0, 0, 5),
+							s.NoShrink(true),
+							s.Opacity(func() float32 {
+								if syncAllExpanded.Get() {
+									return 1
+								}
+								return 0
+							}),
+							s.X(func() float32 {
+								if syncAllExpanded.Get() {
+									return 0
+								}
+								return -3
+							}),
+							myui.Animate(trMorphBtn),
+						).Children(func() {
+							myui.Text(syncAllLabel.Get).Style(
+								s.FontSize(11.5),
+								s.FontWeight(s.Medium),
+								s.FontFeatures("tnum"),
+								s.NoWrap(true),
+								s.NoShrink(true),
+								s.TextColor(func() s.Color {
+									if syncAllConfirm.Get() {
+										return colArcSuccessFg
+									}
+									if syncAllStopHover.Get() {
+										return colAccentRed
+									}
+									return colTextPrimary
+								}),
+							)
+						})
+					})
+
 					var filterBtn myui.Element
-					// 同源可展开胶囊组：悬停平滑展宽渐显文案，提供多选开关、全部已读与筛选入口
+					// 同源可展开胶囊组：悬停平滑展宽渐显文案，提供多选开关、全部已读、清空非收件箱目录与筛选入口
 					renderArcExpandingButtonGroup(m.listToolbarHoveredID, m.listToolbarConfirmID, []ArcExpandingAction{
 						{
 							ID:    "multi-select",
@@ -175,6 +339,155 @@ func renderEmailListPane(m *MailModel) {
 							ConfirmLabel: "已标已读",
 							OnClick: func() {
 								m.MarkAllCurrentRead()
+							},
+						},
+						{
+							ID:    "clear-folder",
+							Icon:  icoTrash,
+							Label: "清空",
+							LabelFn: func() string {
+								if m.clearFolderBusy.Get() {
+									return "清空中…"
+								}
+								return "清空"
+							},
+							ConfirmLabel:         "已清空",
+							Tooltip:              "删除当前文件夹所有邮件",
+							Danger:               true,
+							VisibleFn:            m.canClearCurrentFolder.Get,
+							DisabledFn:           m.clearFolderBusy.Get,
+							ActiveFn:             m.clearFolderMenuOpen.Get,
+							KeepExpandedOnActive: true,
+							PopoverOpen:          m.clearFolderMenuOpen,
+							PopoverFn: func(panel myui.Element) {
+								styleArcPopover(panel, 208)
+								isTrashFolder := m.currentFolderIsTrash
+								notTrashFolder := myui.NewMemo(func() bool { return !isTrashFolder.Get() })
+								confirmTrash := myui.NewMemo(func() bool { return m.clearFolderConfirmMode.Get() == "trash" })
+								confirmPerm := myui.NewMemo(func() bool { return m.clearFolderConfirmMode.Get() == "permanent" })
+
+								myui.Row().Style(s.Width(s.Fill), s.Padding(4, 9, 6, 9), s.Align(s.Center)).Children(func() {
+									myui.Text(func() string {
+										if isTrashFolder.Get() {
+											return "清空当前废纸篓"
+										}
+										return "删除当前文件夹全部邮件"
+									}).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(colTextMuted), s.NoWrap(true))
+								})
+
+								// 非废纸篓：支持「全部移至废纸篓」
+								myui.Show(notTrashFolder, func() {
+									myui.Row().Style(
+										s.Width(s.Fill),
+										s.Height(30),
+										s.Padding(0, 9),
+										s.Radius(7),
+										s.Align(s.Center),
+										s.Gap(8),
+										s.Cursor(s.CursorPointer),
+										s.Background(func() s.Color {
+											if confirmTrash.Get() {
+												return colAccentSoft
+											}
+											return s.Transparent
+										}),
+										s.Hover(s.Background(colNavHover)),
+										s.Pressed(s.Scale(0.98)),
+										myui.Animate(trTactile),
+									).OnClick(func() {
+										if m.clearFolderConfirmMode.Peek() != "trash" {
+											m.clearFolderConfirmMode.Set("trash")
+											return
+										}
+										m.ClearCurrentFolderAll(false)
+									}).Children(func() {
+										myui.Icon(icoTrash).Style(
+											s.Width(13), s.Height(13), s.NoShrink(true),
+											s.TextColor(func() s.Color {
+												if confirmTrash.Get() {
+													return colAccentBlue
+												}
+												return colTextSecondary
+											}),
+										)
+										myui.Text(func() string {
+											if confirmTrash.Get() {
+												return "确认全部移至废纸篓"
+											}
+											return "全部移至废纸篓"
+										}).Style(
+											s.FontSize(12.5),
+											s.FontWeight(func() s.Weight {
+												if confirmTrash.Get() {
+													return s.Semibold
+												}
+												return s.Medium
+											}),
+											s.TextColor(func() s.Color {
+												if confirmTrash.Get() {
+													return colAccentBlue
+												}
+												return colTextPrimary
+											}),
+											s.NoWrap(true),
+										)
+									})
+								})
+
+								// 全部彻底删除 / 彻底清空废纸篓（二次确认防误触）
+								myui.Row().Style(
+									s.Width(s.Fill),
+									s.Height(30),
+									s.Padding(0, 9),
+									s.Radius(7),
+									s.Align(s.Center),
+									s.Gap(8),
+									s.Cursor(s.CursorPointer),
+									s.Background(func() s.Color {
+										if confirmPerm.Get() {
+											return colDangerSoft
+										}
+										return s.Transparent
+									}),
+									s.Hover(s.Background(colDangerSoft)),
+									s.Pressed(s.Scale(0.98)),
+									myui.Animate(trTactile),
+								).OnClick(func() {
+									if m.clearFolderConfirmMode.Peek() != "permanent" {
+										m.clearFolderConfirmMode.Set("permanent")
+										return
+									}
+									m.ClearCurrentFolderAll(true)
+								}).Children(func() {
+									myui.Icon(icoTrash).Style(s.Width(13), s.Height(13), s.NoShrink(true), s.TextColor(colAccentRed))
+									myui.Text(func() string {
+										if isTrashFolder.Get() {
+											if confirmPerm.Get() {
+												return "确认彻底清空废纸篓"
+											}
+											return "彻底清空废纸篓"
+										}
+										if confirmPerm.Get() {
+											return "确认全部彻底删除"
+										}
+										return "全部彻底删除"
+									}).Style(
+										s.FontSize(12.5),
+										s.FontWeight(func() s.Weight {
+											if confirmPerm.Get() {
+												return s.Semibold
+											}
+											return s.Medium
+										}),
+										s.TextColor(colAccentRed),
+										s.NoWrap(true),
+									)
+								})
+							},
+							OnClick: func() {
+								next := !m.clearFolderMenuOpen.Peek()
+								m.clearFolderConfirmMode.Set("")
+								m.clearFolderMenuOpen.Set(next)
 							},
 						},
 						{
@@ -515,7 +828,8 @@ func renderEmailListPane(m *MailModel) {
 				y := m.listScroll.Y()
 				hasMore := m.folderHasMore.Get()
 				loading := m.folderLoadingMore.Get()
-				if hasMore && !loading && maxY > 60 && y >= maxY-140 {
+				fullSyncing := m.activeFolderFullSyncing.Get()
+				if hasMore && !loading && !fullSyncing && maxY > 60 && y >= maxY-140 {
 					go m.dispatch(func() {
 						m.LoadMoreCurrentFolder()
 					})
@@ -605,7 +919,7 @@ func renderEmailListPane(m *MailModel) {
 					// 1) 云端明确还有更早邮件或正在加载时立即显示；
 					// 2) 在具体账号子文件夹中若尚未拉满或未建立分页游标（如刚重启/少量邮件未铺满一屏滚不动），同样提供一键加载入口。
 					showLoadMore := myui.NewMemo(func() bool {
-						if isEmpty.Get() || m.isDemoMode.Get() {
+						if isEmpty.Get() || m.isDemoMode.Get() || m.activeFolderFullSyncing.Get() {
 							return false
 						}
 						if m.folderHasMore.Get() || m.folderLoadingMore.Get() {

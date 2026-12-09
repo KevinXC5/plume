@@ -152,6 +152,9 @@ func TestUpdatePolicyAndMultiVersionNotes(t *testing.T) {
 	if normalizeUpdatePolicy("") != UpdatePolicyAutoDownload {
 		t.Fatal("空策略应回退为默认自动下载")
 	}
+	if normalizeUpdatePolicy("auto_restart") != UpdatePolicyAutoRestart {
+		t.Fatal("auto_restart 策略识别失败")
+	}
 	if normalizeUpdatePolicy("check_only") != UpdatePolicyCheckOnly {
 		t.Fatal("check_only 策略识别失败")
 	}
@@ -1889,4 +1892,207 @@ func TestInlineImageProtocolHandler(t *testing.T) {
 	if recPost.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("POST 请求应返回 405，实际=%d", recPost.Code)
 	}
+}
+
+func TestAutoRestartUpdatePolicyFlow(t *testing.T) {
+	m := NewMailModel(nil, true)
+	m.autoRestartDelay = 40 * time.Millisecond
+
+	restarted := make(chan struct{}, 4)
+	upMgr := &UpdateManager{
+		installed:        true,
+		installedVersion: "0.2.0",
+		restartFn: func() {
+			restarted <- struct{}{}
+		},
+	}
+	m.bindUpdater(upMgr)
+
+	tt := myui.NewTester(BuildAppView(m), 1440, 900)
+	tt.Advance(200 * time.Millisecond)
+
+	// 1. 打开设置 → 关于，确认展示「自动更新并重启」策略选项
+	m.OpenSettingsTab("about")
+	tt.Advance(150 * time.Millisecond)
+	if !tt.HasExactText("自动更新并重启") {
+		t.Fatal("关于页更新策略列表应展示「自动更新并重启」选项")
+	}
+
+	// 2. 正在撰写邮件时切到「自动更新并重启」且有就绪版本，必须自动延后，绝不打断写信
+	m.settingsOpen.Set(false)
+	m.composeOpen.Set(true)
+	tt.Advance(100 * time.Millisecond)
+
+	m.SetUpdatePolicy(UpdatePolicyAutoRestart)
+	upMgr.readyFn(UpdateStatus{
+		Enabled:          true,
+		Available:        "0.2.0",
+		Installed:        true,
+		InstalledVersion: "0.2.0",
+	})
+	tt.Advance(100 * time.Millisecond)
+	if got := m.updateAutoRestartState.Peek(); got != autoRestartStateDeferred {
+		t.Fatalf("撰写邮件期间自动重启应处于 deferred 延后态，实际=%q", got)
+	}
+	select {
+	case <-restarted:
+		t.Fatal("撰写邮件期间不得触发自动重启")
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// 关闭撰写窗口后自动恢复安排并在缓冲结束后执行重启
+	m.composeOpen.Set(false)
+	tt.Advance(100 * time.Millisecond)
+	if got := m.updateAutoRestartState.Peek(); got != autoRestartStateScheduled {
+		t.Fatalf("关闭撰写窗口后应恢复 scheduled 自动重启态，实际=%q", got)
+	}
+	select {
+	case <-restarted:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("关闭撰写窗口后应在缓冲期结束后触发自动重启")
+	}
+
+	// 3. 倒计时期间点击「稍后」应跳过当前版本，不再重复自动重启；直到出现更新版本才再次触发
+	upMgr.mu.Lock()
+	upMgr.installedVersion = "0.2.1"
+	upMgr.mu.Unlock()
+	upMgr.readyFn(UpdateStatus{
+		Enabled:          true,
+		Available:        "0.2.1",
+		Installed:        true,
+		InstalledVersion: "0.2.1",
+	})
+	tt.Advance(20 * time.Millisecond)
+	if got := m.updateAutoRestartState.Peek(); got != autoRestartStateScheduled {
+		t.Fatalf("0.2.1 就绪后应进入 scheduled 态，实际=%q", got)
+	}
+	m.deferAutoRestartForCurrentUpdate()
+	tt.Advance(20 * time.Millisecond)
+	if got := m.updateAutoRestartState.Peek(); got != autoRestartStateNone {
+		t.Fatalf("点击稍后后应清空自动重启态，实际=%q", got)
+	}
+	// 再次收到同一版本 ready 通知不应再次打扰
+	upMgr.readyFn(UpdateStatus{
+		Enabled:          true,
+		Available:        "0.2.1",
+		Installed:        true,
+		InstalledVersion: "0.2.1",
+	})
+	select {
+	case <-restarted:
+		t.Fatal("用户对 0.2.1 选择稍后后不应再次自动重启")
+	case <-time.After(90 * time.Millisecond):
+	}
+
+	// 新版本 0.2.2 到来时应重新自动重启
+	upMgr.mu.Lock()
+	upMgr.installedVersion = "0.2.2"
+	upMgr.mu.Unlock()
+	upMgr.readyFn(UpdateStatus{
+		Enabled:          true,
+		Available:        "0.2.2",
+		Installed:        true,
+		InstalledVersion: "0.2.2",
+	})
+	select {
+	case <-restarted:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("更新的 0.2.2 版本就绪后应自动触发重启")
+	}
+
+	// 4. 倒计时期间切走策略（改为 auto_download）必须立即取消待执行的自动重启
+	upMgr.mu.Lock()
+	upMgr.installedVersion = "0.2.3"
+	upMgr.mu.Unlock()
+	upMgr.readyFn(UpdateStatus{
+		Enabled:          true,
+		Available:        "0.2.3",
+		Installed:        true,
+		InstalledVersion: "0.2.3",
+	})
+	m.SetUpdatePolicy(UpdatePolicyAutoDownload)
+	tt.Advance(20 * time.Millisecond)
+	if got := m.updateAutoRestartState.Peek(); got != autoRestartStateNone {
+		t.Fatalf("切离自动重启策略后应取消自动重启，实际=%q", got)
+	}
+	select {
+	case <-restarted:
+		t.Fatal("切离自动重启策略后不得再触发自动重启")
+	case <-time.After(90 * time.Millisecond):
+	}
+
+	assertZeroSignalViolations(t, tt)
+}
+
+func TestClearCurrentFolderDoubleConfirmFlow(t *testing.T) {
+	m := NewMailModel(nil, true)
+	tt := myui.NewTester(BuildAppView(m), 1440, 900)
+	tt.Advance(200 * time.Millisecond)
+
+	// 1. 收件箱严禁展示一键清空入口
+	m.SelectQuickView(ViewAllInbox)
+	tt.Advance(150 * time.Millisecond)
+	if m.canClearCurrentFolder.Peek() {
+		t.Fatal("收件箱不得允许一键清空")
+	}
+
+	// 2. 切到已归档目录，验证二次确认「全部移至废纸篓」
+	msgs := append([]mail.Message(nil), m.messages.Peek()...)
+	if len(msgs) < 2 {
+		t.Fatalf("演示模式邮件数不足，实际=%d", len(msgs))
+	}
+	msgs[0].Archived = true
+	msgs[0].Deleted = false
+	msgs[1].Archived = true
+	msgs[1].Deleted = false
+	m.messages.Set(msgs)
+	m.SelectQuickView(ViewArchive)
+	tt.Advance(200 * time.Millisecond)
+	if len(m.filteredMessages.Peek()) < 2 {
+		t.Fatalf("已归档目录应至少有 2 封邮件，实际=%d", len(m.filteredMessages.Peek()))
+	}
+	if err := tt.Click("清空"); err != nil {
+		t.Fatalf("点击「清空」失败: %v", err)
+	}
+	tt.Advance(150 * time.Millisecond)
+	if err := tt.Click("全部移至废纸篓"); err != nil {
+		t.Fatalf("第一次点击「全部移至废纸篓」失败: %v", err)
+	}
+	tt.Advance(150 * time.Millisecond)
+	if len(m.filteredMessages.Peek()) == 0 {
+		t.Fatal("未二次确认前不应删除任何邮件")
+	}
+	if err := tt.Click("确认全部移至废纸篓"); err != nil {
+		t.Fatalf("第二次确认移至废纸篓失败: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if len(m.filteredMessages.Peek()) != 0 {
+		t.Fatalf("移至废纸篓后已归档列表应为空，实际剩余=%d", len(m.filteredMessages.Peek()))
+	}
+
+	// 3. 切到废纸篓，验证二次确认「彻底清空废纸篓」
+	m.SelectQuickView(ViewTrash)
+	tt.Advance(200 * time.Millisecond)
+	if len(m.filteredMessages.Peek()) == 0 {
+		t.Fatal("废纸篓应包含刚移入的邮件")
+	}
+	if err := tt.Click("清空"); err != nil {
+		t.Fatalf("废纸篓点击「清空」失败: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if tt.HasExactText("全部移至废纸篓") || !tt.HasExactText("彻底清空废纸篓") {
+		t.Fatal("废纸篓清空菜单应仅展示「彻底清空废纸篓」")
+	}
+	if err := tt.Click("彻底清空废纸篓"); err != nil {
+		t.Fatalf("第一次点击「彻底清空废纸篓」失败: %v", err)
+	}
+	tt.Advance(150 * time.Millisecond)
+	if err := tt.Click("确认彻底清空废纸篓"); err != nil {
+		t.Fatalf("第二次确认彻底清空废纸篓失败: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if len(m.filteredMessages.Peek()) != 0 {
+		t.Fatalf("彻底清空废纸篓后列表应为空，实际=%d", len(m.filteredMessages.Peek()))
+	}
+	assertZeroSignalViolations(t, tt)
 }

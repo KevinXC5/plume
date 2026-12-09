@@ -230,6 +230,12 @@ func renderUpdateFloatingCard(m *MailModel) {
 						})
 
 					case updateBannerReady:
+						autoRestartScheduled := myui.NewMemo(func() bool {
+							return m.updateAutoRestartState.Get() == autoRestartStateScheduled
+						})
+						hasAutoRestartHint := myui.NewMemo(func() bool {
+							return m.updateAutoRestartState.Get() != autoRestartStateNone
+						})
 						myui.Column().Style(
 							s.Width(s.Fill),
 							s.Padding(14, 16),
@@ -253,30 +259,61 @@ func renderUpdateFloatingCard(m *MailModel) {
 								).Children(func() {
 									myui.Icon(icoCheck).Style(s.Width(14.5), s.Height(14.5), s.TextColor(colAccentGreen))
 								})
-								myui.Text(func() string {
-									return fmt.Sprintf("Plume %s 已就绪", m.readyUpdateVersion())
-								}).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
+								myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+									myui.Text(func() string {
+										return fmt.Sprintf("Plume %s 已就绪", m.readyUpdateVersion())
+									}).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
+									myui.Show(hasAutoRestartHint, func() {
+										myui.Text(func() string {
+											if m.updateAutoRestartState.Get() == autoRestartStateDeferred {
+												return "完成当前操作后自动重启"
+											}
+											return "即将自动重启以完成更新"
+										}).Style(s.FontSize(11.5), s.TextColor(colTextMuted))
+									})
+								})
 							})
 
 							myui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
-								myui.Row().Style(
-									s.Height(28), s.Padding(0, 12), s.Radius(999), centerBoth,
-									s.Cursor(s.CursorPointer),
-									s.Background(colArcSecondaryBg),
-									s.BorderWidth(1), s.BorderColor(colBorderStrong),
-									s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}),
-									s.Hover(
-										s.Background(colArcSecondaryHover),
-										s.Y(-0.5),
-										s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colSecBtnShadow}),
-									),
-									s.Pressed(s.Scale(0.94), s.Y(0.5)),
-									myui.Animate(trTactile),
-								).OnClick(func() {
-									m.settingsTab.Set("about")
-									m.settingsOpen.Set(true)
-								}).Children(func() {
-									myui.Text("查看日志").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colArcSecondaryFg))
+								myui.Show(autoRestartScheduled, func() {
+									myui.Row().Style(
+										s.Height(28), s.Padding(0, 12), s.Radius(999), centerBoth,
+										s.Cursor(s.CursorPointer),
+										s.Background(colArcSecondaryBg),
+										s.BorderWidth(1), s.BorderColor(colBorderStrong),
+										s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}),
+										s.Hover(
+											s.Background(colArcSecondaryHover),
+											s.Y(-0.5),
+											s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colSecBtnShadow}),
+										),
+										s.Pressed(s.Scale(0.94), s.Y(0.5)),
+										myui.Animate(trTactile),
+									).OnClick(func() {
+										m.deferAutoRestartForCurrentUpdate()
+									}).Children(func() {
+										myui.Text("稍后").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colArcSecondaryFg))
+									})
+								}, func() {
+									myui.Row().Style(
+										s.Height(28), s.Padding(0, 12), s.Radius(999), centerBoth,
+										s.Cursor(s.CursorPointer),
+										s.Background(colArcSecondaryBg),
+										s.BorderWidth(1), s.BorderColor(colBorderStrong),
+										s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}),
+										s.Hover(
+											s.Background(colArcSecondaryHover),
+											s.Y(-0.5),
+											s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colSecBtnShadow}),
+										),
+										s.Pressed(s.Scale(0.94), s.Y(0.5)),
+										myui.Animate(trTactile),
+									).OnClick(func() {
+										m.settingsTab.Set("about")
+										m.settingsOpen.Set(true)
+									}).Children(func() {
+										myui.Text("查看日志").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colArcSecondaryFg))
+									})
 								})
 								renderArcActionButton(ArcActionButtonSpec{
 									Variant:   ArcBtnPrimary,
@@ -326,7 +363,14 @@ func renderUpdateSettingsSection(m *MailModel) {
 		case m.updateErrSig.Get() != "":
 			return m.updateErrSig.Get()
 		case m.updateInstalledSig.Get():
-			return fmt.Sprintf("新版本 %s 已就绪，重启后生效", readyVer)
+			switch m.updateAutoRestartState.Get() {
+			case autoRestartStateScheduled:
+				return fmt.Sprintf("新版本 %s 已就绪，即将自动重启更新", readyVer)
+			case autoRestartStateDeferred:
+				return fmt.Sprintf("新版本 %s 已就绪，完成当前操作后自动重启", readyVer)
+			default:
+				return fmt.Sprintf("新版本 %s 已就绪，重启后生效", readyVer)
+			}
 		case m.updateNativeEnabledSig.Get() && m.updateAvailableSig.Get() != "":
 			return fmt.Sprintf("发现新版本 %s", m.updateAvailableSig.Get())
 		case m.updateResultSig.Get() != nil:
@@ -416,7 +460,22 @@ func renderUpdateSettingsSection(m *MailModel) {
 
 				// 右侧动作按钮组（统一 Arc 高对比单色胶囊 + 状态过渡动画）
 				myui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-					// 已就绪：重启更新
+					// 已就绪：重启更新（自动重启缓冲中额外提供「稍后」按钮）
+					autoRestartPending := myui.NewMemo(func() bool {
+						return m.updateInstalledSig.Get() && m.updateAutoRestartState.Get() == autoRestartStateScheduled
+					})
+					myui.Show(autoRestartPending, func() {
+						renderArcActionButton(ArcActionButtonSpec{
+							Variant:   ArcBtnSecondary,
+							Height:    34,
+							PaddingX:  14,
+							FontSize:  12.5,
+							IdleLabel: "稍后重启",
+							OnClick: func() {
+								m.deferAutoRestartForCurrentUpdate()
+							},
+						})
+					})
 					myui.Show(m.updateInstalledSig, func() {
 						renderArcActionButton(ArcActionButtonSpec{
 							Variant:   ArcBtnPrimary,
@@ -730,11 +789,19 @@ func renderUpdateSettingsSection(m *MailModel) {
 			).Children(func() {
 				renderUpdatePolicyOption(
 					m,
+					UpdatePolicyAutoRestart,
+					"自动更新并重启",
+					"",
+					"检测到新版本后自动下载并在就绪后重启应用，写邮件时自动延后",
+					false,
+				)
+				renderUpdatePolicyOption(
+					m,
 					UpdatePolicyAutoDownload,
 					"自动下载更新",
 					"推荐",
 					"检测到新版本后自动在后台下载，完成后提示重启更新",
-					false,
+					true,
 				)
 				renderUpdatePolicyOption(
 					m,

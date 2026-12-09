@@ -71,6 +71,16 @@ func BuildAppView(m *MailModel) func() {
 			}
 		})
 
+		// 监听撰写邮件/发信/账号配置/清空目录状态，保障自动更新重启绝不打断正在进行的操作
+		myui.Watch(func() bool {
+			return m.composeOpen.Get() || m.composeSending.Get() || m.imapBusy.Get() || m.clearFolderBusy.Get()
+		}, func(busy, prev bool) {
+			if busy == prev {
+				return
+			}
+			m.handleAutoRestartBusyChange(busy)
+		})
+
 		// HTML 邮件内容按需刷新至单例原生 WebView（仅在选中邮件、外观、远程图片策略或纯文本偏好变化时触发一次）
 		type htmlRenderKey struct {
 			id         string
