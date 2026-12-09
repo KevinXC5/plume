@@ -2118,3 +2118,81 @@ func TestClearCurrentFolderDoubleConfirmFlow(t *testing.T) {
 	}
 	assertZeroSignalViolations(t, tt)
 }
+
+// TestAllUnreadKeepsOpenedMessageUntilLeaveOrRefresh 验证在「所有未读」视图或「仅看未读」筛选下：
+// 1. 点击未读邮件打开阅读并自动标为已读后，该邮件本会话内继续保留在列表中，不会还没读完就瞬间消失；
+// 2. 切换视图再切回、手动刷新、点击全部已读或主动右键标已读后，已读邮件才自然移出未读列表；
+// 3. 全程零 MyGo 信号违规。
+func TestAllUnreadKeepsOpenedMessageUntilLeaveOrRefresh(t *testing.T) {
+	m := NewMailModel(nil, true)
+	now := time.Now()
+	m.messages.Set([]mail.Message{
+		{ID: "u1", AccountID: "demo-work", Provider: mail.ProviderDemo, Subject: "未读一", Unread: true, FolderRole: mail.RoleInbox, FolderIDs: []string{"INBOX"}, Date: now},
+		{ID: "u2", AccountID: "demo-work", Provider: mail.ProviderDemo, Subject: "未读二", Unread: true, FolderRole: mail.RoleInbox, FolderIDs: []string{"INBOX"}, Date: now.Add(-time.Minute)},
+		{ID: "u3", AccountID: "demo-work", Provider: mail.ProviderDemo, Subject: "未读三", Unread: true, FolderRole: mail.RoleInbox, FolderIDs: []string{"INBOX"}, Date: now.Add(-2 * time.Minute)},
+	})
+	m.markReadOnOpen.Set(true)
+	m.SelectQuickView(ViewAllUnread)
+
+	tt := myui.NewTester(BuildAppView(m), 1360, 820)
+	tt.SetScale(2)
+	tt.Advance(200 * time.Millisecond)
+
+	if len(m.filteredMessages.Peek()) != 3 || m.unreadCount.Peek() != 3 {
+		t.Fatalf("初始所有未读应为 3 封，实际 list=%d unread=%d", len(m.filteredMessages.Peek()), m.unreadCount.Peek())
+	}
+
+	// 1. 模拟真实鼠标点击列表中的「未读一」：应标为已读（未读角标减 1），但仍稳稳留在列表中显示
+	if err := tt.Click("未读一"); err != nil {
+		t.Fatalf("点击列表中的「未读一」失败: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if m.unreadCount.Peek() != 2 {
+		t.Fatalf("点开 u1 后未读数应变为 2，实际=%d", m.unreadCount.Peek())
+	}
+	if len(m.filteredMessages.Peek()) != 3 || !tt.HasText("未读一") {
+		t.Fatalf("点开 u1 后不应立即从「所有未读」列表消失，实际剩余=%d", len(m.filteredMessages.Peek()))
+	}
+	if cur := m.selectedMessage.Peek(); cur == nil || cur.ID != "u1" {
+		t.Fatalf("阅读区应稳定停留在 u1，实际=%+v", cur)
+	}
+
+	// 2. 继续模拟真实鼠标点击「未读二」：u1 与 u2 均保留在当前列表中，列表不跳动
+	if err := tt.Click("未读二"); err != nil {
+		t.Fatalf("点击列表中的「未读二」失败: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if m.unreadCount.Peek() != 1 || len(m.filteredMessages.Peek()) != 3 || !tt.HasText("未读一") || !tt.HasText("未读二") {
+		t.Fatalf("连续阅读 u2 后未读数应为 1、列表仍保持 3 封，实际 unread=%d list=%d", m.unreadCount.Peek(), len(m.filteredMessages.Peek()))
+	}
+
+	// 3. 点击切到「所有收件箱」再点回「所有未读」：已读完的 u1、u2 自然移出，只剩真正未读的 u3
+	if err := tt.Click("所有收件箱"); err != nil {
+		t.Fatalf("点击「所有收件箱」失败: %v", err)
+	}
+	tt.Advance(150 * time.Millisecond)
+	if err := tt.Click("所有未读"); err != nil {
+		t.Fatalf("切回「所有未读」失败: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	list := m.filteredMessages.Peek()
+	if len(list) != 1 || list[0].ID != "u3" {
+		t.Fatalf("切走再切回「所有未读」后应只剩 u3，实际=%+v", list)
+	}
+
+	// 4. 在「所有收件箱」开启「仅看未读邮件」筛选点开 u3，同样保留在列表中；主动右键标已读则立即移出
+	m.SelectQuickView(ViewAllInbox)
+	m.filterOnlyUnread.Set(true)
+	tt.Advance(150 * time.Millisecond)
+	m.SelectMessage("u3")
+	tt.Advance(200 * time.Millisecond)
+	if len(m.filteredMessages.Peek()) != 1 || m.filteredMessages.Peek()[0].ID != "u3" {
+		t.Fatalf("「仅看未读」筛选下点开 u3 不应瞬间消失，实际=%+v", m.filteredMessages.Peek())
+	}
+	m.SetMessagesRead([]mail.Message{m.filteredMessages.Peek()[0]}, true)
+	tt.Advance(150 * time.Millisecond)
+	if len(m.filteredMessages.Peek()) != 0 {
+		t.Fatalf("主动执行标为已读后应立即移出未读列表，实际剩余=%d", len(m.filteredMessages.Peek()))
+	}
+	assertZeroSignalViolations(t, tt)
+}

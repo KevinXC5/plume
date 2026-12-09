@@ -524,6 +524,7 @@ func renderEmailListPane(m *MailModel) {
 					myui.Popover(filterBtn, m.filterMenuOpen, func(panel myui.Element) {
 						styleArcPopover(panel, 176)
 						renderCheckPopoverItem("仅看未读邮件", m.filterOnlyUnread.Get, func() {
+							m.clearUnreadSticky()
 							m.filterOnlyUnread.Set(!m.filterOnlyUnread.Peek())
 							m.ensureSelectionVisible()
 						})
@@ -539,6 +540,7 @@ func renderEmailListPane(m *MailModel) {
 							myui.Column().Style(s.Width(s.Fill)).Children(func() {
 								myui.Box().Style(s.Width(s.Fill), s.Height(1), s.Margin(4, 0), s.Background(colBorderSubtle))
 								renderPopoverItem(icoClose, "清除所有筛选", "", func() {
+									m.clearUnreadSticky()
 									m.filterOnlyUnread.Set(false)
 									m.filterOnlyAttach.Set(false)
 									m.filterOnlyStar.Set(false)

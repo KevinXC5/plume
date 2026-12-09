@@ -96,7 +96,8 @@ type MailModel struct {
 	filterOnlyUnread *myui.Signal[bool]
 	filterOnlyAttach *myui.Signal[bool]
 	filterOnlyStar   *myui.Signal[bool]
-	sortMode         *myui.Signal[string] // "newest" | "oldest" | "unread"
+	unreadStickyIDs  *myui.Signal[map[string]bool] // 「所有未读」或「仅看未读」会话内点开标已读的邮件滞留保护，避免刚点开就消失
+	sortMode         *myui.Signal[string]          // "newest" | "oldest" | "unread"
 
 	// 同步状态（有界事件触发，无任何轮询空转）
 	syncing             *myui.Signal[bool]
@@ -633,6 +634,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		filterOnlyUnread:       myui.NewSignal(false),
 		filterOnlyAttach:       myui.NewSignal(false),
 		filterOnlyStar:         myui.NewSignal(false),
+		unreadStickyIDs:        myui.NewSignalFunc(map[string]bool{}, nil),
 		sortMode:               myui.NewSignal("newest"),
 		syncing:                myui.NewSignal(false),
 		syncStatus:             myui.NewSignal(""),
@@ -955,6 +957,7 @@ func (m *MailModel) initMemos() {
 		onlyUnread := m.filterOnlyUnread.Get()
 		onlyAttach := m.filterOnlyAttach.Get()
 		onlyStar := m.filterOnlyStar.Get()
+		stickyUnread := m.unreadStickyIDs.Get()
 		sortMode := m.sortMode.Get()
 		groupThread := m.groupByThread.Get()
 		aggSenders := m.aggregatedSenders.Get()
@@ -980,6 +983,7 @@ func (m *MailModel) initMemos() {
 			if acctID != "" && e.AccountID != acctID {
 				continue
 			}
+			isStickyUnread := stickyUnread[e.ID]
 			if scope == ScopeAccountFolder && folderID != "" {
 				if !matchAccountFolder(*e, folderID, activeFolderRole) {
 					continue
@@ -990,6 +994,11 @@ func (m *MailModel) initMemos() {
 					if e.Deleted || e.FolderRole == mail.RoleTrash || e.FolderRole == mail.RoleSpam {
 						continue
 					}
+				} else if view == ViewAllUnread && isStickyUnread {
+					// 在「所有未读」里点开阅读刚标为已读的邮件，本会话内继续保留在列表中直到切走或刷新
+					if e.Archived || e.Deleted || e.FolderRole == mail.RoleSpam {
+						continue
+					}
 				} else if !matchQuickView(*e, view) {
 					continue
 				}
@@ -998,7 +1007,7 @@ func (m *MailModel) initMemos() {
 					continue
 				}
 			}
-			if onlyUnread && !e.Unread {
+			if onlyUnread && !e.Unread && !isStickyUnread {
 				continue
 			}
 			if onlyAttach && !e.HasAttach {
@@ -2345,6 +2354,9 @@ func (m *MailModel) SelectMessage(id string) {
 	// 再触发按需完整正文补拉，彻底避免补拉返回时把未读圆点回滚。
 	if m.markReadOnOpen.Peek() {
 		readTargets := m.markMessageAndPeersRead(id)
+		if len(readTargets) > 0 {
+			m.retainUnreadSticky(id, readTargets)
+		}
 		m.syncReadTargetsRemote(readTargets)
 	}
 
@@ -2379,6 +2391,9 @@ func (m *MailModel) SelectReaderMessage(id string) {
 
 	if m.markReadOnOpen.Peek() {
 		readTargets := m.markSingleMessageAndCopiesRead(id)
+		if len(readTargets) > 0 {
+			m.retainUnreadSticky(id, readTargets)
+		}
 		m.syncReadTargetsRemote(readTargets)
 	}
 
@@ -2389,6 +2404,73 @@ func (m *MailModel) SelectReaderMessage(id string) {
 			m.fetchAISummaryForSelected(false)
 		}
 	}
+}
+
+func (m *MailModel) isUnreadFilteredViewPeek() bool {
+	if m.filterOnlyUnread.Peek() {
+		return true
+	}
+	return m.activeScope.Peek() == ScopeQuick && m.activeView.Peek() == ViewAllUnread
+}
+
+// retainUnreadSticky 在「所有未读」视图或「仅看未读」筛选下，将刚点开标为已读的邮件登记为本会话滞留，
+// 让用户能安心在列表中读完并操作当前邮件，不至于一点开就从列表消失。
+func (m *MailModel) retainUnreadSticky(primaryID string, readTargets []mail.Message) {
+	if !m.isUnreadFilteredViewPeek() {
+		return
+	}
+	prev := m.unreadStickyIDs.Peek()
+	next := make(map[string]bool, len(prev)+len(readTargets)+1)
+	for k, v := range prev {
+		next[k] = v
+	}
+	changed := false
+	if primaryID != "" && !next[primaryID] {
+		next[primaryID] = true
+		changed = true
+	}
+	for _, t := range readTargets {
+		if t.ID != "" && !next[t.ID] {
+			next[t.ID] = true
+			changed = true
+		}
+	}
+	if changed {
+		m.unreadStickyIDs.Set(next)
+	}
+}
+
+func (m *MailModel) clearUnreadSticky() {
+	if len(m.unreadStickyIDs.Peek()) > 0 {
+		m.unreadStickyIDs.Set(map[string]bool{})
+	}
+}
+
+func (m *MailModel) removeUnreadSticky(ids map[string]bool) {
+	if len(ids) == 0 {
+		return
+	}
+	prev := m.unreadStickyIDs.Peek()
+	if len(prev) == 0 {
+		return
+	}
+	changed := false
+	for id := range ids {
+		if prev[id] {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return
+	}
+	next := make(map[string]bool, len(prev))
+	for k, v := range prev {
+		if !ids[k] {
+			next[k] = v
+		}
+	}
+	m.unreadStickyIDs.Set(next)
 }
 
 func (m *MailModel) syncReadTargetsRemote(readTargets []mail.Message) {
@@ -3065,6 +3147,7 @@ func (m *MailModel) accountFolderIDByRole(acctID string, role mail.FolderRole) s
 // SelectQuickView 点击顶部「快捷视图」：查看全部邮箱汇总，独立于下方具体邮箱文件夹，并按需并发流式同步对应远端目录。
 func (m *MailModel) SelectQuickView(v QuickViewID) {
 	m.ClearMultiSelection()
+	m.clearUnreadSticky()
 	m.clearFolderMenuOpen.Set(false)
 	m.clearFolderConfirmMode.Set("")
 	m.activeScope.Set(ScopeQuick)
@@ -3084,6 +3167,7 @@ func (m *MailModel) SelectQuickView(v QuickViewID) {
 // SelectAccount 切换中栏顶部账号分段过滤器（保持当前快捷视图）。
 func (m *MailModel) SelectAccount(acctID string) {
 	m.ClearMultiSelection()
+	m.clearUnreadSticky()
 	m.clearFolderMenuOpen.Set(false)
 	m.clearFolderConfirmMode.Set("")
 	m.activeAccountID.Set(acctID)
@@ -3135,6 +3219,7 @@ func (m *MailModel) syncQuickViewRole(role mail.FolderRole, onlyAccountID string
 // SelectAccountFolder 点击左侧具体某个邮箱下的文件夹：与上方「快捷视图」彻底分开，不联动高亮上方。
 func (m *MailModel) SelectAccountFolder(acctID, folderID, folderName string, _ mail.FolderRole) {
 	m.ClearMultiSelection()
+	m.clearUnreadSticky()
 	m.clearFolderMenuOpen.Set(false)
 	m.clearFolderConfirmMode.Set("")
 	m.activeScope.Set(ScopeAccountFolder)
@@ -4294,6 +4379,7 @@ func (m *MailModel) AggregatedSenderItems() []AggregatedSenderItem {
 
 // RefreshInbox 触发一次顺滑 360° 图标旋转并复用长连接同步当前视图及常用文件夹。
 func (m *MailModel) RefreshInbox() {
+	m.clearUnreadSticky()
 	m.refreshAngle.Set(m.refreshAngle.Peek() + 360)
 	if m.engine == nil || m.isDemoMode.Peek() {
 		m.Notify("当前处于演示模式")
@@ -5375,6 +5461,7 @@ func (m *MailModel) RemoveAccount(acctID string) {
 
 // MarkAllCurrentRead 将当前列表中的所有未读邮件一键标记为已读，并异步同步到远端服务器。
 func (m *MailModel) MarkAllCurrentRead() {
+	m.clearUnreadSticky()
 	visible := m.filteredMessages.Peek()
 	var targets []mail.Message
 	targetIDs := map[string]bool{}
@@ -6605,6 +6692,7 @@ func (m *MailModel) RevealAttachmentInFolder(msg mail.Message, att mail.Attachme
 }
 
 func (m *MailModel) ResetFilters() {
+	m.clearUnreadSticky()
 	m.searchQuery.Set("")
 	m.activeScope.Set(ScopeQuick)
 	m.activeAccountID.Set("")
@@ -7139,6 +7227,9 @@ func (m *MailModel) SetMessagesRead(targets []mail.Message, read bool) {
 		}
 	}
 	m.messages.Set(next)
+	if read {
+		m.removeUnreadSticky(idSet)
+	}
 	if m.engine != nil {
 		for _, t := range targets {
 			if t.Provider != mail.ProviderDemo {
