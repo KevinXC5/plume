@@ -1,28 +1,27 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="resources/icon-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="resources/icon-light.png" />
+  <img src="resources/icon.png" alt="Plume" width="128" />
+</picture>
+
 # Plume
 
-<p align="center">
-  <img src="docs/screenshots/app-icons-showcase.png" alt="Plume macOS 浅色与深色双形态图标" width="540" />
-</p>
+**轻盈如羽，信达瞬息**
 
-<p align="center">
-  <strong>轻盈如羽，信达瞬息</strong>
-</p>
+基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建的原生桌面邮件客户端，支持 macOS 与 Windows。  
+告别 Electron 与 Tauri 套壳，以极低内存与静置零 CPU 占用，提供清晰克制的读写体验、多邮箱统一管理、空间清理与内置 AI 摘要。
 
-<p align="center">
-  <a href="https://kevinxc5.github.io/plume-site/"><img src="https://img.shields.io/badge/%E5%AE%98%E6%96%B9%E7%BD%91%E7%AB%99-Plume-4f46e5.svg" alt="官方网站" /></a>
-  <a href="https://github.com/KevinXC5/plume/releases/latest"><img src="https://img.shields.io/github/v/release/KevinXC5/plume?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=0ea5e9" alt="最新版本" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License: GPL-3.0" /></a>
-</p>
+[官网](https://kevinxc5.github.io/plume-site/) · [下载](https://github.com/KevinXC5/plume/releases/latest) · [功能](#核心特性) · [反馈](https://github.com/KevinXC5/plume/issues)
 
-<p align="center">
-  <a href="https://kevinxc5.github.io/plume-site/">官方网站</a> ·
-  <a href="https://github.com/KevinXC5/plume/releases/latest">下载安装包</a> ·
-  <a href="https://github.com/KevinXC5/plume/issues">问题反馈</a>
-</p>
+[![Release](https://img.shields.io/github/v/release/KevinXC5/plume?label=Release&color=0ea5e9&style=flat-square)](https://github.com/KevinXC5/plume/releases/latest)
+![Go](https://img.shields.io/badge/Go-1.27.3-00ADD8?logo=go&logoColor=white&style=flat-square)
+![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-64748b?style=flat-square)
+[![UI](https://img.shields.io/badge/UI-MyGo%20Native-6366f1?style=flat-square)](https://github.com/egoist/mygo)
+[![License](https://img.shields.io/badge/License-GPL--3.0-2563eb?style=flat-square)](LICENSE)
 
-Plume 是一款基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建的原生桌面邮件客户端，支持 macOS 与 Windows。它告别 Electron 与 Tauri 套壳，不依赖 Chromium 与系统 WebView，在保持极低内存与静置零 CPU 占用的同时，提供清晰克制的读写体验、多邮箱统一管理、空间清理与内置 AI 摘要。
-
-> **官方网站**：[https://kevinxc5.github.io/plume-site/](https://kevinxc5.github.io/plume-site/)（查看功能介绍、性能实测与全平台下载）
+</div>
 
 ---
 
