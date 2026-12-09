@@ -915,21 +915,13 @@ func renderEmailListPane(m *MailModel) {
 						renderEmailRow(m, item)
 					})
 
-					// 底部历史分页加载提示与手动触发按钮：
-					// 1) 云端明确还有更早邮件或正在加载时立即显示；
-					// 2) 在具体账号子文件夹中若尚未拉满或未建立分页游标（如刚重启/少量邮件未铺满一屏滚不动），同样提供一键加载入口。
+					// 底部历史分页加载提示与手动触发按钮：仅当云端明确还有更早邮件或正在加载时显示，
+					// 全部历史加载完成后立即隐藏，避免无更多邮件时仍误显示「加载更早邮件」。
 					showLoadMore := myui.NewMemo(func() bool {
 						if isEmpty.Get() || m.isDemoMode.Get() || m.activeFolderFullSyncing.Get() {
 							return false
 						}
-						if m.folderHasMore.Get() || m.folderLoadingMore.Get() {
-							return true
-						}
-						return m.activeScope.Get() == ScopeAccountFolder &&
-							!m.activeFolderSyncing.Get() &&
-							m.folderTotalCount.Get() == 0 &&
-							strings.TrimSpace(m.searchQuery.Get()) == "" &&
-							m.activeFilterN.Get() == 0
+						return m.folderHasMore.Get() || m.folderLoadingMore.Get()
 					})
 					myui.Show(showLoadMore, func() {
 						myui.Row().Style(

@@ -2094,5 +2094,27 @@ func TestClearCurrentFolderDoubleConfirmFlow(t *testing.T) {
 	if len(m.filteredMessages.Peek()) != 0 {
 		t.Fatalf("彻底清空废纸篓后列表应为空，实际=%d", len(m.filteredMessages.Peek()))
 	}
+
+	// 4. 验证非演示模式下没有更多历史邮件（含 total==0）时底部不误显示「加载更早邮件」
+	m.isDemoMode.Set(false)
+	m.accounts.Set([]mail.AccountConfig{
+		{ID: "acct-a", Email: "a@example.com", Label: "中移", Provider: mail.ProviderIMAP},
+	})
+	m.foldersByAcct.Set(map[string][]mail.Folder{
+		"acct-a": {
+			{ID: "已删除", AccountID: "acct-a", Name: "已删除", Role: mail.RoleTrash},
+		},
+	})
+	m.messages.Set([]mail.Message{
+		{ID: "m-tr-1", AccountID: "acct-a", Provider: mail.ProviderIMAP, Subject: "废纸篓邮件", Deleted: true, FolderRole: mail.RoleTrash, FolderIDs: []string{"已删除"}, Date: time.Now()},
+	})
+	m.SelectAccountFolder("acct-a", "已删除", "已删除", mail.RoleTrash)
+	m.folderHasMore.Set(false)
+	m.folderLoadingMore.Set(false)
+	m.folderTotalCount.Set(0)
+	tt.Advance(200 * time.Millisecond)
+	if tt.HasText("加载更早邮件") {
+		t.Fatal("没有更多历史邮件时底部不应误显示「加载更早邮件」")
+	}
 	assertZeroSignalViolations(t, tt)
 }
