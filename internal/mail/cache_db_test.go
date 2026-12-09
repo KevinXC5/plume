@@ -409,3 +409,67 @@ func TestInspectLocalStorageDirsSkipsNestedLogsDir(t *testing.T) {
 		t.Fatalf("expected TotalBytes=2560, got %d", stats.TotalBytes)
 	}
 }
+
+func TestLoadBodyHTMLRawAndResolveInlineImage(t *testing.T) {
+	db, err := OpenMailDB(filepath.Join(t.TempDir(), "mail.db"))
+	if err != nil {
+		t.Fatalf("OpenMailDB failed: %v", err)
+	}
+	defer db.Close()
+
+	// 模拟 TinyMCE 同图双属性引用（src + data-mce-src）的大体积 PNG
+	bigPNG := append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, bytes.Repeat([]byte{0x42}, 65536)...)
+	bigSum := sha256.Sum256(bigPNG)
+	bigHash := hex.EncodeToString(bigSum[:])
+	bigURI := "data:image/png;base64," + base64.StdEncoding.EncodeToString(bigPNG)
+	rawHTML := fmt.Sprintf(`<p>质检一图通</p><img src="%s" data-mce-src="%s">`, bigURI, bigURI)
+
+	msg := Message{
+		ID:         "acct-1:INBOX:100",
+		AccountID:  "acct-1",
+		RemoteID:   "INBOX\x00100",
+		Subject:    "大长图测试",
+		BodyHTML:   rawHTML,
+		FolderRole: RoleInbox,
+		Date:       time.Now(),
+	}
+	if err := db.UpsertMessages([]Message{msg}); err != nil {
+		t.Fatalf("UpsertMessages failed: %v", err)
+	}
+
+	// 1. LoadBodyHTMLRaw 必须返回紧凑的 plume-img://<hash>，绝不展开 Base64
+	compact, err := db.LoadBodyHTMLRaw(msg.ID)
+	if err != nil {
+		t.Fatalf("LoadBodyHTMLRaw failed: %v", err)
+	}
+	if strings.Contains(compact, "data:image/") {
+		t.Fatalf("LoadBodyHTMLRaw 不应展开 Base64 data URI")
+	}
+	wantToken := InlineImageRefPrefix + bigHash
+	if strings.Count(compact, wantToken) != 2 {
+		t.Fatalf("应保留 2 处 %s 占位符，实际=%q", wantToken, compact)
+	}
+	if len(compact) > 512 {
+		t.Fatalf("紧凑 HTML 应仅几百字节，实际=%d", len(compact))
+	}
+
+	// 2. ResolveInlineImage 应返回原始二进制文件路径与正确 MIME，并拒绝非法哈希/路径穿越
+	partPath, ct, ok := db.ResolveInlineImage(bigHash)
+	if !ok || ct != "image/png" {
+		t.Fatalf("ResolveInlineImage 失败: ok=%v ct=%q path=%q", ok, ct, partPath)
+	}
+	diskData, err := os.ReadFile(partPath)
+	if err != nil || !bytes.Equal(diskData, bigPNG) {
+		t.Fatalf("磁盘二进制与原图不一致: err=%v len=%d", err, len(diskData))
+	}
+	for _, bad := range []string{"", "../etc/passwd", "not-a-hash", strings.Repeat("z", 64), strings.Repeat("0", 64)} {
+		if _, _, badOK := db.ResolveInlineImage(bad); badOK {
+			t.Fatalf("非法或不存在哈希 %q 不应解析成功", bad)
+		}
+	}
+
+	// 3. ExpandInlineImages 应可将双处占位符精确还原为原始自包含 HTML
+	if expanded := db.ExpandInlineImages(compact); expanded != rawHTML {
+		t.Fatalf("ExpandInlineImages 还原结果不一致: got len=%d want len=%d", len(expanded), len(rawHTML))
+	}
+}

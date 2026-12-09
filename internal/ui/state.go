@@ -304,6 +304,7 @@ type MailModel struct {
 	onUnreadChange    func(unread int)
 	onTrayStateChange func()
 	onLoadHTML             func(html string, dark bool)
+	onLoadMessageHTML      func(msg mail.Message, dark bool)
 	onLoadComposeQuoteHTML func(html string, dark bool)
 	onMenuSync        func()
 
@@ -2066,7 +2067,7 @@ func (m *MailModel) fetchAISummaryForSelected(force bool) {
 
 	body := strings.TrimSpace(cur.BodyText)
 	if body == "" && cur.HasHTML() {
-		if rawHTML := m.ResolveMessageHTML(*cur); rawHTML != "" {
+		if rawHTML := m.ResolveMessageHTMLForRender(*cur); rawHTML != "" {
 			body = mail.HTMLToPlainText(rawHTML)
 		}
 	}
@@ -3834,13 +3835,24 @@ func (m *MailModel) RefreshInbox() {
 	}()
 }
 
-// ResolveMessageHTML 按需获取当前阅读邮件的完整 HTML（大体积正文零常驻内存，毫秒级按需读取）。
+// ResolveMessageHTML 按需获取当前阅读邮件的自包含完整 HTML（含 data URI 内嵌图）。
 func (m *MailModel) ResolveMessageHTML(msg mail.Message) string {
 	if msg.BodyHTML != "" {
 		return msg.BodyHTML
 	}
 	if m.engine != nil && msg.BodyHTMLRef != "" {
 		return m.engine.LoadMessageHTML(msg)
+	}
+	return ""
+}
+
+// ResolveMessageHTMLForRender 按需获取用于原生 WebView 渲染的紧凑 HTML（保留内嵌图占位符，避免大图 Base64 膨胀）。
+func (m *MailModel) ResolveMessageHTMLForRender(msg mail.Message) string {
+	if msg.BodyHTML != "" {
+		return msg.BodyHTML
+	}
+	if m.engine != nil && msg.BodyHTMLRef != "" {
+		return m.engine.LoadMessageHTMLForRender(msg)
 	}
 	return ""
 }
@@ -4904,7 +4916,7 @@ func (m *MailModel) OpenReplyCompose(mode, presetBody string) {
 	_, _, timeCN := mail.FormatMessageTimes(cur.Date)
 	var rawHTML string
 	if cur.HasHTML() {
-		rawHTML = strings.TrimSpace(m.ResolveMessageHTML(*cur))
+		rawHTML = strings.TrimSpace(m.ResolveMessageHTMLForRender(*cur))
 	}
 	rawBody := strings.TrimSpace(cur.BodyText)
 	if rawBody == "" && rawHTML != "" {
@@ -5627,13 +5639,17 @@ func (m *MailModel) SendComposedEmail(asDraft bool) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
+		sendHTML := bodyHTML
+		if m.engine != nil && strings.Contains(sendHTML, mail.InlineImageRefPrefix) {
+			sendHTML = m.engine.ExpandInlineImages(sendHTML)
+		}
 		req := mail.SendRequest{
 			AccountID:   fromAcct.ID,
 			To:          toList,
 			Cc:          ccList,
 			Subject:     sub,
 			BodyText:    body,
-			BodyHTML:    bodyHTML,
+			BodyHTML:    sendHTML,
 			InReplyTo:   inReplyTo,
 			References:  refs,
 			ThreadID:    threadID,

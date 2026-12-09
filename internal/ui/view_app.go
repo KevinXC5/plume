@@ -104,14 +104,18 @@ func BuildAppView(m *MailModel) func() {
 				fullLoaded: cur.BodyFullLoaded,
 			}
 		}, func(next, prev htmlRenderKey) {
-			if next == prev || m.onLoadHTML == nil {
+			if next == prev || (m.onLoadMessageHTML == nil && m.onLoadHTML == nil) {
 				return
 			}
 			if next.plain || !next.hasHTML {
 				return
 			}
 			if cur := m.selectedMessage.Peek(); cur != nil && cur.HasHTML() {
-				if rawHTML := m.ResolveMessageHTML(*cur); rawHTML != "" {
+				if m.onLoadMessageHTML != nil {
+					m.onLoadMessageHTML(*cur, next.dark)
+					return
+				}
+				if rawHTML := m.ResolveMessageHTMLForRender(*cur); rawHTML != "" {
 					m.onLoadHTML(rawHTML, next.dark)
 				}
 			}

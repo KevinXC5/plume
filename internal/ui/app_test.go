@@ -1,7 +1,13 @@
 package ui
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +16,7 @@ import (
 	myui "github.com/egoist/mygo/ui"
 
 	"github.com/KevinXC5/plume/internal/mail"
+	"github.com/KevinXC5/plume/internal/store"
 )
 
 func assertZeroSignalViolations(t *testing.T, tt *myui.Tester) {
@@ -1806,5 +1813,80 @@ func TestDeleteSelectsNextMessageForRapidDeletion(t *testing.T) {
 	m.DeleteMessage("g1-2")
 	if got := m.selectedID.Peek(); got != "g2-1" {
 		t.Fatalf("聚合组删空后应顺延选中下一组 g2-1，实际=%q", got)
+	}
+}
+
+func TestInlineImageProtocolHandler(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New failed: %v", err)
+	}
+
+	pngBytes := append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, bytes.Repeat([]byte{0x7f}, 1024)...)
+	sum := sha256.Sum256(pngBytes)
+	hash := hex.EncodeToString(sum[:])
+	htmlWithImg := `<p>poster</p><img src="data:image/png;base64,` + base64.StdEncoding.EncodeToString(pngBytes) + `">`
+
+	msg := mail.Message{
+		ID:         "acct-proto:INBOX:1",
+		AccountID:  "acct-proto",
+		RemoteID:   "INBOX\x001",
+		Subject:    "协议直出测试",
+		BodyHTML:   htmlWithImg,
+		FolderRole: mail.RoleInbox,
+		Date:       time.Now(),
+	}
+	db, err := mail.OpenMailDB(st.MailDBPath())
+	if err != nil {
+		t.Fatalf("OpenMailDB failed: %v", err)
+	}
+	if err := db.UpsertMessages([]mail.Message{msg}); err != nil {
+		_ = db.Close()
+		t.Fatalf("UpsertMessages failed: %v", err)
+	}
+	_ = db.Close()
+
+	eng, err := mail.NewEngine(st)
+	if err != nil {
+		t.Fatalf("mail.NewEngine failed: %v", err)
+	}
+	defer eng.Close()
+
+	// 校验 LoadMessageHTMLForRender 返回紧凑占位符
+	storedMsg := mail.Message{ID: msg.ID, BodyHTMLRef: "sqlite:" + msg.ID + "#2048"}
+	renderHTML := eng.LoadMessageHTMLForRender(storedMsg)
+	if !strings.Contains(renderHTML, mail.InlineImageRefPrefix+hash) || strings.Contains(renderHTML, "data:image/") {
+		t.Fatalf("LoadMessageHTMLForRender 应返回紧凑占位符而非 Base64: %q", renderHTML)
+	}
+
+	h := newInlineImageHandler(eng)
+
+	// 1. 合法 GET 请求应直接返回原始二进制、image/png 与强缓存头
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, mailWebViewBaseURL+"inline-img/"+hash, nil)
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "image/png" {
+		t.Fatalf("expected image/png, got %q", ct)
+	}
+	if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+		t.Fatalf("expected immutable Cache-Control, got %q", cc)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), pngBytes) {
+		t.Fatalf("returned binary mismatch: got %d want %d", rec.Body.Len(), len(pngBytes))
+	}
+
+	// 2. 非法路径/哈希与非 GET 方法应拒绝
+	recBad := httptest.NewRecorder()
+	h.ServeHTTP(recBad, httptest.NewRequest(http.MethodGet, mailWebViewBaseURL+"inline-img/../../etc/passwd", nil))
+	if recBad.Code != http.StatusNotFound {
+		t.Fatalf("路径穿越请求应返回 404，实际=%d", recBad.Code)
+	}
+	recPost := httptest.NewRecorder()
+	h.ServeHTTP(recPost, httptest.NewRequest(http.MethodPost, mailWebViewBaseURL+"inline-img/"+hash, nil))
+	if recPost.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST 请求应返回 405，实际=%d", recPost.Code)
 	}
 }

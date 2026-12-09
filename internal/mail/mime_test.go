@@ -4,6 +4,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseAddressAndMIME(t *testing.T) {
@@ -338,5 +339,43 @@ func TestWrapEmailHTMLBlockquoteStyling(t *testing.T) {
 		if !strings.Contains(wrapped, want) {
 			t.Fatalf("wrapped HTML missing expected quote handling %q", want)
 		}
+	}
+}
+
+func TestWrapEmailHTMLRewritesInlineImageAndSanitizesLargeDataURI(t *testing.T) {
+	hash := strings.Repeat("a1", 32)
+	compact := `<p>海报</p><img src="plume-img://` + hash + `" data-mce-src="plume-img://` + hash + `"><script>evil()</script><a onclick="bad()" href="https://example.com">link</a>`
+	wrapped := WrapEmailHTMLWithOptions(compact, false, 7, true)
+
+	if strings.Contains(wrapped, "plume-img://") {
+		t.Fatalf("WrapEmailHTMLWithOptions 应将 plume-img:// 改写为同源路径 /inline-img/")
+	}
+	if strings.Count(wrapped, "/inline-img/"+hash) != 2 {
+		t.Fatalf("应改写出 2 处 /inline-img/<hash> 路径")
+	}
+	if !strings.Contains(wrapped, "img-src 'self' data:;") {
+		t.Fatalf("屏蔽远程图片时 CSP 仍应放行同源 'self' 以加载内嵌图片")
+	}
+	if strings.Contains(wrapped, "<script>evil()") || strings.Contains(wrapped, "onclick=") {
+		t.Fatalf("应彻底清理危险脚本与事件属性")
+	}
+	if !strings.Contains(wrapped, "img.decoding = 'async'") {
+		t.Fatalf("应启用图片异步解码以降低长图排版卡顿")
+	}
+
+	// 验证超大 Base64 位图（约 8 MB）走快速掩码路径：既保留完整原图，又正确移除脚本且耗时极短
+	bigB64 := strings.Repeat("AbCdEfGh01234567", 262144) // 4 MiB * 2 = 8 MiB
+	hugeHTML := `<div onclick="x()"><script>alert(1)</script><img src="data:image/png;base64,` + bigB64 + `" data-mce-src="data:image/png;base64,` + bigB64 + `"></div>`
+	start := time.Now()
+	sanitized := SanitizeHTML(hugeHTML)
+	elapsed := time.Since(start)
+	if strings.Contains(sanitized, "onclick=") || strings.Contains(sanitized, "<script>") {
+		t.Fatalf("大体积 HTML 清洗后仍残留危险脚本或事件属性")
+	}
+	if strings.Count(sanitized, bigB64) != 2 {
+		t.Fatalf("大体积 Base64 位图应无损保留")
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("8 MiB Base64 HTML 清洗耗时过长: %v", elapsed)
 	}
 }

@@ -304,8 +304,7 @@ func (e *Engine) preserveExistingFullBodiesLocked(accountID string, incoming []M
 	return out
 }
 
-// LoadMessageHTML 返回单封邮件用于渲染的完整 HTML（HTML 正文统一存放在 SQLite message_bodies 表，
-// 零常驻内存，切到下一封邮件后旧正文立即无引用可被 GC 回收）。
+// LoadMessageHTML 返回单封邮件自包含的完整 HTML（含 data URI 内嵌图，适合导出或需要完整文本的场景）。
 func (e *Engine) LoadMessageHTML(msg Message) string {
 	if msg.BodyHTML != "" {
 		return msg.BodyHTML
@@ -322,6 +321,42 @@ func (e *Engine) LoadMessageHTML(msg Message) string {
 		return ""
 	}
 	return raw
+}
+
+// LoadMessageHTMLForRender 返回单封邮件用于原生 WebView 渲染的紧凑 HTML：
+// 保留 plume-img://<hash> 占位符而不展开大体积 Base64，配合自定义协议流式加载内嵌大图，避免主线程卡顿与内存暴涨。
+func (e *Engine) LoadMessageHTMLForRender(msg Message) string {
+	if msg.BodyHTML != "" {
+		return msg.BodyHTML
+	}
+	if e.db == nil {
+		return ""
+	}
+	key := msg.BodyHTMLRef
+	if key == "" {
+		key = msg.ID
+	}
+	raw, err := e.db.LoadBodyHTMLRaw(key)
+	if err != nil {
+		return ""
+	}
+	return raw
+}
+
+// ResolveInlineImage 按内容哈希解析 256 桶内嵌图片的本地路径与 MIME 类型。
+func (e *Engine) ResolveInlineImage(hash string) (filePath, contentType string, ok bool) {
+	if e == nil || e.db == nil {
+		return "", "", false
+	}
+	return e.db.ResolveInlineImage(hash)
+}
+
+// ExpandInlineImages 将 HTML 中的 plume-img://<hash> 占位符按需还原为标准 data URI（供外发回复/转发邮件使用）。
+func (e *Engine) ExpandInlineImages(htmlStr string) string {
+	if e == nil || e.db == nil {
+		return htmlStr
+	}
+	return e.db.ExpandInlineImages(htmlStr)
 }
 
 func (e *Engine) Accounts() []AccountConfig {

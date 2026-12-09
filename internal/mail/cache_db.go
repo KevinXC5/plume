@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -24,7 +25,9 @@ import (
 const (
 	mailDBSchemaVersion        = 3
 	sqliteBodyRefPrefix        = "sqlite:"
-	inlineImageRefPrefix       = "plume-img://"
+	InlineImageRefPrefix       = "plume-img://"
+	InlineImageURLPathPrefix   = "/inline-img/"
+	inlineImageRefPrefix       = InlineImageRefPrefix
 	inlineImageMinExtractBytes = 128
 	htmlCompressMinBytes       = 512
 
@@ -1060,9 +1063,52 @@ func upsertMessagesTx(tx *sql.Tx, msgs []Message, prepared []preparedHTMLBody, n
 	return orphanCandidates, nil
 }
 
-// LoadBodyHTML 按需从 message_bodies 表读取并透明解压单封邮件的完整 HTML，
-// 若正文含拆存内嵌图占位符（plume-img://<hash>），自动从 256 桶二进制文件按需还原为 data URI。
-func (m *MailDB) LoadBodyHTML(messageIDOrRef string) (string, error) {
+// IsValidInlineImageHash 严格校验内嵌图片 SHA-256 哈希（64 位小写十六进制），防止路径穿越。
+func IsValidInlineImageHash(hash string) bool {
+	if len(hash) != 64 {
+		return false
+	}
+	for i := 0; i < len(hash); i++ {
+		c := hash[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// extractInlineImageHashes 线性扫描 HTML 中的 plume-img://<64hex> 占位符，返回去重后的哈希列表。
+func extractInlineImageHashes(htmlStr string) []string {
+	if !strings.Contains(htmlStr, inlineImageRefPrefix) {
+		return nil
+	}
+	var hashes []string
+	seen := make(map[string]struct{})
+	rest := htmlStr
+	for {
+		idx := strings.Index(rest, inlineImageRefPrefix)
+		if idx < 0 {
+			break
+		}
+		rest = rest[idx+len(inlineImageRefPrefix):]
+		if len(rest) < 64 {
+			break
+		}
+		cand := strings.ToLower(rest[:64])
+		if IsValidInlineImageHash(cand) {
+			if _, ok := seen[cand]; !ok {
+				seen[cand] = struct{}{}
+				hashes = append(hashes, cand)
+			}
+			rest = rest[64:]
+		}
+	}
+	return hashes
+}
+
+// LoadBodyHTMLRaw 仅从 message_bodies 读取并透明解压单封邮件的原始 HTML，
+// 保留紧凑的 plume-img://<hash> 占位符而不展开 Base64，供原生 WebView 配合自定义协议毫秒级流式加载大图。
+func (m *MailDB) LoadBodyHTMLRaw(messageIDOrRef string) (string, error) {
 	if m == nil {
 		return "", os.ErrNotExist
 	}
@@ -1085,52 +1131,70 @@ func (m *MailDB) LoadBodyHTML(messageIDOrRef string) (string, error) {
 		compressType int
 	)
 	err := m.db.QueryRow(`SELECT body_html, compress_type FROM message_bodies WHERE message_id = ?`, msgID).Scan(&payload, &compressType)
+	m.mu.RUnlock()
 	if errors.Is(err, sql.ErrNoRows) {
-		m.mu.RUnlock()
 		return "", os.ErrNotExist
 	}
 	if err != nil {
-		m.mu.RUnlock()
 		return "", err
 	}
+	return decompressHTMLPayload(payload, compressType)
+}
 
-	htmlStr, err := decompressHTMLPayload(payload, compressType)
-	if err != nil {
-		m.mu.RUnlock()
-		return "", err
+// ResolveInlineImage 按内容哈希解析 256 桶内嵌图片本地文件路径与 MIME 类型，供自定义协议直接流式输出。
+func (m *MailDB) ResolveInlineImage(hash string) (filePath, contentType string, ok bool) {
+	if m == nil {
+		return "", "", false
+	}
+	clean := strings.ToLower(strings.TrimSpace(hash))
+	if !IsValidInlineImageHash(clean) {
+		return "", "", false
+	}
+	partPath := m.partFilePath(clean)
+	if partPath == "" {
+		return "", "", false
+	}
+	fi, err := os.Stat(partPath)
+	if err != nil || fi.IsDir() || fi.Size() <= 0 {
+		return "", "", false
 	}
 
-	if !strings.Contains(htmlStr, inlineImageRefPrefix) {
-		m.mu.RUnlock()
-		return htmlStr, nil
-	}
-
-	imgTypes := map[string]string{}
-	rows, qErr := m.db.Query(`SELECT content_hash, content_type FROM message_images WHERE message_id = ?`, msgID)
-	if qErr == nil {
-		for rows.Next() {
-			var h, ct string
-			if rows.Scan(&h, &ct) == nil && h != "" {
-				imgTypes[h] = ct
-			}
-		}
-		_ = rows.Close()
+	m.mu.RLock()
+	if !m.closed && m.db != nil {
+		_ = m.db.QueryRow(`SELECT content_type FROM message_images WHERE content_hash = ? LIMIT 1`, clean).Scan(&contentType)
 	}
 	m.mu.RUnlock()
 
-	if len(imgTypes) == 0 {
-		return htmlStr, nil
-	}
-
-	// 读取 256 桶原始二进制并还原为 WebView 可直接渲染的 data URI（在解锁后执行磁盘读取）。
-	replacements := make([]string, 0, len(imgTypes)*2)
-	for hash, ct := range imgTypes {
-		token := inlineImageRefPrefix + hash
-		if !strings.Contains(htmlStr, token) {
-			continue
+	contentType = strings.TrimSpace(contentType)
+	if contentType == "" {
+		if f, oErr := os.Open(partPath); oErr == nil {
+			var sniff [512]byte
+			n, _ := f.Read(sniff[:])
+			_ = f.Close()
+			if n > 0 {
+				contentType = http.DetectContentType(sniff[:n])
+			}
 		}
-		partPath := m.partFilePath(hash)
-		if partPath == "" {
+	}
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	return partPath, contentType, true
+}
+
+// ExpandInlineImages 按需将 HTML 中的 plume-img://<hash> 还原为自包含的 data URI（用于发信引用或兼容导出）。
+func (m *MailDB) ExpandInlineImages(htmlStr string) string {
+	if m == nil || !strings.Contains(htmlStr, inlineImageRefPrefix) {
+		return htmlStr
+	}
+	hashes := extractInlineImageHashes(htmlStr)
+	if len(hashes) == 0 {
+		return htmlStr
+	}
+	replacements := make([]string, 0, len(hashes)*2)
+	for _, hash := range hashes {
+		partPath, ct, ok := m.ResolveInlineImage(hash)
+		if !ok {
 			continue
 		}
 		raw, rErr := os.ReadFile(partPath)
@@ -1138,12 +1202,25 @@ func (m *MailDB) LoadBodyHTML(messageIDOrRef string) (string, error) {
 			continue
 		}
 		dataURI := "data:" + ct + ";base64," + base64.StdEncoding.EncodeToString(raw)
-		replacements = append(replacements, token, dataURI)
+		replacements = append(replacements, inlineImageRefPrefix+hash, dataURI)
 	}
-	if len(replacements) > 0 {
-		htmlStr = strings.NewReplacer(replacements...).Replace(htmlStr)
+	if len(replacements) == 0 {
+		return htmlStr
 	}
-	return htmlStr, nil
+	return strings.NewReplacer(replacements...).Replace(htmlStr)
+}
+
+// LoadBodyHTML 按需从 message_bodies 表读取并透明解压单封邮件的完整 HTML，
+// 若正文含拆存内嵌图占位符（plume-img://<hash>），自动从 256 桶二进制文件按需还原为 data URI。
+func (m *MailDB) LoadBodyHTML(messageIDOrRef string) (string, error) {
+	htmlStr, err := m.LoadBodyHTMLRaw(messageIDOrRef)
+	if err != nil {
+		return "", err
+	}
+	if !strings.Contains(htmlStr, inlineImageRefPrefix) {
+		return htmlStr, nil
+	}
+	return m.ExpandInlineImages(htmlStr), nil
 }
 
 // UpdateReadState 在单个事务中精准更新指定邮件已读状态及受影响文件夹的未读计数。

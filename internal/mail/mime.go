@@ -432,12 +432,145 @@ var (
 	reHTMLShell   = regexp.MustCompile(`(?is)<!doctype[^>]*>|</?html[^>]*>|</?body[^>]*>`)
 )
 
+// maskLargeBitmapDataURIs 将超长位图 data:image/...;base64,... 临时替换为极短占位符，
+// 避免正则清洗与小写转换在数十 MB Base64 负载上做无效扫描与内存拷贝，同时避免误伤 Base64 内容。
+func maskLargeBitmapDataURIs(raw string) (string, []string) {
+	if len(raw) < 8192 {
+		return raw, nil
+	}
+	var (
+		b     strings.Builder
+		spans []string
+		last  int
+	)
+	n := len(raw)
+	for i := 0; i < n; {
+		// 快速寻找 'd' 或 'D' 开头的 "data:image/"
+		rel := strings.IndexAny(raw[i:], "dD")
+		if rel < 0 {
+			break
+		}
+		pos := i + rel
+		if pos+11 > n || !strings.EqualFold(raw[pos:pos+11], "data:image/") {
+			i = pos + 1
+			continue
+		}
+		// 仅保护常见位图类型，不跳过 svg 等潜在含脚本标记的格式
+		semi := strings.IndexByte(raw[pos+11:min(n, pos+40)], ';')
+		if semi <= 0 {
+			i = pos + 11
+			continue
+		}
+		subtype := strings.ToLower(raw[pos+11 : pos+11+semi])
+		switch subtype {
+		case "png", "jpeg", "jpg", "gif", "webp", "bmp", "avif", "x-icon", "vnd.microsoft.icon", "tiff":
+		default:
+			i = pos + 11 + semi
+			continue
+		}
+		b64PrefixStart := pos + 11 + semi
+		if b64PrefixStart+8 > n || !strings.EqualFold(raw[b64PrefixStart:b64PrefixStart+8], ";base64,") {
+			i = b64PrefixStart
+			continue
+		}
+		j := b64PrefixStart + 8
+		for j < n {
+			c := raw[j]
+			if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+				c == '+' || c == '/' || c == '=' || c == '\r' || c == '\n' || c == '\t' || c == ' ' {
+				j++
+				continue
+			}
+			break
+		}
+		if j-(b64PrefixStart+8) >= 4096 {
+			if b.Len() == 0 {
+				b.Grow(min(len(raw), 65536))
+			}
+			b.WriteString(raw[last:pos])
+			token := fmt.Sprintf("\x00PLUME_B64_%d\x00", len(spans))
+			b.WriteString(token)
+			spans = append(spans, raw[pos:j])
+			last = j
+		}
+		i = j
+	}
+	if len(spans) == 0 {
+		return raw, nil
+	}
+	b.WriteString(raw[last:])
+	return b.String(), spans
+}
+
+func unmaskLargeBitmapDataURIs(skeleton string, spans []string) string {
+	if len(spans) == 0 {
+		return skeleton
+	}
+	extra := 0
+	for _, sp := range spans {
+		extra += len(sp)
+	}
+	var b strings.Builder
+	b.Grow(len(skeleton) + extra)
+	rest := skeleton
+	for i, sp := range spans {
+		token := fmt.Sprintf("\x00PLUME_B64_%d\x00", i)
+		idx := strings.Index(rest, token)
+		if idx < 0 {
+			continue
+		}
+		b.WriteString(rest[:idx])
+		b.WriteString(sp)
+		rest = rest[idx+len(token):]
+	}
+	b.WriteString(rest)
+	return b.String()
+}
+
+// RewriteInlineImageRefs 将 HTML 中的 plume-img://<64hex> 占位符替换为指定路径前缀（如 /inline-img/），
+// 供原生 WebView 通过同源自定义协议流式加载原始二进制图片。
+func RewriteInlineImageRefs(rawHTML, prefix string) string {
+	if prefix == "" || !strings.Contains(rawHTML, InlineImageRefPrefix) {
+		return rawHTML
+	}
+	var b strings.Builder
+	b.Grow(len(rawHTML))
+	rest := rawHTML
+	changed := false
+	for {
+		idx := strings.Index(rest, InlineImageRefPrefix)
+		if idx < 0 {
+			break
+		}
+		after := rest[idx+len(InlineImageRefPrefix):]
+		if len(after) >= 64 {
+			cand := strings.ToLower(after[:64])
+			if IsValidInlineImageHash(cand) {
+				b.WriteString(rest[:idx])
+				b.WriteString(prefix)
+				b.WriteString(cand)
+				rest = after[64:]
+				changed = true
+				continue
+			}
+		}
+		b.WriteString(rest[:idx+len(InlineImageRefPrefix)])
+		rest = after
+	}
+	if !changed {
+		return rawHTML
+	}
+	b.WriteString(rest)
+	return b.String()
+}
+
 // SanitizeHTML 清理潜在危险脚本、iframe 与事件属性，保留邮件原有美观排版。
 func SanitizeHTML(raw string) string {
-	s := reScriptTag.ReplaceAllString(raw, "")
+	skeleton, spans := maskLargeBitmapDataURIs(raw)
+	s := reScriptTag.ReplaceAllString(skeleton, "")
 	s = reSelfScript.ReplaceAllString(s, "")
 	s = reOnEvent.ReplaceAllString(s, "")
-	return s
+	return unmaskLargeBitmapDataURIs(s, spans)
 }
 
 // hasRichHTMLStyling 判断邮件 HTML 是否包含自带背景色、复杂表格或图片等富排版结构。
@@ -464,8 +597,13 @@ func WrapEmailHTMLWithSeq(rawHTML string, dark bool, seq uint64) string {
 
 // WrapEmailHTMLWithOptions 支持额外通过 CSP 隐私保护策略阻止加载远程外链图片与追踪像素。
 func WrapEmailHTMLWithOptions(rawHTML string, dark bool, seq uint64, blockRemoteImages bool) string {
-	clean := SanitizeHTML(rawHTML)
-	rich := hasRichHTMLStyling(clean)
+	rewritten := RewriteInlineImageRefs(rawHTML, InlineImageURLPathPrefix)
+	skeleton, spans := maskLargeBitmapDataURIs(rewritten)
+	s := reScriptTag.ReplaceAllString(skeleton, "")
+	s = reSelfScript.ReplaceAllString(s, "")
+	s = reOnEvent.ReplaceAllString(s, "")
+	rich := hasRichHTMLStyling(s)
+	clean := unmaskLargeBitmapDataURIs(s, spans)
 	imgSrcPolicy := "img-src 'self' data: https: http:;"
 	if blockRemoteImages {
 		imgSrcPolicy = "img-src 'self' data:;"
@@ -725,6 +863,9 @@ func WrapEmailHTMLWithOptions(rawHTML string, dark bool, seq uint64, blockRemote
     const imgs = document.querySelectorAll('img');
     for (let i = 0; i < imgs.length; i++) {
       const img = imgs[i];
+      if (!img.decoding) {
+        img.decoding = 'async';
+      }
       const hideBroken = () => { img.style.display = 'none'; report(); };
       const checkTiny = () => {
         if (img.naturalWidth <= 2 && img.naturalHeight <= 2) {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"log"
 	"math"
+	"net/http"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
@@ -20,6 +22,51 @@ import (
 	"github.com/KevinXC5/plume/internal/store"
 	"github.com/KevinXC5/plume/internal/version"
 )
+
+const (
+	mailWebViewScheme  = "plume-mail"
+	mailWebViewBaseURL = "plume-mail://localhost/"
+	emptyMailHTML      = "<!doctype html><html><body style=\"margin:0;background:transparent;\"></body></html>"
+)
+
+// newInlineImageHandler 为原生 WebView 提供同源自定义协议流式图片服务（/inline-img/<sha256>），
+// 直接从 256 桶原始二进制文件按块流式输出，彻底消除 Base64 膨胀与主线程拷贝卡顿。
+func newInlineImageHandler(engine *mail.Engine) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if engine == nil || !strings.HasPrefix(r.URL.Path, mail.InlineImageURLPathPrefix) {
+			http.NotFound(w, r)
+			return
+		}
+		hash := strings.TrimPrefix(r.URL.Path, mail.InlineImageURLPathPrefix)
+		if idx := strings.IndexByte(hash, '/'); idx >= 0 {
+			hash = hash[:idx]
+		}
+		filePath, contentType, ok := engine.ResolveInlineImage(hash)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		f, err := os.Open(filePath)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		defer f.Close()
+		fi, err := f.Stat()
+		if err != nil || fi.IsDir() {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		http.ServeContent(w, r, hash, fi.ModTime(), f)
+	})
+}
 
 // RunOptions 配置 Plume 桌面客户端启动参数。
 type RunOptions struct {
@@ -59,6 +106,10 @@ func Run(opts RunOptions) error {
 	engine, err := mail.NewEngine(st)
 	if err != nil {
 		return err
+	}
+	// 在创建任何窗口与 WebView 前注册内嵌图片自定义协议，确保 macOS WKWebView 与 Windows WebView2 均支持流式直出大图。
+	if perr := mygo.Protocol.Handle(mailWebViewScheme, newInlineImageHandler(engine)); perr != nil {
+		log.Printf("[ui] 注册内嵌图片自定义协议失败: %v", perr)
 	}
 	model := NewMailModel(engine, opts.ForceDemo)
 	if opts.ForceDark {
@@ -272,14 +323,14 @@ func Run(opts RunOptions) error {
 		tc.UpdateUnread(model.unreadCount.Peek())
 
 		// 创建窗口级单例原生 WKWebView 复用渲染 HTML 邮件正文与回复/转发附带原文（ScrollToContainer 避免双滚动条）
-		setupAutoHeightWebView := func(heightSig *myui.Signal[float32], initHeight float32) (*mygo.WebView, func(rawHTML string, dark bool), error) {
+		setupAutoHeightWebView := func(heightSig *myui.Signal[float32], initHeight float32) (*mygo.WebView, func(rawHTML string, dark bool), func(msg mail.Message, dark bool), error) {
 			wv, werr := win.NewWebView(mygo.WebViewOptions{
 				BackgroundColor:   "light-dark(#FFFFFF, #1A1B1E)",
 				Transparent:       false,
 				ScrollToContainer: true,
 			})
 			if werr != nil {
-				return nil, nil, werr
+				return nil, nil, nil, werr
 			}
 			pg := wv.Page()
 			pg.SetWindowOpenHandler(func(req mygo.WindowOpenRequest) *mygo.WindowOptions {
@@ -290,7 +341,10 @@ func Run(opts RunOptions) error {
 				return nil
 			})
 			pg.OnWillNavigate(func(e *mygo.NavigateEvent) {
-				if isExternalHTTP(e.URL) && !strings.HasPrefix(e.URL, "https://plume.local/") {
+				lowerURL := strings.ToLower(strings.TrimSpace(e.URL))
+				if isExternalHTTP(e.URL) &&
+					!strings.HasPrefix(lowerURL, "https://plume.local/") &&
+					!strings.HasPrefix(lowerURL, "http://"+mailWebViewScheme+".localhost/") {
 					e.PreventDefault()
 					target := e.URL
 					go func() { _ = mygo.Shell.OpenExternal(target) }()
@@ -362,29 +416,58 @@ func Run(opts RunOptions) error {
 				seq := htmlLoadSeq.Load()
 				go measureHTMLHeight(seq)
 			})
-			loader := func(rawHTML string, dark bool) {
-				seq := htmlLoadSeq.Add(1)
+
+			// 后台 goroutine 执行 HTML 清洗与包装，结合递增序号丢弃过时切换任务，确保点击邮件主线程零阻塞。
+			scheduleLoad := func(seq uint64, rawHTML string, dark, blockRemote bool) {
 				if strings.TrimSpace(rawHTML) == "" {
-					heightSig.Set(initHeight)
-					pg.LoadHTML("<!doctype html><html><body style=\"margin:0;background:transparent;\"></body></html>", "https://plume.local/")
+					if htmlLoadSeq.Load() == seq {
+						pg.LoadHTML(emptyMailHTML, mailWebViewBaseURL)
+					}
 					return
 				}
-				heightSig.Set(initHeight)
-				wrapped := mail.WrapEmailHTMLWithOptions(rawHTML, dark, seq, model.blockRemoteImages.Peek())
-				pg.LoadHTML(wrapped, "https://plume.local/")
+				wrapped := mail.WrapEmailHTMLWithOptions(rawHTML, dark, seq, blockRemote)
+				if htmlLoadSeq.Load() == seq {
+					pg.LoadHTML(wrapped, mailWebViewBaseURL)
+				}
 			}
-			return wv, loader, nil
+
+			loader := func(rawHTML string, dark bool) {
+				seq := htmlLoadSeq.Add(1)
+				heightSig.Set(initHeight)
+				if strings.TrimSpace(rawHTML) == "" {
+					pg.LoadHTML(emptyMailHTML, mailWebViewBaseURL)
+					return
+				}
+				blockRemote := model.blockRemoteImages.Peek()
+				go scheduleLoad(seq, rawHTML, dark, blockRemote)
+			}
+
+			msgLoader := func(msg mail.Message, dark bool) {
+				seq := htmlLoadSeq.Add(1)
+				heightSig.Set(initHeight)
+				blockRemote := model.blockRemoteImages.Peek()
+				go func() {
+					if htmlLoadSeq.Load() != seq {
+						return
+					}
+					rawHTML := model.ResolveMessageHTMLForRender(msg)
+					if htmlLoadSeq.Load() != seq {
+						return
+					}
+					scheduleLoad(seq, rawHTML, dark, blockRemote)
+				}()
+			}
+			return wv, loader, msgLoader, nil
 		}
 
-		if wv, loader, werr := setupAutoHeightWebView(model.htmlBodyHeight, 540); werr == nil {
+		if wv, loader, msgLoader, werr := setupAutoHeightWebView(model.htmlBodyHeight, 540); werr == nil {
 			model.htmlView = wv
 			model.onLoadHTML = loader
-			// 若首封默认选中邮件即含 HTML（内联或外置按需加载），立即渲染一次；若被截断则后台补拉完整正文
+			model.onLoadMessageHTML = msgLoader
+			// 若首封默认选中邮件即含 HTML（内联或外置按需加载），立即异步渲染一次；若被截断则后台补拉完整正文
 			if cur := model.selectedMessage.Peek(); cur != nil {
 				if cur.HasHTML() && !model.preferPlainText.Peek() {
-					if rawHTML := model.ResolveMessageHTML(*cur); rawHTML != "" {
-						model.onLoadHTML(rawHTML, model.darkMode.Peek())
-					}
+					model.onLoadMessageHTML(*cur, model.darkMode.Peek())
 				}
 				model.ensureFullBodyForID(cur.ID)
 			}
@@ -392,7 +475,7 @@ func Run(opts RunOptions) error {
 			log.Printf("[ui] 创建原生 HTML 阅读视图失败，将回退纯文本渲染: %v", werr)
 		}
 
-		if qwv, qloader, qwerr := setupAutoHeightWebView(model.composeQuoteHeight, 360); qwerr == nil {
+		if qwv, qloader, _, qwerr := setupAutoHeightWebView(model.composeQuoteHeight, 360); qwerr == nil {
 			model.composeQuoteView = qwv
 			model.onLoadComposeQuoteHTML = qloader
 		} else {
