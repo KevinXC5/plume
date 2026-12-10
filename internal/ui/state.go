@@ -60,12 +60,14 @@ type toastEvent struct {
 
 // MailModel 为 Plume 客户端完整响应式状态中心（单次挂载 + 细粒度信号驱动）。
 type MailModel struct {
-	engine   *mail.Engine
-	updater  *UpdateManager
-	win      *mygo.Window
-	htmlView         *mygo.WebView
-	composeQuoteView *mygo.WebView
-	stopCh   chan struct{}
+	engine              *mail.Engine
+	updater             *UpdateManager
+	win                 *mygo.Window
+	htmlView            *myui.Signal[*mygo.WebView]
+	composeQuoteView    *myui.Signal[*mygo.WebView]
+	htmlViewCapable     bool
+	composeQuoteCapable bool
+	stopCh              chan struct{}
 
 	// 核心数据信号
 	accounts        *myui.Signal[[]mail.AccountConfig]
@@ -87,7 +89,7 @@ type MailModel struct {
 	multiSelectMode   *myui.Signal[bool]
 	selectionAnchorID string
 	readerScroll      *myui.ScrollState
-	listScroll        *myui.ScrollState
+	listScrollTopSeq  *myui.Signal[uint64]
 	folderLoadingMore *myui.Signal[bool]
 	folderHasMore     *myui.Signal[bool]
 	folderTotalCount  *myui.Signal[int]
@@ -173,6 +175,7 @@ type MailModel struct {
 	aiTestMsg         *myui.Signal[string]
 	aiTestErr         *myui.Signal[string]
 	aiSummaries       *myui.Signal[map[string]ai.SummaryResult]
+	aiSummaryOrder    []string
 	aiSummaryLoading  *myui.Signal[bool]
 	aiSummaryErr      *myui.Signal[string]
 
@@ -350,10 +353,12 @@ type MailModel struct {
 	onThemeChange     func(dark bool)
 	onUnreadChange    func(unread int)
 	onTrayStateChange func()
-	onLoadHTML             func(html string, dark bool)
-	onLoadMessageHTML      func(msg mail.Message, dark bool)
-	onLoadComposeQuoteHTML func(html string, dark bool)
-	onMenuSync        func()
+	onLoadHTML                func(html string, dark bool)
+	onLoadMessageHTML         func(msg mail.Message, dark bool)
+	onReleaseHTMLView         func()
+	onLoadComposeQuoteHTML    func(html string, dark bool)
+	onReleaseComposeQuoteView func()
+	onMenuSync                func()
 
 	// 联系人往来邮件弹窗
 	contactDialogOpen   *myui.Signal[bool]
@@ -382,6 +387,8 @@ type MailModel struct {
 	filteredGroups      *myui.Memo[[]MessageGroup]
 	filteredGroupByLead *myui.Memo[map[string]MessageGroup]
 	filteredMessages    *myui.Memo[[]mail.Message]
+	filteredIDs         *myui.Memo[[]string]
+	filteredByID        *myui.Memo[map[string]mail.Message]
 	knownContacts       *myui.Memo[[]ContactEntry]
 	contactNameMap      *myui.Memo[map[string]string]
 	inboxCount          *myui.Memo[int]
@@ -607,6 +614,8 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 
 	m := &MailModel{
 		engine:                 engine,
+		htmlView:               myui.NewSignal[*mygo.WebView](nil),
+		composeQuoteView:       myui.NewSignal[*mygo.WebView](nil),
 		stopCh:                 make(chan struct{}),
 		accounts:               myui.NewSignalFunc(initAccts, nil),
 		foldersByAcct:          myui.NewSignalFunc(foldersMap, nil),
@@ -627,7 +636,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		multiSelectMode:        myui.NewSignal(false),
 		selectionAnchorID:      initSelected,
 		readerScroll:           myui.NewScrollState(),
-		listScroll:             myui.NewScrollState(),
+		listScrollTopSeq:       myui.NewSignal[uint64](0),
 		folderLoadingMore:      myui.NewSignal(false),
 		folderHasMore:          myui.NewSignal(false),
 		folderTotalCount:       myui.NewSignal(0),
@@ -1165,6 +1174,26 @@ func (m *MailModel) initMemos() {
 			out[i] = groups[i].Lead
 		}
 		return out
+	}, nil)
+
+	// 虚拟滚动列表键值序列：仅在列表成员增删或排序变化时触发重排，单封标已读/标星不重建行节点
+	m.filteredIDs = myui.NewMemoFunc(func() []string {
+		list := m.filteredMessages.Get()
+		ids := make([]string, len(list))
+		for i := range list {
+			ids[i] = list[i].ID
+		}
+		return ids
+	}, slices.Equal)
+
+	// 供可视区邮件行按 ID O(1) 订阅单封邮件最新状态
+	m.filteredByID = myui.NewMemoFunc(func() map[string]mail.Message {
+		list := m.filteredMessages.Get()
+		idx := make(map[string]mail.Message, len(list))
+		for i := range list {
+			idx[list[i].ID] = list[i]
+		}
+		return idx
 	}, nil)
 
 	m.selectedGroup = myui.NewMemoFunc(func() *MessageGroup {
@@ -2242,13 +2271,7 @@ func (m *MailModel) fetchAISummaryForSelected(force bool) {
 				m.aiSummaryErr.Set("未返回有效摘要结果")
 				return
 			}
-			old := m.aiSummaries.Peek()
-			next := make(map[string]ai.SummaryResult, len(old)+1)
-			for k, v := range old {
-				next[k] = v
-			}
-			next[emailID] = *res
-			m.aiSummaries.Set(next)
+			m.putAISummaryCache(emailID, *res)
 			m.aiSummaryErr.Set("")
 		})
 	}()
@@ -3155,7 +3178,7 @@ func (m *MailModel) SelectQuickView(v QuickViewID) {
 	m.activeAccountID.Set("")
 	m.activeFolderID.Set("")
 	m.activeFolderTxt.Set("")
-	m.listScroll.ScrollTo(0, 0)
+	m.scrollListToTop()
 	m.syncCurrentFolderPageState()
 	m.ensureSelectionVisible()
 
@@ -3226,7 +3249,7 @@ func (m *MailModel) SelectAccountFolder(acctID, folderID, folderName string, _ m
 	m.activeAccountID.Set(acctID)
 	m.activeFolderID.Set(folderID)
 	m.activeFolderTxt.Set(folderName)
-	m.listScroll.ScrollTo(0, 0)
+	m.scrollListToTop()
 	m.syncCurrentFolderPageState()
 	m.ensureSelectionVisible()
 
@@ -3603,6 +3626,10 @@ func (m *MailModel) SyncAllCurrentFolder() {
 		})
 
 		m.reloadFromEngine()
+		// 大批量全量同步结束后温和收缩 SQLite 页缓存与 Go 空闲内存页，避免堆峰长期滞留
+		if m.engine != nil {
+			m.engine.ReclaimMemory(false)
+		}
 		ok := syncErr == nil || errors.Is(syncErr, context.Canceled)
 		for _, tgt := range targets {
 			m.endFolderSyncOp(tgt.AccountID, tgt.FolderID, ok)
@@ -4783,22 +4810,43 @@ func (m *MailModel) reloadFromEngine() {
 		folders[a.ID] = m.engine.FoldersFor(a.ID)
 	}
 	m.dispatch(func() {
-		m.autoRules.Set(rules)
+		if !autoMoveRulesEqual(m.autoRules.Peek(), rules) {
+			m.autoRules.Set(rules)
+		}
 		if len(accts) == 0 {
-			m.isDemoMode.Set(false)
-			m.accounts.Set(nil)
-			m.messages.Set(nil)
-			m.foldersByAcct.Set(map[string][]mail.Folder{})
-			m.selectedID.Set("")
+			if m.isDemoMode.Peek() {
+				m.isDemoMode.Set(false)
+			}
+			if len(m.accounts.Peek()) > 0 {
+				m.accounts.Set(nil)
+			}
+			if len(m.messages.Peek()) > 0 {
+				m.messages.Set(nil)
+			}
+			if len(m.foldersByAcct.Peek()) > 0 {
+				m.foldersByAcct.Set(map[string][]mail.Folder{})
+			}
+			if m.selectedID.Peek() != "" {
+				m.selectedID.Set("")
+			}
 			return
 		}
 		wasDemo := m.isDemoMode.Peek()
-		m.isDemoMode.Set(false)
-		m.accounts.Set(accts)
-		if !foldersMapEqual(m.foldersByAcct.Peek(), folders) {
+		if wasDemo {
+			m.isDemoMode.Set(false)
+		}
+		acctsChanged := !accountsEqual(m.accounts.Peek(), accts)
+		if acctsChanged {
+			m.accounts.Set(accts)
+		}
+		foldersChanged := !foldersMapEqual(m.foldersByAcct.Peek(), folders)
+		if foldersChanged {
 			m.foldersByAcct.Set(folders)
 		}
-		m.messages.Set(msgs)
+		msgsChanged := !messagesEqual(m.messages.Peek(), msgs)
+		if msgsChanged {
+			m.messages.Set(msgs)
+		}
 		if curSigAcct := m.sigEditAccountID.Peek(); curSigAcct == "" || !hasAccountID(accts, curSigAcct) {
 			m.SelectSignatureAccount(accts[0].ID)
 		}
@@ -4816,7 +4864,7 @@ func (m *MailModel) reloadFromEngine() {
 			} else if isLocalAIBaseURL(m.aiBaseURL.Peek()) && strings.TrimSpace(m.aiModel.Peek()) != "" {
 				m.aiKeyConfigured.Set(true)
 			}
-		} else {
+		} else if msgsChanged || foldersChanged {
 			m.ensureSelectionVisible()
 		}
 		// 后台同步或历史翻页完成后实时对齐当前目录的分页状态，确保底部「加载更早邮件」按钮立即可见
@@ -7934,4 +7982,176 @@ func (m *MailModel) ExecuteCleanup(permanent bool) {
 			}
 		})
 	}()
+}
+
+const maxCachedAISummaries = 64
+
+// scrollListToTop 触发虚拟滚动邮件列表平滑回到顶部（切换视图/文件夹时调用）。
+func (m *MailModel) scrollListToTop() {
+	if m == nil || m.listScrollTopSeq == nil {
+		return
+	}
+	m.listScrollTopSeq.Set(m.listScrollTopSeq.Peek() + 1)
+}
+
+// putAISummaryCache 写入单封邮件的 AI 摘要缓存并维持有界 LRU 上限，防止长时间运行内存无限增长。
+func (m *MailModel) putAISummaryCache(emailID string, res ai.SummaryResult) {
+	if m == nil || emailID == "" {
+		return
+	}
+	old := m.aiSummaries.Peek()
+	next := make(map[string]ai.SummaryResult, min(len(old)+1, maxCachedAISummaries+1))
+	for k, v := range old {
+		next[k] = v
+	}
+	next[emailID] = res
+
+	// 维护最近访问顺序（存在则移至队尾）
+	order := m.aiSummaryOrder[:0]
+	for _, id := range m.aiSummaryOrder {
+		if id != emailID {
+			if _, ok := next[id]; ok {
+				order = append(order, id)
+			}
+		}
+	}
+	// 兼容测试或外部直接通过 aiSummaries.Set 写入的键
+	if len(order) < len(next)-1 {
+		seen := make(map[string]struct{}, len(order)+1)
+		for _, id := range order {
+			seen[id] = struct{}{}
+		}
+		seen[emailID] = struct{}{}
+		for id := range next {
+			if _, ok := seen[id]; !ok {
+				order = append(order, id)
+			}
+		}
+	}
+	order = append(order, emailID)
+	for len(order) > maxCachedAISummaries {
+		evictID := order[0]
+		order = order[1:]
+		delete(next, evictID)
+	}
+	m.aiSummaryOrder = order
+	m.aiSummaries.Set(next)
+}
+
+// accountsEqual 比较影响界面展示的账号配置列表（刻意忽略高频变动的 LastSyncAt，避免后台静默同步触发无效重绘）。
+func accountsEqual(a, b []mail.AccountConfig) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		x, y := a[i], b[i]
+		if x.ID != y.ID ||
+			x.Provider != y.Provider ||
+			x.Email != y.Email ||
+			x.DisplayName != y.DisplayName ||
+			x.Label != y.Label ||
+			x.ColorHex != y.ColorHex ||
+			x.IsDefault != y.IsDefault ||
+			x.IMAPHost != y.IMAPHost ||
+			x.IMAPPort != y.IMAPPort ||
+			x.IMAPTLS != y.IMAPTLS ||
+			x.SMTPHost != y.SMTPHost ||
+			x.SMTPPort != y.SMTPPort ||
+			x.SMTPTLS != y.SMTPTLS ||
+			x.Username != y.Username ||
+			x.RequireIMAPID != y.RequireIMAPID ||
+			x.LastError != y.LastError {
+			return false
+		}
+	}
+	return true
+}
+
+// autoMoveRulesEqual 判断自动分类规则列表是否完全一致，无变更时跳过信号更新。
+func autoMoveRulesEqual(a, b []mail.AutoMoveRule) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		x, y := a[i], b[i]
+		if x.ID != y.ID ||
+			x.AccountID != y.AccountID ||
+			x.Name != y.Name ||
+			x.Enabled != y.Enabled ||
+			x.MatchType != y.MatchType ||
+			x.MatchValue != y.MatchValue ||
+			x.MatchDisplayName != y.MatchDisplayName ||
+			x.TargetFolderID != y.TargetFolderID ||
+			x.TargetFolderName != y.TargetFolderName ||
+			x.MatchedCount != y.MatchedCount {
+			return false
+		}
+	}
+	return true
+}
+
+// messagesEqual 快速比较两份邮件切片是否存在任意 UI 关心的状态或内容变动，
+// 防止后台静默同步在 0 新邮件、0 状态变更时无谓触发响应式图谱重算与隐藏窗口 Metal 重绘。
+func messagesEqual(a, b []mail.Message) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		x, y := a[i], b[i]
+		if x.ID != y.ID ||
+			x.RemoteID != y.RemoteID ||
+			x.ThreadID != y.ThreadID ||
+			x.AccountID != y.AccountID ||
+			x.AccountLabel != y.AccountLabel ||
+			x.AccountColorHex != y.AccountColorHex ||
+			x.FromName != y.FromName ||
+			x.FromEmail != y.FromEmail ||
+			x.Subject != y.Subject ||
+			x.Snippet != y.Snippet ||
+			x.BodyHTMLRef != y.BodyHTMLRef ||
+			x.BodyHTMLBytes != y.BodyHTMLBytes ||
+			x.BodyTruncated != y.BodyTruncated ||
+			x.BodyFullLoaded != y.BodyFullLoaded ||
+			x.Unread != y.Unread ||
+			x.Starred != y.Starred ||
+			x.Archived != y.Archived ||
+			x.Deleted != y.Deleted ||
+			x.FolderRole != y.FolderRole ||
+			x.HasAttach != y.HasAttach ||
+			x.AvatarText != y.AvatarText ||
+			!x.Date.Equal(y.Date) ||
+			len(x.BodyText) != len(y.BodyText) ||
+			len(x.BodyHTML) != len(y.BodyHTML) ||
+			len(x.Attachments) != len(y.Attachments) ||
+			!slices.Equal(x.FolderIDs, y.FolderIDs) ||
+			!slices.Equal(x.To, y.To) ||
+			!slices.Equal(x.Cc, y.Cc) ||
+			x.BodyText != y.BodyText ||
+			x.BodyHTML != y.BodyHTML {
+			return false
+		}
+		for j := range x.Attachments {
+			if x.Attachments[j] != y.Attachments[j] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// messageRowVisualEqual 比较单封邮件在列表行上展示的视觉字段，确保非视觉字段变更不触发虚拟列表行内重算。
+func messageRowVisualEqual(a, b mail.Message) bool {
+	return a.ID == b.ID &&
+		a.AccountID == b.AccountID &&
+		a.AccountLabel == b.AccountLabel &&
+		a.AccountColorHex == b.AccountColorHex &&
+		a.FromName == b.FromName &&
+		a.FromEmail == b.FromEmail &&
+		a.AvatarText == b.AvatarText &&
+		a.Subject == b.Subject &&
+		a.Snippet == b.Snippet &&
+		a.Unread == b.Unread &&
+		a.Starred == b.Starred &&
+		a.HasAttach == b.HasAttach &&
+		a.Date.Equal(b.Date)
 }

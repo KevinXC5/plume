@@ -11,10 +11,10 @@ import (
 )
 
 func main() {
-	// 桌面端轻量化内存水位控制：温和收紧 GC 触发阈值并设 160MB 软上限，
-	// 防止同步大邮件产生数百 MB 堆膨胀滞留，同时保持静置零 CPU 与交互流畅。
-	debug.SetGCPercent(45)
-	debug.SetMemoryLimit(160 << 20)
+	// 桌面端极致轻量化内存水位控制：配合列表虚拟滚动与按需 WebView，收紧 GC 触发阈值并设 96MB 软上限，
+	// 防止同步大邮件产生堆膨胀滞留，同时保持静置零 CPU 与交互丝滑流畅。
+	debug.SetGCPercent(40)
+	debug.SetMemoryLimit(96 << 20)
 
 	// 过滤 macOS Finder/LaunchServices 注入的 -psn_* 参数避免 flag.Parse 报错。
 	args := make([]string, 0, len(os.Args))

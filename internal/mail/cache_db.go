@@ -133,8 +133,8 @@ func (m *MailDB) initSchema() error {
 		`PRAGMA synchronous = NORMAL;`,
 		`PRAGMA foreign_keys = ON;`,
 		`PRAGMA busy_timeout = 5000;`,
-		`PRAGMA temp_store = MEMORY;`,
-		`PRAGMA cache_size = -8000;`,
+		`PRAGMA temp_store = DEFAULT;`,
+		`PRAGMA cache_size = -3000;`,
 	}
 	for _, p := range pragmas {
 		if _, err := m.db.Exec(p); err != nil {
@@ -1552,10 +1552,29 @@ func (m *MailDB) ClearAll() error {
 	}
 	_, _ = m.db.Exec(`VACUUM;`)
 	_, _ = m.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
+	_, _ = m.db.Exec(`PRAGMA shrink_memory;`)
 	if m.partsDir != "" {
 		_ = os.RemoveAll(m.partsDir)
 	}
 	return nil
+}
+
+// ShrinkMemory 收缩 SQLite 内存页缓存并按需截断 WAL，适合窗口隐藏后台休眠或大批量同步完成后调用。
+func (m *MailDB) ShrinkMemory(truncateWAL bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.db == nil {
+		return
+	}
+	if truncateWAL {
+		_, _ = m.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
+	} else {
+		_, _ = m.db.Exec(`PRAGMA wal_checkpoint(PASSIVE);`)
+	}
+	_, _ = m.db.Exec(`PRAGMA shrink_memory;`)
 }
 
 // TrashOriginRecord 记录移入废纸篓前邮件的原始文件夹，便于在废纸篓中一键还原回原目录。

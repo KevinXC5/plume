@@ -10,16 +10,23 @@ import (
 )
 
 var (
-	dockIconOnce sync.Once
-	selSharedApp objc.SEL
-	selDataBytes objc.SEL
-	selAlloc     objc.SEL
-	selInitData  objc.SEL
-	selSetIcon   objc.SEL
-	selRelease   objc.SEL
-	clsNSApp     objc.Class
-	clsNSData    objc.Class
-	clsNSImage   objc.Class
+	dockIconOnce     sync.Once
+	selSharedApp     objc.SEL
+	selDataBytes     objc.SEL
+	selAlloc         objc.SEL
+	selInitData      objc.SEL
+	selSetIcon       objc.SEL
+	selRelease       objc.SEL
+	selIsHidden      objc.SEL
+	clsNSApp         objc.Class
+	clsNSData        objc.Class
+	clsNSImage       objc.Class
+
+	appVisOnce      sync.Once
+	appVisMu        sync.Mutex
+	appVisObserver  objc.ID
+	appVisOnHide    func()
+	appVisOnUnhide  func()
 )
 
 func initDockIconSelectors() {
@@ -33,7 +40,97 @@ func initDockIconSelectors() {
 		selInitData = objc.RegisterName("initWithData:")
 		selSetIcon = objc.RegisterName("setApplicationIconImage:")
 		selRelease = objc.RegisterName("release")
+		selIsHidden = objc.RegisterName("isHidden")
 	})
+}
+
+func makeNSString(s string) objc.ID {
+	cls := objc.GetClass("NSString")
+	if cls == 0 {
+		return 0
+	}
+	b := append([]byte(s), 0)
+	return objc.ID(cls).Send(objc.RegisterName("stringWithUTF8String:"), unsafe.Pointer(&b[0]))
+}
+
+// watchPlatformAppVisibility 监听 macOS 原生 NSApplicationDidHideNotification / NSApplicationDidUnhideNotification，
+// 零轮询精准感知 Cmd+H、Dock 隐藏与应用恢复事件（纯 Go 零 CGO，需在主线程调用）。
+func watchPlatformAppVisibility(onHide, onUnhide func()) {
+	appVisMu.Lock()
+	appVisOnHide = onHide
+	appVisOnUnhide = onUnhide
+	appVisMu.Unlock()
+
+	appVisOnce.Do(func() {
+		selOnHide := objc.RegisterName("onAppDidHide:")
+		selOnUnhide := objc.RegisterName("onAppDidUnhide:")
+		cls, err := objc.RegisterClass(
+			"PlumeAppVisibilityObserver",
+			objc.GetClass("NSObject"),
+			nil,
+			nil,
+			[]objc.MethodDef{
+				{
+					Cmd: selOnHide,
+					Fn: func(_ objc.ID, _ objc.SEL, _ objc.ID) {
+						appVisMu.Lock()
+						fn := appVisOnHide
+						appVisMu.Unlock()
+						if fn != nil {
+							fn()
+						}
+					},
+				},
+				{
+					Cmd: selOnUnhide,
+					Fn: func(_ objc.ID, _ objc.SEL, _ objc.ID) {
+						appVisMu.Lock()
+						fn := appVisOnUnhide
+						appVisMu.Unlock()
+						if fn != nil {
+							fn()
+						}
+					},
+				},
+			},
+		)
+		if err != nil || cls == 0 {
+			return
+		}
+		obs := objc.ID(cls).Send(objc.RegisterName("alloc")).Send(objc.RegisterName("init"))
+		if obs == 0 {
+			return
+		}
+		appVisObserver = obs
+		clsCenter := objc.GetClass("NSNotificationCenter")
+		if clsCenter == 0 {
+			return
+		}
+		center := objc.ID(clsCenter).Send(objc.RegisterName("defaultCenter"))
+		if center == 0 {
+			return
+		}
+		selAdd := objc.RegisterName("addObserver:selector:name:object:")
+		if nHide := makeNSString("NSApplicationDidHideNotification"); nHide != 0 {
+			center.Send(selAdd, obs, selOnHide, nHide, objc.ID(0))
+		}
+		if nUnhide := makeNSString("NSApplicationDidUnhideNotification"); nUnhide != 0 {
+			center.Send(selAdd, obs, selOnUnhide, nUnhide, objc.ID(0))
+		}
+	})
+}
+
+// isPlatformAppHidden 返回 macOS 当前应用是否处于 Cmd+H / 系统级隐藏状态（纯 Go 零 CGO，需在主线程调用）。
+func isPlatformAppHidden() bool {
+	initDockIconSelectors()
+	if clsNSApp == 0 || selSharedApp == 0 || selIsHidden == 0 {
+		return false
+	}
+	nsApp := objc.ID(clsNSApp).Send(selSharedApp)
+	if nsApp == 0 {
+		return false
+	}
+	return byte(nsApp.Send(selIsHidden)) != 0
 }
 
 // applyPlatformAppIcon 在 macOS 运行时根据当前深浅色动态切换 Dock 应用图标（纯 Go 零 CGO）。

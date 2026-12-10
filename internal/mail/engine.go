@@ -3818,3 +3818,14 @@ func (e *Engine) ClearLocalCache() {
 	runtime.GC()
 	debug.FreeOSMemory()
 }
+
+// ReclaimMemory 在窗口隐藏进入后台休眠或大批量同步完成后温和回收 SQLite 页缓存与 Go 空闲内存页。
+func (e *Engine) ReclaimMemory(aggressive bool) {
+	if e != nil && e.db != nil {
+		e.db.ShrinkMemory(aggressive)
+	}
+	if aggressive {
+		runtime.GC()
+	}
+	debug.FreeOSMemory()
+}

@@ -473,3 +473,46 @@ func TestLoadBodyHTMLRawAndResolveInlineImage(t *testing.T) {
 		t.Fatalf("ExpandInlineImages 还原结果不一致: got len=%d want len=%d", len(expanded), len(rawHTML))
 	}
 }
+
+func TestMailDBShrinkMemoryAndBoundedLiteral(t *testing.T) {
+	db, err := OpenMailDB(filepath.Join(t.TempDir(), "mail.db"))
+	if err != nil {
+		t.Fatalf("OpenMailDB failed: %v", err)
+	}
+	defer db.Close()
+
+	err = db.UpsertMessages([]Message{{
+		ID:        "acct-shrink:INBOX:1",
+		RemoteID:  "1",
+		AccountID: "acct-shrink",
+		Subject:   "收缩测试",
+		BodyHTML:  "<p>" + strings.Repeat("hello ", 400) + "</p>",
+		Date:      time.Now(),
+		FolderIDs: []string{"INBOX"},
+	}})
+	if err != nil {
+		t.Fatalf("UpsertMessages failed: %v", err)
+	}
+
+	// 验证轻度与深度收缩均不影响后续正文按需读取
+	db.ShrinkMemory(false)
+	db.ShrinkMemory(true)
+
+	got, err := db.LoadBodyHTML("acct-shrink:INBOX:1")
+	if err != nil || !strings.Contains(got, "hello") {
+		t.Fatalf("ShrinkMemory 后正文读取异常: err=%v len=%d", err, len(got))
+	}
+
+	// 验证 readBoundedLiteral 对超长流截断并排空剩余字节，避免 IMAP 帧错位
+	src := strings.NewReader(strings.Repeat("x", 1024))
+	limited, err := readBoundedLiteral(src, 128)
+	if err != nil {
+		t.Fatalf("readBoundedLiteral failed: %v", err)
+	}
+	if len(limited) != 128 {
+		t.Fatalf("expected 128 bytes, got %d", len(limited))
+	}
+	if src.Len() != 0 {
+		t.Fatalf("超出上限的剩余字节应已安全排空，实际剩余=%d", src.Len())
+	}
+}

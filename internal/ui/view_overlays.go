@@ -737,7 +737,7 @@ func renderComposeDialog(m *MailModel) {
 					return hasQuote.Get() && m.composeIncludeQuote.Get()
 				})
 				hasQuotedHTML := myui.NewMemo(func() bool {
-					return m.composeQuoteView != nil && strings.TrimSpace(m.composeQuotedHTML.Get()) != ""
+					return (m.composeQuoteCapable || m.composeQuoteView.Get() != nil) && strings.TrimSpace(m.composeQuotedHTML.Get()) != ""
 				})
 				hasQuotedMeta := myui.NewMemo(func() bool {
 					return hasQuotedHTML.Get() && strings.TrimSpace(m.composeQuotedMeta.Get()) != ""
@@ -792,7 +792,11 @@ func renderComposeDialog(m *MailModel) {
 										s.Overflow(s.Clip),
 										s.Background(colMainBg),
 									).Children(func() {
-										myui.WebView(m.composeQuoteView).Style(s.Width(s.Fill), s.Height(s.Fill))
+										myui.DynamicOn(m.composeQuoteView.Get, func(wv *mygo.WebView) {
+											if wv != nil {
+												myui.WebView(wv).Style(s.Width(s.Fill), s.Height(s.Fill))
+											}
+										})
 									})
 								}, func() {
 									myui.Text(m.composeQuotedBody).Style(

@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo"
 	myui "github.com/egoist/mygo/ui"
 
+	"github.com/KevinXC5/plume/internal/ai"
 	"github.com/KevinXC5/plume/internal/mail"
 	"github.com/KevinXC5/plume/internal/store"
 )
@@ -1874,8 +1875,8 @@ func TestInlineImageProtocolHandler(t *testing.T) {
 	if ct := rec.Header().Get("Content-Type"); ct != "image/png" {
 		t.Fatalf("expected image/png, got %q", ct)
 	}
-	if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
-		t.Fatalf("expected immutable Cache-Control, got %q", cc)
+	if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Fatalf("expected no-store Cache-Control to avoid WebKit duplicate image cache bloat, got %q", cc)
 	}
 	if !bytes.Equal(rec.Body.Bytes(), pngBytes) {
 		t.Fatalf("returned binary mismatch: got %d want %d", rec.Body.Len(), len(pngBytes))
@@ -2193,6 +2194,135 @@ func TestAllUnreadKeepsOpenedMessageUntilLeaveOrRefresh(t *testing.T) {
 	tt.Advance(150 * time.Millisecond)
 	if len(m.filteredMessages.Peek()) != 0 {
 		t.Fatalf("主动执行标为已读后应立即移出未读列表，实际剩余=%d", len(m.filteredMessages.Peek()))
+	}
+	assertZeroSignalViolations(t, tt)
+}
+
+func TestAISummaryCacheBoundedLRU(t *testing.T) {
+	m := NewMailModel(nil, true)
+	total := maxCachedAISummaries + 16
+	for i := 0; i < total; i++ {
+		id := fmt.Sprintf("msg-%03d", i)
+		m.putAISummaryCache(id, ai.SummaryResult{Summary: "摘要 " + id})
+	}
+	cache := m.aiSummaries.Peek()
+	if len(cache) != maxCachedAISummaries {
+		t.Fatalf("AI 摘要缓存应严格控制在上限 %d 条，实际=%d", maxCachedAISummaries, len(cache))
+	}
+	if _, ok := cache["msg-000"]; ok {
+		t.Fatalf("最旧的 msg-000 应被淘汰")
+	}
+	latestID := fmt.Sprintf("msg-%03d", total-1)
+	if _, ok := cache[latestID]; !ok {
+		t.Fatalf("最新的 %s 应保留在缓存中", latestID)
+	}
+}
+
+func TestStateEqualitySkipsNoopBackgroundReload(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	a1 := []mail.AccountConfig{{ID: "acc-1", Email: "a@example.com", Label: "工作", LastSyncAt: now}}
+	a2 := []mail.AccountConfig{{ID: "acc-1", Email: "a@example.com", Label: "工作", LastSyncAt: now.Add(5 * time.Minute)}}
+	if !accountsEqual(a1, a2) {
+		t.Fatalf("仅 LastSyncAt 更新不应触发账号信号重算")
+	}
+	a2[0].LastError = "timeout"
+	if accountsEqual(a1, a2) {
+		t.Fatalf("LastError 变更必须被 accountsEqual 识别")
+	}
+
+	m1 := []mail.Message{{
+		ID:        "m1",
+		AccountID: "acc-1",
+		Subject:   "Hello",
+		Snippet:   "World",
+		Unread:    true,
+		Date:      now,
+		FolderIDs: []string{"INBOX"},
+	}}
+	m2 := append([]mail.Message(nil), m1...)
+	m2[0].FolderIDs = []string{"INBOX"}
+	if !messagesEqual(m1, m2) {
+		t.Fatalf("内容完全相同的邮件切片应判定相等")
+	}
+	m2[0].Unread = false
+	if messagesEqual(m1, m2) {
+		t.Fatalf("Unread 状态变更必须被 messagesEqual 识别")
+	}
+}
+
+func TestVirtualListAndWebViewLazyRelease(t *testing.T) {
+	m := NewMailModel(nil, false)
+	now := time.Now()
+	const total = 400
+	msgs := make([]mail.Message, 0, total)
+	for i := 0; i < total; i++ {
+		bodyHTML := ""
+		if i == 0 {
+			bodyHTML = "<p>富文本邮件</p>"
+		}
+		msgs = append(msgs, mail.Message{
+			ID:         fmt.Sprintf("v-%03d", i),
+			AccountID:  "acc-1",
+			FromName:   fmt.Sprintf("发件人 %03d", i),
+			FromEmail:  fmt.Sprintf("user%03d@example.com", i),
+			Subject:    fmt.Sprintf("虚拟列表邮件主题 %03d", i),
+			Snippet:    "摘要内容",
+			BodyText:   "纯文本正文",
+			BodyHTML:   bodyHTML,
+			Date:       now.Add(-time.Duration(i) * time.Minute),
+			Unread:     i%2 == 0,
+			FolderRole: mail.RoleInbox,
+			FolderIDs:  []string{"INBOX"},
+		})
+	}
+	m.accounts.Set([]mail.AccountConfig{{ID: "acc-1", Label: "测试", Email: "me@example.com", ColorHex: "#2563EB"}})
+	m.foldersByAcct.Set(map[string][]mail.Folder{
+		"acc-1": {{ID: "INBOX", AccountID: "acc-1", Name: "收件箱", Role: mail.RoleInbox}},
+	})
+	m.messages.Set(msgs)
+	m.selectedID.Set("v-000")
+
+	var loadedHTML, releasedHTML, loadedQuote, releasedQuote int
+	m.onLoadMessageHTML = func(_ mail.Message, _ bool) { loadedHTML++ }
+	m.onReleaseHTMLView = func() { releasedHTML++ }
+	m.onLoadComposeQuoteHTML = func(_ string, _ bool) { loadedQuote++ }
+	m.onReleaseComposeQuoteView = func() { releasedQuote++ }
+
+	tt := myui.NewTester(BuildAppView(m), 1400, 860)
+	tt.Advance(150 * time.Millisecond)
+
+	// 虚拟滚动应仅挂载可视区附近行：顶部首封存在，尾部第 399 封尚未挂载
+	if !tt.HasText("虚拟列表邮件主题 000") {
+		t.Fatalf("虚拟列表应渲染首屏可见邮件 v-000")
+	}
+	if tt.HasText("虚拟列表邮件主题 399") {
+		t.Fatalf("虚拟列表不应全量挂载屏幕外第 400 封邮件 v-399")
+	}
+
+	// 切到纯文本邮件 v-001 应触发阅读器 WebView 释放回调；再切回富文本 v-000 应触发按需加载
+	m.SelectMessage("v-001")
+	tt.Advance(100 * time.Millisecond)
+	if releasedHTML == 0 {
+		t.Fatalf("切换到纯文本邮件后应触发 onReleaseHTMLView")
+	}
+	m.SelectMessage("v-000")
+	tt.Advance(100 * time.Millisecond)
+	if loadedHTML == 0 {
+		t.Fatalf("切回 HTML 邮件后应触发 onLoadMessageHTML 按需重建/加载")
+	}
+
+	// 打开带 HTML 原文的写信弹窗应按需加载，关闭后应立刻触发释放回调
+	m.composeQuotedHTML.Set("<table><tr><td>原文</td></tr></table>")
+	m.composeIncludeQuote.Set(true)
+	m.composeOpen.Set(true)
+	tt.Advance(100 * time.Millisecond)
+	if loadedQuote == 0 {
+		t.Fatalf("打开含 HTML 引用的写信弹窗应按需触发 onLoadComposeQuoteHTML")
+	}
+	m.composeOpen.Set(false)
+	tt.Advance(100 * time.Millisecond)
+	if releasedQuote == 0 {
+		t.Fatalf("关闭写信弹窗后应立即触发 onReleaseComposeQuoteView 销毁 WebView")
 	}
 	assertZeroSignalViolations(t, tt)
 }

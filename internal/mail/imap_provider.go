@@ -88,6 +88,25 @@ func closeIMAPClientSafe(c *imapclient.Client, conn deadlineCloser) {
 	}
 }
 
+const maxIMAPFetchLiteralBytes = 32 << 20 // 单次 IMAP literal 内存保护上限 32 MiB，防超大附件瞬时撑爆内存
+
+// readBoundedLiteral 安全读取 IMAP literal 字节流：最多保留 limit 字节，超出部分排空以保持连接协议帧完整。
+func readBoundedLiteral(r io.Reader, limit int64) ([]byte, error) {
+	if r == nil {
+		return nil, nil
+	}
+	b, err := io.ReadAll(io.LimitReader(r, limit))
+	if err != nil {
+		return b, err
+	}
+	if int64(len(b)) >= limit {
+		if _, derr := io.Copy(io.Discard, r); derr != nil {
+			return b, derr
+		}
+	}
+	return b, nil
+}
+
 // collectFetchSafe 安全收集 IMAP FETCH 响应，规避 go-imap/v2 在读取正文 literal 途中遭遇断线/超时/取消时，
 // 因 FetchMessageData.Collect() 触发 defer discard() 与 handleFetch 相互等待导致的永久死锁：
 // 一旦读取 literal 发生错误或 ctx 已取消，直接返回（不调用 discard/Close），交由外层销毁断连并毫秒级退出。
@@ -115,7 +134,7 @@ func collectFetchSafe(ctx context.Context, cmd *imapclient.FetchCommand) ([]*ima
 				var b []byte
 				if v.Literal != nil {
 					var err error
-					b, err = io.ReadAll(v.Literal)
+					b, err = readBoundedLiteral(v.Literal, maxIMAPFetchLiteralBytes)
 					if err != nil {
 						if cerr := ctx.Err(); cerr != nil {
 							return out, cerr
@@ -131,7 +150,7 @@ func collectFetchSafe(ctx context.Context, cmd *imapclient.FetchCommand) ([]*ima
 				var b []byte
 				if v.Literal != nil {
 					var err error
-					b, err = io.ReadAll(v.Literal)
+					b, err = readBoundedLiteral(v.Literal, maxIMAPFetchLiteralBytes)
 					if err != nil {
 						if cerr := ctx.Err(); cerr != nil {
 							return out, cerr

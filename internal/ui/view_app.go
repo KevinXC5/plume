@@ -118,6 +118,9 @@ func BuildAppView(m *MailModel) func() {
 				return
 			}
 			if next.plain || !next.hasHTML {
+				if m.onReleaseHTMLView != nil {
+					m.onReleaseHTMLView()
+				}
 				return
 			}
 			if cur := m.selectedMessage.Peek(); cur != nil && cur.HasHTML() {
@@ -155,14 +158,20 @@ func BuildAppView(m *MailModel) func() {
 				htmlHead: head,
 			}
 		}, func(next, prev composeQuoteKey) {
-			if next == prev || m.onLoadComposeQuoteHTML == nil {
+			if next == prev {
 				return
 			}
 			if !next.open || !next.include || next.htmlLen == 0 {
-				m.onLoadComposeQuoteHTML("", next.dark)
+				if m.onReleaseComposeQuoteView != nil {
+					m.onReleaseComposeQuoteView()
+				} else if m.onLoadComposeQuoteHTML != nil {
+					m.onLoadComposeQuoteHTML("", next.dark)
+				}
 				return
 			}
-			m.onLoadComposeQuoteHTML(m.composeQuotedHTML.Peek(), next.dark)
+			if m.onLoadComposeQuoteHTML != nil {
+				m.onLoadComposeQuoteHTML(m.composeQuotedHTML.Peek(), next.dark)
+			}
 		})
 
 		// 全局快捷键

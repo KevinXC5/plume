@@ -1132,7 +1132,7 @@ func renderAISummaryCard(m *MailModel, emailID string) {
 
 func renderEmailBodyContent(m *MailModel, email mail.Message) {
 	useHTML := myui.NewMemo(func() bool {
-		return email.HasHTML() && m.htmlView != nil && !m.preferPlainText.Get()
+		return email.HasHTML() && (m.htmlViewCapable || m.htmlView.Get() != nil) && !m.preferPlainText.Get()
 	})
 	myui.Show(useHTML, func() {
 		myui.Box().Style(
@@ -1148,7 +1148,11 @@ func renderEmailBodyContent(m *MailModel, email mail.Message) {
 			s.Overflow(s.Clip),
 			s.Background(colMainBg),
 		).Children(func() {
-			myui.WebView(m.htmlView).Style(s.Width(s.Fill), s.Height(s.Fill))
+			myui.DynamicOn(m.htmlView.Get, func(wv *mygo.WebView) {
+				if wv != nil {
+					myui.WebView(wv).Style(s.Width(s.Fill), s.Height(s.Fill))
+				}
+			})
 		})
 	}, func() {
 		renderPlainTextBody(email.BodyText)
@@ -1157,7 +1161,7 @@ func renderEmailBodyContent(m *MailModel, email mail.Message) {
 
 func renderEmailBodyContentLive(m *MailModel, liveMsg *myui.Memo[mail.Message]) {
 	useHTML := myui.NewMemo(func() bool {
-		return liveMsg.Get().HasHTML() && m.htmlView != nil && !m.preferPlainText.Get()
+		return liveMsg.Get().HasHTML() && (m.htmlViewCapable || m.htmlView.Get() != nil) && !m.preferPlainText.Get()
 	})
 	plainBody := myui.NewMemo(func() string {
 		return liveMsg.Get().BodyText
@@ -1176,7 +1180,11 @@ func renderEmailBodyContentLive(m *MailModel, liveMsg *myui.Memo[mail.Message]) 
 			s.Overflow(s.Clip),
 			s.Background(colMainBg),
 		).Children(func() {
-			myui.WebView(m.htmlView).Style(s.Width(s.Fill), s.Height(s.Fill))
+			myui.DynamicOn(m.htmlView.Get, func(wv *mygo.WebView) {
+				if wv != nil {
+					myui.WebView(wv).Style(s.Width(s.Fill), s.Height(s.Fill))
+				}
+			})
 		})
 	}, func() {
 		myui.DynamicOn(plainBody.Get, func(body string) {
