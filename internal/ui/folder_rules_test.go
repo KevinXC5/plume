@@ -148,6 +148,8 @@ func TestSidebarBadgeIndexAccuracy(t *testing.T) {
 			{ID: "INBOX", AccountID: "a1", Name: "收件箱", Role: mail.RoleInbox, Unread: 5},
 			{ID: "品质服务部", AccountID: "a1", Name: "品质服务部", Role: mail.RoleCustom, Unread: 3},
 			{ID: "未同步目录", AccountID: "a1", Name: "未同步目录", Role: mail.RoleCustom, Unread: 4},
+			{ID: "垃圾邮件", AccountID: "a1", Name: "垃圾邮件", Role: mail.RoleSpam, Unread: 1},
+			{ID: "Sent", AccountID: "a1", Name: "已发送", Role: mail.RoleSent, Unread: 1},
 			{ID: "Trash", AccountID: "a1", Name: "已删除", Role: mail.RoleTrash, Unread: 2},
 		},
 	}
@@ -156,22 +158,32 @@ func TestSidebarBadgeIndexAccuracy(t *testing.T) {
 		{ID: "a1:2", AccountID: "a1", Unread: false, Starred: true, FolderRole: mail.RoleInbox, FolderIDs: []string{"INBOX"}},
 		{ID: "a1:3", AccountID: "a1", Unread: true, FolderRole: mail.RoleCustom, FolderIDs: []string{"品质服务部"}},
 		{ID: "a1:4", AccountID: "a1", Unread: true, Deleted: true, FolderRole: mail.RoleTrash, FolderIDs: []string{"Trash"}},
+		{ID: "a1:5", AccountID: "a1", Unread: true, FolderRole: mail.RoleSpam, FolderIDs: []string{"垃圾邮件"}},
+		{ID: "a1:6", AccountID: "a1", Unread: true, FolderRole: mail.RoleSent, FolderIDs: []string{"Sent"}},
 	}
 	idx := computeSidebarBadgeIndex(msgs, foldersByAcct)
 	if idx.inboxUnread != 1 || idx.allUnread != 2 || idx.flaggedCount != 1 {
 		t.Fatalf("全局计数不符: %+v", idx)
 	}
-	// a1 本地未读 2（INBOX 1 + 品质服务部 1）+ 远端未同步目录 4 = 6
-	if idx.acctUnread["a1"] != 6 {
-		t.Fatalf("账号未读数应为 6，实际=%d", idx.acctUnread["a1"])
+	// a1 子文件夹展示角标总和：INBOX(1) + 品质服务部(1) + 未同步目录(4) + 垃圾邮件(1) = 7，账号行严格等于子文件夹总和
+	subSum := 0
+	for _, f := range foldersByAcct["a1"] {
+		subSum += idx.folderUnread[acctFolderKey{acctID: "a1", folderID: f.ID}]
+	}
+	if idx.acctUnread["a1"] != 7 || idx.acctUnread["a1"] != subSum {
+		t.Fatalf("账号未读数应严格等于子文件夹角标总和 7，实际 acct=%d subSum=%d", idx.acctUnread["a1"], subSum)
 	}
 	if idx.folderUnread[acctFolderKey{acctID: "a1", folderID: "INBOX"}] != 1 ||
 		idx.folderUnread[acctFolderKey{acctID: "a1", folderID: "品质服务部"}] != 1 ||
-		idx.folderUnread[acctFolderKey{acctID: "a1", folderID: "未同步目录"}] != 4 {
+		idx.folderUnread[acctFolderKey{acctID: "a1", folderID: "未同步目录"}] != 4 ||
+		idx.folderUnread[acctFolderKey{acctID: "a1", folderID: "垃圾邮件"}] != 1 {
 		t.Fatalf("文件夹未读数不符: %+v", idx.folderUnread)
 	}
-	if idx.folderUnread[acctFolderKey{acctID: "a1", folderID: "Trash"}] != 0 {
-		t.Fatalf("废纸篓不应显示未读徽章，实际=%d", idx.folderUnread[acctFolderKey{acctID: "a1", folderID: "Trash"}])
+	if idx.folderUnread[acctFolderKey{acctID: "a1", folderID: "Trash"}] != 0 ||
+		idx.folderUnread[acctFolderKey{acctID: "a1", folderID: "Sent"}] != 0 {
+		t.Fatalf("废纸篓与已发送不应显示未读徽章，实际 Trash=%d Sent=%d",
+			idx.folderUnread[acctFolderKey{acctID: "a1", folderID: "Trash"}],
+			idx.folderUnread[acctFolderKey{acctID: "a1", folderID: "Sent"}])
 	}
 }
 

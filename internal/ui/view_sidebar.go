@@ -750,7 +750,7 @@ func renderSidebarAccountTree(m *MailModel, acct sidebarAccountItem) {
 					// O(1) 复用单趟扫描徽章索引，消除每个文件夹行重复全量扫描邮件列表
 					folderBadgeKey := acctFolderKey{acctID: acctID, folderID: folderID}
 					folderUnread := myui.NewMemo(func() int {
-						if folderRole == mail.RoleSent || folderRole == mail.RoleDrafts || folderRole == mail.RoleTrash || folderRole == mail.RoleSpam {
+						if !folderShowsUnreadBadge(folderRole) {
 							return 0
 						}
 						return m.sidebarBadges.Get().folderUnread[folderBadgeKey]

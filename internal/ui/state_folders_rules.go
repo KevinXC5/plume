@@ -756,6 +756,18 @@ func copyBoolMap(src map[string]bool) map[string]bool {
 	return out
 }
 
+// folderShowsUnreadBadge 定义侧边栏子文件夹是否展示未读角标，同时作为账号未读汇总的统一口径，
+// 确保账号行未读数与展开后各子文件夹角标严格一致：收件箱、自定义目录与垃圾邮件均展示未读角标，
+// 已发送、草稿箱、已删除与归档不计入未读角标。
+func folderShowsUnreadBadge(role mail.FolderRole) bool {
+	switch role {
+	case mail.RoleSent, mail.RoleDrafts, mail.RoleTrash, mail.RoleArchive:
+		return false
+	default:
+		return true
+	}
+}
+
 // computeSidebarBadgeIndex 单趟线性扫描汇总全部快捷视图、账号及文件夹的未读与徽章计数，
 // 使用零分配结构体复合键消除热循环内的字符串拼接与重复扫描，将时间复杂度从 O((A+F+4)*N) 降至 O(N)。
 func computeSidebarBadgeIndex(msgs []mail.Message, foldersByAcct map[string][]mail.Folder) sidebarBadgeIndex {
@@ -795,6 +807,7 @@ func computeSidebarBadgeIndex(msgs []mail.Message, foldersByAcct map[string][]ma
 
 	folderHasLocal := make(map[acctFolderKey]bool, 32)
 	folderLocalUnread := make(map[acctFolderKey]int, 32)
+	acctFallbackUnread := make(map[string]int, len(foldersByAcct)+2)
 	acctInboxSynced := make(map[string]bool, len(foldersByAcct)+2)
 
 	for i := range msgs {
@@ -802,7 +815,11 @@ func computeSidebarBadgeIndex(msgs []mail.Message, foldersByAcct map[string][]ma
 
 		// 1. 顶部全局快捷视图统计
 		if !msg.Deleted {
-			if msg.Unread && !msg.Archived && msg.FolderRole != mail.RoleSpam {
+			if msg.Unread && !msg.Archived &&
+				msg.FolderRole != mail.RoleSpam &&
+				msg.FolderRole != mail.RoleTrash &&
+				msg.FolderRole != mail.RoleSent &&
+				msg.FolderRole != mail.RoleDrafts {
 				if dedupHit(&seenUnread, msg) {
 					res.allUnread++
 				}
@@ -818,10 +835,11 @@ func computeSidebarBadgeIndex(msgs []mail.Message, foldersByAcct map[string][]ma
 			}
 		}
 
-		// 2. 账号级与文件夹级本地未读统计（零字符串分配）
+		// 2. 文件夹级本地未读统计（统一按 folderShowsUnreadBadge 口径对齐）
 		acctID := msg.AccountID
-		if msg.Unread && !msg.Deleted && !msg.Archived {
-			res.acctUnread[acctID]++
+		countForFolderBadge := msg.Unread && !msg.Deleted && !msg.Archived && folderShowsUnreadBadge(msg.FolderRole)
+		if countForFolderBadge {
+			acctFallbackUnread[acctID]++
 		}
 		if msg.FolderRole == mail.RoleInbox {
 			acctInboxSynced[acctID] = true
@@ -829,7 +847,7 @@ func computeSidebarBadgeIndex(msgs []mail.Message, foldersByAcct map[string][]ma
 		for _, fid := range msg.FolderIDs {
 			fk := acctFolderKey{acctID: acctID, folderID: fid}
 			folderHasLocal[fk] = true
-			if msg.Unread && !msg.Deleted {
+			if countForFolderBadge {
 				folderLocalUnread[fk]++
 			}
 		}
@@ -851,35 +869,53 @@ func computeSidebarBadgeIndex(msgs []mail.Message, foldersByAcct map[string][]ma
 		}
 	}
 
-	// 3. 结合尚未同步的远端文件夹 UNSEEN 计数补齐账号与文件夹未读数（仅遍历几十个目录）
+	// 3. 结合尚未同步的远端文件夹 UNSEEN 计数计算每个子文件夹最终角标，
+	// 并直接按可见子文件夹角标求和得到账号行角标，确保「账号行角标 == 下方所有子文件夹角标总和」。
 	syncedLower := make(map[acctFolderKey]bool, len(folderHasLocal))
 	for fk := range folderHasLocal {
 		syncedLower[acctFolderKey{acctID: fk.acctID, folderID: strings.ToLower(strings.TrimSpace(fk.folderID))}] = true
 	}
+	localUnreadLower := make(map[acctFolderKey]int, len(folderLocalUnread))
+	for fk, n := range folderLocalUnread {
+		localUnreadLower[acctFolderKey{acctID: fk.acctID, folderID: strings.ToLower(strings.TrimSpace(fk.folderID))}] += n
+	}
 
 	for acctID, folders := range foldersByAcct {
+		acctTotal := 0
 		for _, f := range folders {
-			if f.Role == mail.RoleSent || f.Role == mail.RoleDrafts || f.Role == mail.RoleTrash || f.Role == mail.RoleSpam {
+			if !folderShowsUnreadBadge(f.Role) {
 				continue
 			}
 			fk := acctFolderKey{acctID: acctID, folderID: f.ID}
-			if folderHasLocal[fk] {
-				if n := folderLocalUnread[fk]; n > 0 {
-					res.folderUnread[fk] = n
-				}
-			} else if f.Unread > 0 {
-				res.folderUnread[fk] = f.Unread
+			low := strings.ToLower(strings.TrimSpace(f.ID))
+			lowKey := acctFolderKey{acctID: acctID, folderID: low}
+			var unread int
+			switch {
+			case folderHasLocal[fk]:
+				unread = folderLocalUnread[fk]
+			case (low == "inbox" && acctInboxSynced[acctID]) || syncedLower[lowKey]:
+				// 大小写不一致但本地已同步该目录时以本地精确计数为准，避免叠加过期远端 UNSEEN
+				unread = localUnreadLower[lowKey]
+			case f.Unread > 0:
+				unread = f.Unread
 			}
-			if f.Unread > 0 && (f.Role == mail.RoleInbox || f.Role == mail.RoleCustom) {
-				low := strings.ToLower(strings.TrimSpace(f.ID))
-				if !(low == "inbox" && acctInboxSynced[acctID]) && !syncedLower[acctFolderKey{acctID: acctID, folderID: low}] {
-					res.acctUnread[acctID] += f.Unread
-				}
+			if unread > 0 {
+				res.folderUnread[fk] = unread
+				acctTotal += unread
 			}
+		}
+		if acctTotal > 0 {
+			res.acctUnread[acctID] = acctTotal
+		}
+	}
+	// 尚未加载出文件夹列表的账号兜底使用本地统计
+	for acctID, n := range acctFallbackUnread {
+		if n > 0 && len(foldersByAcct[acctID]) == 0 {
+			res.acctUnread[acctID] = n
 		}
 	}
 	for fk, n := range folderLocalUnread {
-		if n > 0 {
+		if n > 0 && len(foldersByAcct[fk.acctID]) == 0 {
 			if _, exists := res.folderUnread[fk]; !exists {
 				res.folderUnread[fk] = n
 			}

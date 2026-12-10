@@ -1484,7 +1484,11 @@ func matchQuickView(e mail.Message, v QuickViewID) bool {
 	case ViewSent:
 		return !e.Deleted && e.FolderRole == mail.RoleSent
 	case ViewAllUnread:
-		return !e.Archived && !e.Deleted && e.Unread && e.FolderRole != mail.RoleSpam
+		return !e.Archived && !e.Deleted && e.Unread &&
+			e.FolderRole != mail.RoleSpam &&
+			e.FolderRole != mail.RoleTrash &&
+			e.FolderRole != mail.RoleSent &&
+			e.FolderRole != mail.RoleDrafts
 	case ViewFlagged:
 		return !e.Deleted && e.Starred
 	default: // ViewAllInbox
