@@ -899,12 +899,19 @@ func renderEmailListPane(m *MailModel) {
 				})
 
 				myui.Show(hasItems, func() {
+					listScroll := myui.NewScrollState()
+					// 停在列表顶部时开启 KeepOffset，让后台新到达的邮件直接出现在第 0 行而不被锚定藏到视口上方；
+					// 往下翻阅历史邮件时自动关闭 KeepOffset，顶部插入新邮件不会打断当前阅读位置。
+					atTop := myui.NewMemo(func() bool {
+						return listScroll.Y() <= 2
+					})
 					listEl := myui.List(m.filteredIDs, func(id string) string { return id }, func(id string, _ myui.ListRow) {
 						renderEmailRow(m, id)
 					}).
 						EstimatedRowHeight(84).
 						Overscan(4).
 						RowStyle(s.Radius(0)).
+						KeepOffset(atTop).
 						NearEnd(8).
 						EndReached(func(_ int) {
 							if m.folderHasMore.Peek() && !m.folderLoadingMore.Peek() && !m.activeFolderFullSyncing.Peek() {
@@ -919,13 +926,37 @@ func renderEmailListPane(m *MailModel) {
 							s.MinHeight(0),
 							s.Padding(2, 0, 8, 0),
 						)
+					listEl.TrackScroll(listScroll)
 
-					// 切换快捷视图或具体文件夹时将虚拟列表平滑复位至顶部
-					myui.Watch(m.listScrollTopSeq.Get, func(seq, prev uint64) {
-						if seq == 0 || seq == prev {
+					// 响应视图切换回顶、通知/往来邮件跳转定位与键盘上下选择滚动跟随
+					myui.Watch(m.listScrollReq.Get, func(req, prev listScrollRequest) {
+						if req.seq == 0 || req.seq == prev.seq {
 							return
 						}
-						listEl.ScrollTo(0, s.Start)
+						if req.mode == listScrollModeTop || req.targetID == "" {
+							listEl.ScrollTo(0, s.Start)
+							return
+						}
+						ids := m.filteredIDs.Peek()
+						idx := slices.Index(ids, req.targetID)
+						if idx < 0 {
+							if req.mode == listScrollModeCenter {
+								listEl.ScrollTo(0, s.Start)
+							}
+							return
+						}
+						switch req.mode {
+						case listScrollModeCenter:
+							if idx == 0 {
+								listEl.ScrollTo(0, s.Start)
+							} else {
+								listEl.ScrollTo(idx, s.Center)
+							}
+						case listScrollModeReveal:
+							listEl.ScrollTo(idx, 0)
+						default:
+							listEl.ScrollTo(idx, s.Start)
+						}
 					})
 
 					// 底部历史分页加载提示与手动触发按钮：仅当滚近/触达末端且云端仍有更早邮件或正在加载时显示，

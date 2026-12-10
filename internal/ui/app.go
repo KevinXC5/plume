@@ -635,6 +635,30 @@ func Run(opts RunOptions) error {
 		showMainWindow()
 	})
 
+	const mailNotifyIDPrefix = "plume-mail-"
+	var (
+		pendingNotifyMu sync.Mutex
+		pendingNotifyID string
+	)
+	handleSystemNotificationClick := func(notifyID string) {
+		notifyID = strings.TrimSpace(notifyID)
+		log.Printf("[notify] 点击系统通知 (id=%s)", notifyID)
+		if model.win == nil || model.win.IsDestroyed() {
+			pendingNotifyMu.Lock()
+			pendingNotifyID = notifyID
+			pendingNotifyMu.Unlock()
+			return
+		}
+		model.dispatch(func() {
+			if msgID, ok := strings.CutPrefix(notifyID, mailNotifyIDPrefix); ok && strings.TrimSpace(msgID) != "" {
+				model.OpenMessageByID(msgID)
+			}
+			showMainWindow()
+		})
+	}
+	// 应用级系统通知点击回调：统一承接当前进程通知、重启后通知中心留存的历史通知，以及点击通知冷启动应用的跳转。
+	mygo.App.OnNotificationClick(handleSystemNotificationClick)
+
 	mygo.App.OnReady(func() {
 		model.notifySysSupported.Set(mygo.NotificationsSupported())
 		applyThemeMode(model.themeMode.Peek())
@@ -752,9 +776,9 @@ func Run(opts RunOptions) error {
 				})
 			},
 			OnOpenMessage: func(msgID string) {
-				showMainWindow()
 				model.dispatch(func() {
 					model.OpenMessageByID(msgID)
+					showMainWindow()
 				})
 			},
 			OnMarkRead: func(msgID string) {
@@ -831,6 +855,14 @@ func Run(opts RunOptions) error {
 
 		win.Show()
 
+		pendingNotifyMu.Lock()
+		pendingID := pendingNotifyID
+		pendingNotifyID = ""
+		pendingNotifyMu.Unlock()
+		if pendingID != "" {
+			handleSystemNotificationClick(pendingID)
+		}
+
 		// 窗口可见后，若首封默认选中邮件即含 HTML，立即按需异步创建并渲染；若被截断则后台补拉完整正文
 		if cur := model.selectedMessage.Peek(); cur != nil {
 			if cur.HasHTML() && !model.preferPlainText.Peek() && model.onLoadMessageHTML != nil {
@@ -904,18 +936,16 @@ func Run(opts RunOptions) error {
 					body = sender + " 等发来 " + strconv.Itoa(len(ev.Messages)) + " 封新邮件"
 				}
 				n := mygo.NewNotification(mygo.NotificationOptions{
-					ID:       "plume-mail-" + first.ID,
+					ID:       mailNotifyIDPrefix + first.ID,
 					Title:    title,
 					Subtitle: sub,
 					Body:     body,
 					Silent:   !model.notifySound.Peek(),
 					Group:    "plume-new-mail",
 				})
+				// 跳转由全局 App.OnNotificationClick 统一承接，此处仅在点击后撤掉通知中心该条目
 				n.OnClick(func() {
-					mygo.RunOnMain(func() {
-						showMainWindow()
-						model.OpenNewMailFromPopup(first)
-					})
+					n.Close()
 				})
 				go func(msgID, label string) {
 					ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

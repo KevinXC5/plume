@@ -88,8 +88,8 @@ type MailModel struct {
 	selectedIDs       *myui.Signal[map[string]bool]
 	multiSelectMode   *myui.Signal[bool]
 	selectionAnchorID string
-	readerScroll      *myui.ScrollState
-	listScrollTopSeq  *myui.Signal[uint64]
+	readerScroll     *myui.ScrollState
+	listScrollReq    *myui.Signal[listScrollRequest]
 	folderLoadingMore *myui.Signal[bool]
 	folderHasMore     *myui.Signal[bool]
 	folderTotalCount  *myui.Signal[int]
@@ -636,7 +636,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		multiSelectMode:        myui.NewSignal(false),
 		selectionAnchorID:      initSelected,
 		readerScroll:           myui.NewScrollState(),
-		listScrollTopSeq:       myui.NewSignal[uint64](0),
+		listScrollReq:          myui.NewSignal(listScrollRequest{}),
 		folderLoadingMore:      myui.NewSignal(false),
 		folderHasMore:          myui.NewSignal(false),
 		folderTotalCount:       myui.NewSignal(0),
@@ -1914,12 +1914,15 @@ func (m *MailModel) SendTestNotification() {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
 		n := mygo.NewNotification(mygo.NotificationOptions{
-			ID:       "plume-test-notify",
+			ID:       "plume-test-notify-" + strconv.FormatInt(time.Now().UnixNano(), 10),
 			Title:    "Plume · 测试通知",
 			Subtitle: "新邮件提醒已生效",
 			Body:     body,
 			Silent:   silent,
 			Group:    "plume-test",
+		})
+		n.OnClick(func() {
+			n.Close()
 		})
 		err := n.ShowContext(ctx)
 		m.dispatch(func() {
@@ -2974,6 +2977,7 @@ func (m *MailModel) SelectAdjacentMessage(delta int) {
 		next = len(list) - 1
 	}
 	m.SelectMessage(list[next].ID)
+	m.scrollListToMessage(m.selectedID.Peek(), listScrollModeReveal)
 }
 
 func quickViewFolderRole(v QuickViewID) mail.FolderRole {
@@ -4095,9 +4099,13 @@ func (m *MailModel) OpenMessageByID(id string) {
 	if id == "" {
 		return
 	}
-	for _, msg := range m.messages.Peek() {
+	msgs := m.messages.Peek()
+	if idx, ok := m.messageIdxByID.Peek()[id]; ok && idx >= 0 && idx < len(msgs) {
+		m.JumpToContactMessage(msgs[idx])
+		return
+	}
+	for _, msg := range msgs {
 		if msg.ID == id {
-			m.CloseSettings()
 			m.JumpToContactMessage(msg)
 			return
 		}
@@ -5948,24 +5956,113 @@ func (m *MailModel) MessagesWithContact(email string) []mail.Message {
 	return out
 }
 
-// JumpToContactMessage 从「往来邮件」弹窗点击某封邮件，直接切换到该邮件阅读。
+// JumpToContactMessage 从系统通知、通知卡片、托盘或「往来邮件」弹窗点击某封邮件，
+// 自动复位遮挡弹窗与筛选条件、切至对应视图并滚动左列表高亮选中该邮件。
 func (m *MailModel) JumpToContactMessage(msg mail.Message) {
-	m.contactDialogOpen.Set(false)
-	m.activeScope.Set(ScopeQuick)
-	switch {
-	case msg.FolderRole == mail.RoleSent:
-		m.activeView.Set(ViewSent)
-	case msg.FolderRole == mail.RoleDrafts:
-		m.activeView.Set(ViewDrafts)
-	case msg.Archived || msg.FolderRole == mail.RoleArchive:
-		m.activeView.Set(ViewArchive)
-	default:
-		m.activeView.Set(ViewAllInbox)
+	// 优先读取本地最新快照，避免点击历史通知时沿用过期目录/归档/删除状态
+	if id := strings.TrimSpace(msg.ID); id != "" {
+		msgs := m.messages.Peek()
+		if idx, ok := m.messageIdxByID.Peek()[id]; ok && idx >= 0 && idx < len(msgs) {
+			msg = msgs[idx]
+		}
 	}
-	m.activeAccountID.Set("")
-	m.activeFolderID.Set("")
-	m.activeFolderTxt.Set("")
+
+	m.CloseSettings()
+	m.CloseManageAccounts()
+	m.contactDialogOpen.Set(false)
+	m.sortMenuOpen.Set(false)
+	m.filterMenuOpen.Set(false)
+	if m.palette != nil {
+		m.palette.Open.Set(false)
+	}
+
+	// 清空可能隐藏目标邮件的搜索关键词与过滤条件
+	m.clearUnreadSticky()
+	if m.searchQuery.Peek() != "" {
+		m.searchQuery.Set("")
+	}
+	if m.remoteSearchQuery.Peek() != "" {
+		m.remoteSearchQuery.Set("")
+	}
+	if len(m.remoteSearchHits.Peek()) > 0 {
+		m.remoteSearchHits.Set(map[string]bool{})
+	}
+	if m.filterOnlyUnread.Peek() {
+		m.filterOnlyUnread.Set(false)
+	}
+	if m.filterOnlyAttach.Peek() {
+		m.filterOnlyAttach.Set(false)
+	}
+	if m.filterOnlyStar.Peek() {
+		m.filterOnlyStar.Set(false)
+	}
+
+	switch {
+	case msg.Deleted || msg.FolderRole == mail.RoleTrash:
+		m.activeScope.Set(ScopeQuick)
+		m.activeView.Set(ViewTrash)
+		m.activeAccountID.Set("")
+		m.activeFolderID.Set("")
+		m.activeFolderTxt.Set("")
+	case msg.FolderRole == mail.RoleSent:
+		m.activeScope.Set(ScopeQuick)
+		m.activeView.Set(ViewSent)
+		m.activeAccountID.Set("")
+		m.activeFolderID.Set("")
+		m.activeFolderTxt.Set("")
+	case msg.FolderRole == mail.RoleDrafts:
+		m.activeScope.Set(ScopeQuick)
+		m.activeView.Set(ViewDrafts)
+		m.activeAccountID.Set("")
+		m.activeFolderID.Set("")
+		m.activeFolderTxt.Set("")
+	case msg.Archived || msg.FolderRole == mail.RoleArchive:
+		m.activeScope.Set(ScopeQuick)
+		m.activeView.Set(ViewArchive)
+		m.activeAccountID.Set("")
+		m.activeFolderID.Set("")
+		m.activeFolderTxt.Set("")
+	case matchQuickView(msg, ViewAllInbox):
+		m.activeScope.Set(ScopeQuick)
+		m.activeView.Set(ViewAllInbox)
+		m.activeAccountID.Set("")
+		m.activeFolderID.Set("")
+		m.activeFolderTxt.Set("")
+	case msg.AccountID != "" && len(msg.FolderIDs) > 0 && strings.TrimSpace(msg.FolderIDs[0]) != "":
+		folderID := strings.TrimSpace(msg.FolderIDs[0])
+		folderName := folderID
+		for _, f := range m.foldersByAcct.Peek()[msg.AccountID] {
+			if f.ID == folderID {
+				if strings.TrimSpace(f.Name) != "" {
+					folderName = f.Name
+				}
+				break
+			}
+		}
+		m.activeScope.Set(ScopeAccountFolder)
+		m.activeAccountID.Set(msg.AccountID)
+		m.activeFolderID.Set(folderID)
+		m.activeFolderTxt.Set(folderName)
+		oldExp := m.expandedAcct.Peek()
+		if !oldExp[msg.AccountID] {
+			nextExp := make(map[string]bool, len(oldExp)+1)
+			for k, v := range oldExp {
+				nextExp[k] = v
+			}
+			nextExp[msg.AccountID] = true
+			m.expandedAcct.Set(nextExp)
+		}
+	default:
+		m.activeScope.Set(ScopeQuick)
+		m.activeView.Set(ViewAllInbox)
+		m.activeAccountID.Set("")
+		m.activeFolderID.Set("")
+		m.activeFolderTxt.Set("")
+	}
+
+	m.syncCurrentFolderPageState()
 	m.SelectMessage(msg.ID)
+	m.scrollListToMessage(m.selectedID.Peek(), listScrollModeCenter)
 }
 
 // SuggestRecipientContacts 根据收件人/抄送栏最后一个逗号后的输入片段（支持 @ 前缀）实时推荐最多 6 位联系人。
@@ -7986,12 +8083,43 @@ func (m *MailModel) ExecuteCleanup(permanent bool) {
 
 const maxCachedAISummaries = 64
 
+type listScrollMode uint8
+
+const (
+	listScrollModeTop listScrollMode = iota
+	listScrollModeCenter
+	listScrollModeReveal
+)
+
+type listScrollRequest struct {
+	seq      uint64
+	targetID string
+	mode     listScrollMode
+}
+
 // scrollListToTop 触发虚拟滚动邮件列表平滑回到顶部（切换视图/文件夹时调用）。
 func (m *MailModel) scrollListToTop() {
-	if m == nil || m.listScrollTopSeq == nil {
+	if m == nil || m.listScrollReq == nil {
 		return
 	}
-	m.listScrollTopSeq.Set(m.listScrollTopSeq.Peek() + 1)
+	prev := m.listScrollReq.Peek()
+	m.listScrollReq.Set(listScrollRequest{
+		seq:  prev.seq + 1,
+		mode: listScrollModeTop,
+	})
+}
+
+// scrollListToMessage 触发虚拟滚动邮件列表定位到指定邮件行（用于通知跳转、往来邮件定位与键盘切换）。
+func (m *MailModel) scrollListToMessage(targetID string, mode listScrollMode) {
+	if m == nil || m.listScrollReq == nil {
+		return
+	}
+	prev := m.listScrollReq.Peek()
+	m.listScrollReq.Set(listScrollRequest{
+		seq:      prev.seq + 1,
+		targetID: strings.TrimSpace(targetID),
+		mode:     mode,
+	})
 }
 
 // putAISummaryCache 写入单封邮件的 AI 摘要缓存并维持有界 LRU 上限，防止长时间运行内存无限增长。

@@ -4070,11 +4070,7 @@ func renderCommandPalette(m *MailModel) {
 				m.SelectQuickView(QuickViewID(strings.TrimPrefix(id, "view:")))
 			case strings.HasPrefix(id, "mail:"):
 				mailID := strings.TrimPrefix(id, "mail:")
-				m.activeScope.Set(ScopeQuick)
-				m.activeView.Set(ViewAllInbox)
-				m.activeAccountID.Set("")
-				m.activeFolderID.Set("")
-				m.SelectMessage(mailID)
+				m.OpenMessageByID(mailID)
 			}
 		}
 

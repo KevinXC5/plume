@@ -2326,3 +2326,148 @@ func TestVirtualListAndWebViewLazyRelease(t *testing.T) {
 	}
 	assertZeroSignalViolations(t, tt)
 }
+
+func TestVirtualListPrependVisibleAtTopAndNotificationJump(t *testing.T) {
+	m := NewMailModel(nil, false)
+	now := time.Now()
+	const total = 80
+	msgs := make([]mail.Message, 0, total)
+	for i := 0; i < total; i++ {
+		msgs = append(msgs, mail.Message{
+			ID:         fmt.Sprintf("m-%03d", i),
+			AccountID:  "acc-1",
+			FromName:   fmt.Sprintf("发件人 %03d", i),
+			FromEmail:  fmt.Sprintf("sender%03d@example.com", i),
+			Subject:    fmt.Sprintf("列表邮件主题 %03d", i),
+			Snippet:    "测试摘要",
+			BodyText:   "测试正文",
+			Date:       now.Add(-time.Duration(i+10) * time.Minute),
+			Unread:     false,
+			FolderRole: mail.RoleInbox,
+			FolderIDs:  []string{"INBOX"},
+		})
+	}
+	m.accounts.Set([]mail.AccountConfig{
+		{ID: "acc-1", Label: "主邮箱", Email: "me@example.com", ColorHex: "#2563EB"},
+		{ID: "acc-2", Label: "副邮箱", Email: "sub@example.com", ColorHex: "#10B981"},
+	})
+	m.foldersByAcct.Set(map[string][]mail.Folder{
+		"acc-1": {
+			{ID: "INBOX", AccountID: "acc-1", Name: "收件箱", Role: mail.RoleInbox},
+			{ID: "JIRA", AccountID: "acc-1", Name: "JIRA", Role: mail.RoleCustom},
+		},
+		"acc-2": {
+			{ID: "INBOX", AccountID: "acc-2", Name: "收件箱", Role: mail.RoleInbox},
+		},
+	})
+	m.messages.Set(msgs)
+	m.selectedID.Set("m-000")
+
+	tt := myui.NewTester(BuildAppView(m), 1400, 860)
+	tt.Advance(120 * time.Millisecond)
+	if !tt.HasText("列表邮件主题 000") {
+		t.Fatalf("初始应展示顶部首封邮件 m-000")
+	}
+
+	// 场景 1：列表停在顶部时，后台新到达两封最新邮件插入顶部，虚拟列表应通过 KeepOffset 直接露出最新邮件
+	new1 := mail.Message{
+		ID:         "new-1",
+		AccountID:  "acc-1",
+		FromName:   "SEAGM",
+		FromEmail:  "order@seagm.example.com",
+		Subject:    "订单确认通知 NEW-1",
+		Snippet:    "支付成功",
+		BodyText:   "新邮件正文 1",
+		Date:       now.Add(-1 * time.Minute),
+		Unread:     true,
+		FolderRole: mail.RoleInbox,
+		FolderIDs:  []string{"INBOX"},
+	}
+	new2 := mail.Message{
+		ID:         "new-2",
+		AccountID:  "acc-1",
+		FromName:   "Fiuu",
+		FromEmail:  "pay@fiuu.example.com",
+		Subject:    "付款回执通知 NEW-2",
+		Snippet:    "交易完成",
+		BodyText:   "新邮件正文 2",
+		Date:       now,
+		Unread:     true,
+		FolderRole: mail.RoleInbox,
+		FolderIDs:  []string{"INBOX"},
+	}
+	updated := append([]mail.Message{new2, new1}, msgs...)
+	m.messages.Set(updated)
+	tt.Advance(120 * time.Millisecond)
+
+	if !tt.HasText("付款回执通知 NEW-2") || !tt.HasText("订单确认通知 NEW-1") {
+		t.Fatalf("停在顶部时顶部插入的新邮件应直接显示在可视区，不应被锚定藏在视口上方")
+	}
+
+	// 场景 2：用户打开了设置页、切到副邮箱并启用了搜索词和过滤条件，此时点击位于列表较后位置的邮件通知
+	deepTarget := msgs[50]
+	m.settingsOpen.Set(true)
+	m.activeAccountID.Set("acc-2")
+	m.searchQuery.Set("不可能匹配的词")
+	m.filterOnlyUnread.Set(true)
+	m.filterOnlyStar.Set(true)
+	tt.Advance(80 * time.Millisecond)
+
+	m.OpenNewMailFromPopup(deepTarget)
+	tt.Advance(150 * time.Millisecond)
+
+	if m.settingsOpen.Peek() {
+		t.Fatalf("点击通知跳转后应自动关闭设置弹窗")
+	}
+	if m.activeScope.Peek() != ScopeQuick || m.activeView.Peek() != ViewAllInbox || m.activeAccountID.Peek() != "" {
+		t.Fatalf("点击收件箱邮件通知后应切回所有收件箱全部账号，实际 scope=%v view=%v acct=%q",
+			m.activeScope.Peek(), m.activeView.Peek(), m.activeAccountID.Peek())
+	}
+	if m.searchQuery.Peek() != "" || m.filterOnlyUnread.Peek() || m.filterOnlyStar.Peek() {
+		t.Fatalf("点击通知跳转后应清空搜索词与筛选条件")
+	}
+	if m.selectedID.Peek() != deepTarget.ID || m.activeReaderID.Peek() != deepTarget.ID {
+		t.Fatalf("选中态应同步到目标邮件 %q，实际 selected=%q reader=%q",
+			deepTarget.ID, m.selectedID.Peek(), m.activeReaderID.Peek())
+	}
+	if !tt.HasText("列表邮件主题 050") {
+		t.Fatalf("点击通知跳转到第 50 封邮件后，左侧虚拟列表应滚动将其露出到可视区")
+	}
+
+	// 场景 3：从第 50 封位置再点击顶部新邮件通知，列表应滚回顶部并高亮该新邮件
+	m.OpenNewMailFromPopup(new1)
+	tt.Advance(150 * time.Millisecond)
+	if m.selectedID.Peek() != new1.ID {
+		t.Fatalf("期望选中 %q，实际 %q", new1.ID, m.selectedID.Peek())
+	}
+	if !tt.HasText("订单确认通知 NEW-1") {
+		t.Fatalf("点击顶部新邮件通知后，左侧虚拟列表应滚回并展示该邮件")
+	}
+
+	// 场景 4：自定义文件夹邮件跳转应切换到对应账号文件夹并展开侧边栏账号
+	customMsg := mail.Message{
+		ID:         "custom-1",
+		AccountID:  "acc-1",
+		FromName:   "JIRA Bot",
+		FromEmail:  "jira@example.com",
+		Subject:    "自定义目录工单提醒",
+		Snippet:    "状态变更",
+		BodyText:   "工单正文",
+		Date:       now.Add(-2 * time.Minute),
+		Unread:     true,
+		FolderRole: mail.RoleCustom,
+		FolderIDs:  []string{"JIRA"},
+	}
+	m.messages.Set(append([]mail.Message{customMsg}, updated...))
+	m.JumpToContactMessage(customMsg)
+	tt.Advance(120 * time.Millisecond)
+	if m.activeScope.Peek() != ScopeAccountFolder || m.activeAccountID.Peek() != "acc-1" || m.activeFolderID.Peek() != "JIRA" {
+		t.Fatalf("自定义文件夹邮件跳转应切到对应账号文件夹，实际 scope=%v acct=%q folder=%q",
+			m.activeScope.Peek(), m.activeAccountID.Peek(), m.activeFolderID.Peek())
+	}
+	if m.selectedID.Peek() != customMsg.ID || !tt.HasText("自定义目录工单提醒") {
+		t.Fatalf("自定义文件夹邮件跳转后应选中并显示该邮件")
+	}
+
+	assertZeroSignalViolations(t, tt)
+}
