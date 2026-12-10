@@ -3,6 +3,7 @@ package mail
 import (
 	"context"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,8 +19,28 @@ const (
 	imapIdleDialTimeout     = 25 * time.Second
 	imapIdleCmdTimeout      = 15 * time.Second
 	imapIdleCloseTimeout    = 8 * time.Second
-	imapNoopFallbackPeriod  = 60 * time.Second
+	// 不支持真 IDLE 推送的服务器（如 163、中移、QQ 等）走 30s 轻量 NOOP 准实时探查，
+	// 复用同一条长连接仅发极小探查包，兼顾及时收信与 0.0% 静置 CPU。
+	imapNoopFallbackPeriod = 30 * time.Second
 )
+
+// isUnreliableIdleServer 识别虽在 CAPABILITY 中声明 IDLE、但实际挂起期间不主动推送
+// * N EXISTS 的邮箱服务端（如 QQ 邮箱及腾讯企业邮），避免等待 4 分钟 IDLE 续期才收到新邮件。
+func isUnreliableIdleServer(acct AccountConfig) bool {
+	if acct.Provider == ProviderQQ {
+		return true
+	}
+	host := strings.ToLower(strings.TrimSpace(acct.IMAPHost))
+	return host == "imap.qq.com" || host == "imap.exmail.qq.com" || strings.HasSuffix(host, ".qq.com")
+}
+
+// shouldUseNoopPolling 判断账号是否应使用轻量 NOOP 准实时探查替代长挂 IDLE。
+func shouldUseNoopPolling(acct AccountConfig, caps imap.CapSet) bool {
+	if isUnreliableIdleServer(acct) {
+		return true
+	}
+	return caps != nil && !caps.Has(imap.CapIMAP4rev2) && !caps.Has(imap.CapIdle)
+}
 
 var imapIdleBackoffSteps = []time.Duration{
 	3 * time.Second,
@@ -150,19 +171,23 @@ func (p *IMAPProvider) runIdleSession(ctx context.Context, reconnected bool, onC
 		closeClient()
 	}()
 
-	// 部分 IMAP 服务器在 LOGIN 响应中不附带更新后的 CAPABILITY（未认证前不暴露 IDLE），
-	// 若当前缓存能力集未声明 IDLE，显式发一次 CAPABILITY 刷新认证后的真实能力。
-	caps := c.Caps()
-	if caps == nil || (!caps.Has(imap.CapIMAP4rev2) && !caps.Has(imap.CapIdle)) {
-		applyConnDeadline(ctx, conn, imapIdleCmdTimeout)
-		if freshCaps, capErr := c.Capability().Wait(); capErr == nil && freshCaps != nil {
-			caps = freshCaps
-		}
-		if conn != nil {
-			_ = conn.SetDeadline(time.Time{})
+	unreliableIdle := isUnreliableIdleServer(p.account)
+	var caps imap.CapSet
+	if !unreliableIdle {
+		// 部分 IMAP 服务器在 LOGIN 响应中不附带更新后的 CAPABILITY（未认证前不暴露 IDLE），
+		// 若当前缓存能力集未声明 IDLE，显式发一次 CAPABILITY 刷新认证后的真实能力。
+		caps = c.Caps()
+		if caps == nil || (!caps.Has(imap.CapIMAP4rev2) && !caps.Has(imap.CapIdle)) {
+			applyConnDeadline(ctx, conn, imapIdleCmdTimeout)
+			if freshCaps, capErr := c.Capability().Wait(); capErr == nil && freshCaps != nil {
+				caps = freshCaps
+			}
+			if conn != nil {
+				_ = conn.SetDeadline(time.Time{})
+			}
 		}
 	}
-	supportsIdle := caps == nil || caps.Has(imap.CapIMAP4rev2) || caps.Has(imap.CapIdle)
+	useNoopPolling := shouldUseNoopPolling(p.account, caps)
 	stable := false
 	firstSelect := true
 	needReconnectSync := reconnected
@@ -208,12 +233,17 @@ func (p *IMAPProvider) runIdleSession(ctx context.Context, reconnected bool, onC
 		}
 		firstSelect = false
 
-		// 极少数不支持 RFC 2177 IDLE 的老服务器：降级为 60s 低频 NOOP 保活拉取单向通知
-		if !supportsIdle {
+		// 不支持真 RFC 2177 IDLE 的服务器：降级为 30s 轻量 NOOP 准实时探查
+		if useNoopPolling {
 			if !stable {
 				stable = true
-				log.Printf("[imap-idle] 账号 %s 服务端未声明 IDLE 能力，降级为 %v NOOP 轮询 (messages=%d)",
-					p.account.Email, imapNoopFallbackPeriod, sel.NumMessages)
+				if unreliableIdle {
+					log.Printf("[imap-idle] 账号 %s 服务端 IDLE 不主动推送，启用 %v 轻量 NOOP 准实时探查 (messages=%d)",
+						p.account.Email, imapNoopFallbackPeriod, sel.NumMessages)
+				} else {
+					log.Printf("[imap-idle] 账号 %s 服务端未声明 IDLE 能力，启用 %v 轻量 NOOP 准实时探查 (messages=%d)",
+						p.account.Email, imapNoopFallbackPeriod, sel.NumMessages)
+				}
 			}
 			if !sleepWithContext(ctx, imapNoopFallbackPeriod) {
 				return stable, ctx.Err()
@@ -272,7 +302,7 @@ func (p *IMAPProvider) runIdleSession(ctx context.Context, reconnected bool, onC
 			return stable, err
 
 		case <-refreshTimer.C:
-			// 按 RFC 2177 规范每 14 分钟优雅发送 DONE 退出并重发 IDLE，防止 NAT 静默断连。
+			// 按 RFC 2177 规范定期优雅发送 DONE 退出并重发 IDLE，防止 NAT 静默断连。
 			if err := stopIdleGracefully(conn, idleCmd, waitErrCh); err != nil {
 				return stable, err
 			}
