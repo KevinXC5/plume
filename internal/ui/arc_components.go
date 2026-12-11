@@ -41,9 +41,11 @@ type ArcActionButtonSpec struct {
 	OnClick      func()
 }
 
-// renderArcActionButton 渲染 Arc UI 风格多状态过渡胶囊按钮（Idle -> Pending(Spinner) -> Success / Error）。
+// renderArcActionButton 渲染多状态过渡操作按钮（Idle -> Pending(Spinner) -> Success / Error）：
+// 拟物风采用锤子 OS 立体彩色主按键 / 微凸实体次级键帽，简约风采用 Arc 单色高对比胶囊。
 // 仅在 Pending 期间挂载 myui.Spinner，结束后立即卸载，保证静置零 CPU 占用。
 func renderArcActionButton(spec ArcActionButtonSpec) {
+	smartisan := isSmartisanUI()
 	height := spec.Height
 	if height <= 0 {
 		height = 32
@@ -76,84 +78,163 @@ func renderArcActionButton(spec ArcActionButtonSpec) {
 	})
 	isHovered := myui.NewSignal(false)
 
-	btn := myui.Row().Style(
-		s.Height(height),
-		s.Padding(0, padX),
-		s.Radius(999),
-		centerBoth,
-		s.Gap(6),
-		s.NoShrink(true),
-		s.Cursor(func() s.CursorShape {
-			if stateFn() == ActionPending {
-				return s.CursorProgress
+	var btn myui.Element
+	if smartisan {
+		idleSt := smPrimaryButtonAttr(true, "accent", 8, true)
+		if spec.Variant == ArcBtnSecondary {
+			idleSt = smButtonAttr(true, 8, true)
+		}
+		pendingSt := s.Of(
+			smPressedAttr(true, 8, smBorder, false),
+			s.Opacity(0.72),
+		)
+		successSt := s.Of(
+			s.Radius(8),
+			s.Background(colArcSuccessBg),
+			s.BorderWidth(1),
+			s.BorderColor(colArcSuccessBorder),
+			s.Shadow(
+				s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: smTagHi, Inset: true},
+				s.BoxShadow{X: 0, Y: 1, Blur: 2.5, Color: smCardShadow},
+			),
+		)
+		errorSt := s.Of(
+			s.Radius(8),
+			s.Background(colArcErrorBg),
+			s.BorderWidth(1),
+			s.BorderColor(colArcErrorBorder),
+			s.Shadow(
+				s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: smTagHi, Inset: true},
+				s.BoxShadow{X: 0, Y: 1, Blur: 2.5, Color: smCardShadow},
+			),
+		)
+
+		btn = myui.Row().Style(
+			s.Height(height),
+			s.Padding(0, padX),
+			centerBoth,
+			s.Gap(6),
+			s.NoShrink(true),
+			s.Cursor(func() s.CursorShape {
+				if stateFn() == ActionPending {
+					return s.CursorProgress
+				}
+				return s.CursorPointer
+			}),
+			s.Dynamic(func() s.Attr {
+				switch stateFn() {
+				case ActionPending:
+					return pendingSt
+				case ActionSuccess:
+					return successSt
+				case ActionError:
+					return errorSt
+				default:
+					return idleSt
+				}
+			}),
+			myui.Animate(trMorphBtn),
+		).OnClick(func() {
+			if spec.State != nil && spec.State.Peek() == ActionPending {
+				return
 			}
-			return s.CursorPointer
-		}),
-		s.Background(func() s.Color {
-			switch stateFn() {
-			case ActionPending:
-				return colArcPendingBg
-			case ActionSuccess:
-				return colArcSuccessBg
-			case ActionError:
-				return colArcErrorBg
-			default:
-				if isHovered.Get() {
-					if spec.Variant == ArcBtnSecondary {
-						return colArcSecondaryHover
+			if spec.OnClick != nil {
+				spec.OnClick()
+			}
+		})
+	} else {
+		btn = myui.Row().Style(
+			s.Height(height),
+			s.Padding(0, padX),
+			s.Radius(999),
+			centerBoth,
+			s.Gap(6),
+			s.NoShrink(true),
+			s.Cursor(func() s.CursorShape {
+				if stateFn() == ActionPending {
+					return s.CursorProgress
+				}
+				return s.CursorPointer
+			}),
+			s.Background(func() s.Color {
+				switch stateFn() {
+				case ActionPending:
+					return colArcPendingBg
+				case ActionSuccess:
+					return colArcSuccessBg
+				case ActionError:
+					return colArcErrorBg
+				default:
+					if isHovered.Get() {
+						if spec.Variant == ArcBtnSecondary {
+							return colArcSecondaryHover
+						}
+						return colArcPrimaryHover
 					}
-					return colArcPrimaryHover
+					if spec.Variant == ArcBtnSecondary {
+						return colArcSecondaryBg
+					}
+					return colArcPrimaryBg
 				}
-				if spec.Variant == ArcBtnSecondary {
-					return colArcSecondaryBg
+			}),
+			s.BorderWidth(1),
+			s.BorderColor(func() s.Color {
+				switch stateFn() {
+				case ActionPending:
+					return s.Transparent
+				case ActionSuccess:
+					return colArcSuccessBorder
+				case ActionError:
+					return colArcErrorBorder
+				default:
+					if spec.Variant == ArcBtnSecondary {
+						return colBorderStrong
+					}
+					return colArcPrimaryBorder
 				}
-				return colArcPrimaryBg
-			}
-		}),
-		s.BorderWidth(1),
-		s.BorderColor(func() s.Color {
-			switch stateFn() {
-			case ActionPending:
-				return s.Transparent
-			case ActionSuccess:
-				return colArcSuccessBorder
-			case ActionError:
-				return colArcErrorBorder
-			default:
-				if spec.Variant == ArcBtnSecondary {
-					return colBorderStrong
+			}),
+			s.Shadow(func() s.BoxShadow {
+				if stateFn() == ActionIdle && isHovered.Get() {
+					if spec.Variant == ArcBtnSecondary {
+						return s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colSecBtnShadow}
+					}
+					return s.BoxShadow{X: 0, Y: 3, Blur: 10, Color: colPopShadow}
 				}
-				return colArcPrimaryBorder
-			}
-		}),
-		s.Shadow(func() s.BoxShadow {
-			if stateFn() == ActionIdle && isHovered.Get() {
-				if spec.Variant == ArcBtnSecondary {
-					return s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colSecBtnShadow}
+				if stateFn() == ActionIdle {
+					return s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}
 				}
-				return s.BoxShadow{X: 0, Y: 3, Blur: 10, Color: colPopShadow}
+				return s.BoxShadow{}
+			}),
+			s.Hover(s.Scale(1.025), s.Y(-0.5)),
+			s.Pressed(s.Scale(0.94), s.Y(0.5)),
+			myui.Animate(trMorphBtn),
+		).OnHover(func(in bool) {
+			isHovered.Set(in)
+		}).OnClick(func() {
+			if spec.State != nil && spec.State.Peek() == ActionPending {
+				return
 			}
-			if stateFn() == ActionIdle {
-				return s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}
+			if spec.OnClick != nil {
+				spec.OnClick()
 			}
-			return s.BoxShadow{}
-		}),
-		s.Hover(s.Scale(1.025), s.Y(-0.5)),
-		s.Pressed(s.Scale(0.94), s.Y(0.5)),
-		myui.Animate(trMorphBtn),
-	).OnHover(func(in bool) {
-		isHovered.Set(in)
-	}).OnClick(func() {
-		if spec.State != nil && spec.State.Peek() == ActionPending {
-			return
-		}
-		if spec.OnClick != nil {
-			spec.OnClick()
-		}
-	})
+		})
+	}
 
 	if spec.Tooltip != "" {
 		btn.Tooltip(spec.Tooltip)
+	}
+
+	idleFg := colArcPrimaryFg
+	pendingFg := colArcPendingFg
+	if smartisan {
+		idleFg = s.Hex("#FFFFFF")
+		pendingFg = smTextSec
+	}
+	if spec.Variant == ArcBtnSecondary {
+		idleFg = colArcSecondaryFg
+		if smartisan {
+			idleFg = smText
+		}
 	}
 
 	btn.Children(func() {
@@ -161,18 +242,13 @@ func renderArcActionButton(spec ArcActionButtonSpec) {
 			myui.Icon(spec.IdleIcon).Style(
 				s.Width(iconSize),
 				s.Height(iconSize),
-				s.TextColor(func() s.Color {
-					if spec.Variant == ArcBtnSecondary {
-						return colArcSecondaryFg
-					}
-					return colArcPrimaryFg
-				}),
+				s.TextColor(idleFg),
 			)
 		})
 		myui.Show(isPending, func() {
 			myui.Spinner().Style(
 				s.FontSize(iconSize-2),
-				s.TextColor(colArcPendingFg),
+				s.TextColor(pendingFg),
 			)
 		})
 		myui.Show(isSuccess, func() {
@@ -221,16 +297,13 @@ func renderArcActionButton(spec ArcActionButtonSpec) {
 			s.TextColor(func() s.Color {
 				switch stateFn() {
 				case ActionPending:
-					return colArcPendingFg
+					return pendingFg
 				case ActionSuccess:
 					return colArcSuccessFg
 				case ActionError:
 					return colArcErrorFg
 				default:
-					if spec.Variant == ArcBtnSecondary {
-						return colArcSecondaryFg
-					}
-					return colArcPrimaryFg
+					return idleFg
 				}
 			}),
 		)
@@ -296,9 +369,14 @@ func estimateExpandedPillWidthWithPad(label string, iconPadX float32) float32 {
 	return w
 }
 
-// renderArcSwitch 1:1 复刻 uiarc.dev/r/switch.json：
-// 42x24 单色黑白轨道 + 18px 圆球，按住时圆球向移动方向微拉伸 5px，松手临界阻尼丝滑到位（零高负载空转）。
+// renderArcSwitch 双风格自适应拨动开关：
+// 拟物风使用锤子 OS 标志性 44x24 经典发光蓝灯立体拨动开关；
+// 简约风 1:1 复刻 uiarc.dev/r/switch.json 单色按压拉伸开关（均零高负载空转）。
 func renderArcSwitch(checked *myui.Signal[bool], onChange func(bool)) {
+	if isSmartisanUI() {
+		renderSmartisanSwitch(checked, onChange)
+		return
+	}
 	pressed := myui.NewSignal(false)
 	hovered := myui.NewSignal(false)
 	myui.Row().Style(
@@ -373,10 +451,51 @@ func renderArcSwitch(checked *myui.Signal[bool], onChange func(bool)) {
 	})
 }
 
-// renderArcChip 1:1 对标 uiarc.dev/r/chip-group.json：
-// 单色柔和微透选中底色 + 炭黑/亮白描边 + 选中态优雅浮现勾选图标。
+// renderArcChip 双风格自适应可勾选小标签：
+// 拟物风未选中呈实体微凸物理键帽，选中呈机械按下凹陷锁定态 + 工业蓝描边；
+// 简约风对标 uiarc.dev/r/chip-group.json 单色药丸。
 func renderArcChip(label string, active func() bool, onClick func()) {
+	smartisan := isSmartisanUI()
 	isSel := myui.NewMemo(active)
+	if smartisan {
+		selSt := smPressedAttr(true, 7.5, smBorderStrong, true)
+		unselSt := smButtonAttr(true, 7.5, true)
+		myui.Row().Style(
+			s.Height(28),
+			s.Padding(0, 11),
+			centerBoth,
+			s.Gap(5),
+			s.Cursor(s.CursorPointer),
+			s.Dynamic(func() s.Attr {
+				if isSel.Get() {
+					return selSt
+				}
+				return unselSt
+			}),
+		).OnClick(onClick).Children(func() {
+			myui.Show(isSel, func() {
+				myui.Icon(icoCheck).Style(s.Width(11.5), s.Height(11.5), s.TextColor(smAccent), s.NoShrink(true))
+			})
+			myui.Text(label).Style(
+				s.FontSize(12),
+				s.FontWeight(func() s.Weight {
+					if isSel.Get() {
+						return s.Semibold
+					}
+					return s.Regular
+				}),
+				s.SingleLine(true),
+				s.NoShrink(true),
+				s.TextColor(func() s.Color {
+					if isSel.Get() {
+						return smAccent
+					}
+					return smTextSec
+				}),
+			)
+		})
+		return
+	}
 	myui.Row().Style(
 		s.Height(28),
 		s.Padding(0, 11),
@@ -447,44 +566,58 @@ func renderArcCompactExpandingButtonGroup(
 	renderArcExpandingButtonGroupSized(hoveredSig, confirmSig, 20, 12.5, 11, 2, items)
 }
 
-// renderDialogCloseBtn 渲染全应用弹窗统一右上角关闭圆胶囊按钮：悬停浮起描边阴影且 × 图标微旋 90°，按压弹性回弹。
+// renderDialogCloseBtn 渲染全应用弹窗统一右上角关闭按钮：
+// 拟物风使用实体微凸小物理方键；简约风使用悬浮圆胶囊，悬停 × 图标均微旋 90°。
 func renderDialogCloseBtn(onClick func()) {
+	smartisan := isSmartisanUI()
+	textPri := uiTextPrimaryCol()
+	textMuted := uiTextMutedCol()
 	hovered := myui.NewSignal(false)
-	myui.Row().Style(
-		s.Width(28), s.Height(28), s.Radius(999), centerBoth,
-		s.Cursor(s.CursorPointer),
-		s.Background(func() s.Color {
-			if hovered.Get() {
-				return colExpandPillBg
-			}
-			return s.Transparent
-		}),
-		s.BorderWidth(1),
-		s.BorderColor(func() s.Color {
-			if hovered.Get() {
-				return colExpandPillBorder
-			}
-			return s.Transparent
-		}),
-		s.Shadow(func() s.BoxShadow {
-			if hovered.Get() {
-				return s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}
-			}
-			return s.BoxShadow{}
-		}),
-		s.Hover(s.Scale(1.06)),
-		s.Pressed(s.Scale(0.92)),
-		myui.Animate(trTactile),
-	).OnHover(func(in bool) {
+	var btn myui.Element
+	if smartisan {
+		btn = myui.Row().Label("关闭").Style(
+			s.Width(28), s.Height(28), centerBoth,
+			s.Cursor(s.CursorPointer),
+			smButtonAttr(true, 7, true),
+		)
+	} else {
+		btn = myui.Row().Label("关闭").Style(
+			s.Width(28), s.Height(28), s.Radius(999), centerBoth,
+			s.Cursor(s.CursorPointer),
+			s.Background(func() s.Color {
+				if hovered.Get() {
+					return colExpandPillBg
+				}
+				return s.Transparent
+			}),
+			s.BorderWidth(1),
+			s.BorderColor(func() s.Color {
+				if hovered.Get() {
+					return colExpandPillBorder
+				}
+				return s.Transparent
+			}),
+			s.Shadow(func() s.BoxShadow {
+				if hovered.Get() {
+					return s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}
+				}
+				return s.BoxShadow{}
+			}),
+			s.Hover(s.Scale(1.06)),
+			s.Pressed(s.Scale(0.92)),
+			myui.Animate(trTactile),
+		)
+	}
+	btn.OnHover(func(in bool) {
 		hovered.Set(in)
 	}).OnClick(onClick).Children(func() {
 		myui.Icon(icoClose).Style(
 			s.Width(14), s.Height(14),
 			s.TextColor(func() s.Color {
 				if hovered.Get() {
-					return colTextPrimary
+					return textPri
 				}
-				return colTextMuted
+				return textMuted
 			}),
 			s.Rotate(func() float32 {
 				if hovered.Get() {
@@ -527,15 +660,25 @@ func renderArcExpandingButtonGroupSized(
 	itemHeight, iconSize, fontSize, trackPad float32,
 	items []ArcExpandingAction,
 ) {
+	smartisan := isSmartisanUI()
 	if hoveredSig == nil {
 		hoveredSig = myui.NewSignal("")
 	}
-	myui.Row().Style(
+	trackAttr := s.Of(
 		s.Padding(trackPad),
 		s.Radius(999),
 		s.Background(colExpandTrackBg),
 		s.BorderWidth(1),
 		s.BorderColor(colBorder),
+	)
+	if smartisan {
+		trackAttr = s.Of(
+			s.Padding(trackPad),
+			smWellAttr(true, 8.5),
+		)
+	}
+	myui.Row().Style(
+		trackAttr,
 		s.Align(s.Center),
 		s.Gap(2),
 		s.NoShrink(true),
@@ -615,9 +758,96 @@ func renderArcExpandingButtonItem(
 		}
 		return item.Label
 	}
+	smartisan := isSmartisanUI()
 	elLabel := item.Label
 	if item.ElementLabel != "" {
 		elLabel = item.ElementLabel
+	}
+
+	var surfaceAttr s.Attr
+	if smartisan {
+		const itemR float32 = 6.5
+		confirmSt := s.Of(
+			s.Radius(itemR),
+			s.Background(colArcSuccessBg),
+			s.BorderWidth(1),
+			s.BorderColor(colArcSuccessBorder),
+			s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: smTagHi, Inset: true}),
+		)
+		activeSt := smPressedAttr(true, itemR, smBorderStrong, false)
+		hoverSt := smButtonAttr(true, itemR, false)
+		if item.Danger {
+			hoverSt = s.Of(
+				smButtonAttr(true, itemR, false),
+				s.BorderColor(colArcErrorBorder),
+			)
+		}
+		idleSt := s.Of(
+			s.Radius(itemR),
+			s.Background(s.Transparent),
+			s.BorderWidth(1),
+			s.BorderColor(s.Transparent),
+			s.Shadow(s.BoxShadow{}),
+		)
+		if idleBordered {
+			idleSt = smButtonAttr(true, itemR, false)
+		}
+		surfaceAttr = s.Dynamic(func() s.Attr {
+			if isConfirm.Get() {
+				return confirmSt
+			}
+			if isActive.Get() {
+				return activeSt
+			}
+			if isHighlighted.Get() {
+				return hoverSt
+			}
+			return idleSt
+		})
+	} else {
+		surfaceAttr = s.Of(
+			s.Radius(999),
+			s.Background(func() s.Color {
+				if isConfirm.Get() {
+					return colArcSuccessBg
+				}
+				if isHighlighted.Get() {
+					if item.Danger {
+						return colDangerSoft
+					}
+					return colExpandPillBg
+				}
+				if idleBordered {
+					return colSecBtnBg
+				}
+				return s.Transparent
+			}),
+			s.BorderWidth(1),
+			s.BorderColor(func() s.Color {
+				if isConfirm.Get() {
+					return colArcSuccessBorder
+				}
+				if isHighlighted.Get() {
+					if item.Danger {
+						return colArcErrorBorder
+					}
+					return colExpandPillBorder
+				}
+				if idleBordered {
+					return colBorder
+				}
+				return s.Transparent
+			}),
+			s.Shadow(func() s.BoxShadow {
+				if isHighlighted.Get() && !isConfirm.Get() {
+					return s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}
+				}
+				if idleBordered && !isConfirm.Get() {
+					return s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}
+				}
+				return s.BoxShadow{}
+			}),
+		)
 	}
 
 	el := myui.Row().Label(elLabel).Style(
@@ -632,7 +862,6 @@ func renderArcExpandingButtonItem(
 			return s.Px(collapsedW)
 		}),
 		s.Padding(0, iconPadX),
-		s.Radius(999),
 		s.Align(s.Center),
 		s.Justify(s.Start),
 		s.Overflow(s.Clip),
@@ -649,46 +878,7 @@ func renderArcExpandingButtonItem(
 			}
 			return 1
 		}),
-		s.Background(func() s.Color {
-			if isConfirm.Get() {
-				return colArcSuccessBg
-			}
-			if isHighlighted.Get() {
-				if item.Danger {
-					return colDangerSoft
-				}
-				return colExpandPillBg
-			}
-			if idleBordered {
-				return colSecBtnBg
-			}
-			return s.Transparent
-		}),
-		s.BorderWidth(1),
-		s.BorderColor(func() s.Color {
-			if isConfirm.Get() {
-				return colArcSuccessBorder
-			}
-			if isHighlighted.Get() {
-				if item.Danger {
-					return colArcErrorBorder
-				}
-				return colExpandPillBorder
-			}
-			if idleBordered {
-				return colBorder
-			}
-			return s.Transparent
-		}),
-		s.Shadow(func() s.BoxShadow {
-			if isHighlighted.Get() && !isConfirm.Get() {
-				return s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}
-			}
-			if idleBordered && !isConfirm.Get() {
-				return s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}
-			}
-			return s.BoxShadow{}
-		}),
+		surfaceAttr,
 		s.Pressed(s.Scale(0.93)),
 		myui.Animate(trExpandBtn),
 	).OnHover(func(in bool) {

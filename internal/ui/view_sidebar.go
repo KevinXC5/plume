@@ -26,10 +26,14 @@ type sidebarFolderItem struct {
 }
 
 func renderSidebar(m *MailModel) {
+	smartisan := isSmartisanUI()
+	textPri := uiTextPrimaryCol()
+	textSec := uiTextSecondaryCol()
+
 	myui.Column().Style(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
-		s.Background(colSidebarBg),
+		smCanvasAttr(smartisan),
 	).Children(func() {
 		// 顶部标题栏操作区（高 51px，与中栏/右栏顶栏视觉齐平）：
 		// - macOS：左侧避让红绿灯（76px），中间保留窗口拖拽区，右侧放置高对比「写邮件」胶囊 + 同源「同步」展开胶囊；
@@ -56,7 +60,37 @@ func renderSidebar(m *MailModel) {
 
 		renderTopActions := func() {
 			myui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
-				// 高对比主胶囊「写邮件」按钮（30px 高；悬停微浮起+笔图标微扬，按压弹性回弹，窄栏悬停自动展宽）
+				// 顶部「写邮件」主按钮（30px 高，窄栏自动收起为 30x30 图标键）：
+				// 拟物风使用 8px 精工倒角工业蓝立体主按键 + 纯白图标与文字；简约风保持原黑/白单色胶囊。
+				composeFg := primaryBtnTextColor(smartisan)
+				var composeSurface s.Attr
+				if smartisan {
+					composeSurface = s.Of(
+						smPrimaryButtonAttr(true, "accent", 8, true),
+						myui.Animate(trExpandBtn),
+					)
+				} else {
+					composeSurface = s.Of(
+						s.Radius(999),
+						s.Background(func() s.Color {
+							if composeHovered.Get() {
+								return colArcPrimaryHover
+							}
+							return colArcPrimaryBg
+						}),
+						s.BorderWidth(1),
+						s.BorderColor(colArcPrimaryBorder),
+						s.Shadow(func() s.BoxShadow {
+							if composeHovered.Get() {
+								return s.BoxShadow{X: 0, Y: 3, Blur: 10, Color: colPopShadow}
+							}
+							return s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}
+						}),
+						s.Hover(s.Scale(1.035), s.Y(-0.5)),
+						s.Pressed(s.Scale(0.93), s.Y(0.5)),
+						myui.Animate(trExpandBtn),
+					)
+				}
 				myui.Row().Label("写邮件").Style(
 					s.Height(30),
 					s.Width(func() s.Length {
@@ -66,28 +100,11 @@ func renderSidebar(m *MailModel) {
 						return s.Px(30)
 					}),
 					s.Padding(0, 7),
-					s.Radius(999),
 					s.Align(s.Center),
 					s.Justify(s.Start),
 					s.Overflow(s.Clip),
 					s.Cursor(s.CursorPointer),
-					s.Background(func() s.Color {
-						if composeHovered.Get() {
-							return colArcPrimaryHover
-						}
-						return colArcPrimaryBg
-					}),
-					s.BorderWidth(1),
-					s.BorderColor(colArcPrimaryBorder),
-					s.Shadow(func() s.BoxShadow {
-						if composeHovered.Get() {
-							return s.BoxShadow{X: 0, Y: 3, Blur: 10, Color: colPopShadow}
-						}
-						return s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}
-					}),
-					s.Hover(s.Scale(1.035), s.Y(-0.5)),
-					s.Pressed(s.Scale(0.93), s.Y(0.5)),
-					myui.Animate(trExpandBtn),
+					composeSurface,
 				).OnHover(func(in bool) {
 					composeHovered.Set(in)
 				}).OnClick(func() {
@@ -97,7 +114,7 @@ func renderSidebar(m *MailModel) {
 						myui.Icon(icoCompose).Style(
 							s.Width(13),
 							s.Height(13),
-							s.TextColor(colArcPrimaryFg),
+							s.TextColor(composeFg),
 							s.Rotate(func() float32 {
 								if composeHovered.Get() {
 									return -8
@@ -133,17 +150,97 @@ func renderSidebar(m *MailModel) {
 						myui.Text("写邮件").Style(
 							s.FontSize(12),
 							s.FontWeight(s.Semibold),
-							s.TextColor(colArcPrimaryFg),
+							s.TextColor(composeFg),
 							s.SingleLine(true),
 							s.NoShrink(true),
 						)
 					})
 				})
 
-				// 无外框独立可展开胶囊「同步」按钮（30px 高与左侧写邮件完全齐平；悬停平滑展宽浮现「同步」，点击有界 360° 旋转，完成后原地绿色勾选「已同步」）
+				// 顶部可展开「同步」按钮（30px 高与左侧写邮件完全齐平；悬停平滑展宽浮现「同步」，点击有界 360° 旋转，完成后原地绿色勾选「已同步」）：
+				// 拟物风使用 8px 实体微凸物理键帽与翡翠绿浮雕确认铭牌；简约风保持原圆角胶囊。
 				refreshIsConfirm := myui.NewMemo(func() bool {
 					return m.sidebarConfirmID.Get() == "refresh"
 				})
+				var refreshSurface s.Attr
+				if smartisan {
+					smRefreshIdle := smButtonAttr(true, 8, false)
+					smRefreshHover := s.Of(
+						s.Radius(8),
+						myui.GradientFill(myui.LinearGradient{From: smBtnHoverFrom, To: smBtnHoverTo, Angle: 180}),
+						s.BorderWidth(1),
+						s.BorderColor(smInputBorder),
+						s.Shadow(
+							s.BoxShadow{X: 0, Y: 1.5, Blur: 3.5, Color: smCardShadow},
+							s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: smBtnHi, Inset: true},
+						),
+					)
+					smRefreshConfirm := s.Of(
+						s.Radius(8),
+						s.Background(colArcSuccessBg),
+						s.BorderWidth(1),
+						s.BorderColor(colArcSuccessBorder),
+						s.Shadow(
+							s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: smTagHi, Inset: true},
+							s.BoxShadow{X: 0, Y: 0.5, Blur: 1.5, Color: smCardShadow},
+						),
+					)
+					refreshSurface = s.Of(
+						s.Dynamic(func() s.Attr {
+							if refreshIsConfirm.Get() {
+								return smRefreshConfirm
+							}
+							if refreshExpanded.Get() {
+								return smRefreshHover
+							}
+							return smRefreshIdle
+						}),
+						s.Pressed(
+							s.Background(smPressBg),
+							s.Shadow(
+								s.BoxShadow{X: 0, Y: 1.5, Blur: 3, Color: smPressTopShd, Inset: true},
+								s.BoxShadow{X: 0, Y: -1, Blur: 0, Color: smPressBotHi, Inset: true},
+							),
+							s.Y(0.5),
+						),
+						myui.Animate(trExpandBtn),
+					)
+				} else {
+					refreshSurface = s.Of(
+						s.Radius(999),
+						s.Background(func() s.Color {
+							if refreshIsConfirm.Get() {
+								return colArcSuccessBg
+							}
+							if refreshExpanded.Get() {
+								return colExpandPillBg
+							}
+							return colSecBtnBg
+						}),
+						s.BorderWidth(1),
+						s.BorderColor(func() s.Color {
+							if refreshIsConfirm.Get() {
+								return colArcSuccessBorder
+							}
+							if refreshExpanded.Get() {
+								return colExpandPillBorder
+							}
+							return colBorder
+						}),
+						s.Shadow(func() s.BoxShadow {
+							if refreshIsConfirm.Get() {
+								return s.BoxShadow{}
+							}
+							if refreshExpanded.Get() {
+								return s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colSecBtnShadow}
+							}
+							return s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}
+						}),
+						s.Hover(s.Y(-0.5)),
+						s.Pressed(s.Scale(0.93), s.Y(0.5)),
+						myui.Animate(trExpandBtn),
+					)
+				}
 				myui.Row().Label("同步").Style(
 					s.Height(30),
 					s.Width(func() s.Length {
@@ -156,43 +253,12 @@ func renderSidebar(m *MailModel) {
 						return s.Px(30)
 					}),
 					s.Padding(0, 7),
-					s.Radius(999),
 					s.Align(s.Center),
 					s.Justify(s.Start),
 					s.Overflow(s.Clip),
 					s.NoShrink(true),
 					s.Cursor(s.CursorPointer),
-					s.Background(func() s.Color {
-						if refreshIsConfirm.Get() {
-							return colArcSuccessBg
-						}
-						if refreshExpanded.Get() {
-							return colExpandPillBg
-						}
-						return colSecBtnBg
-					}),
-					s.BorderWidth(1),
-					s.BorderColor(func() s.Color {
-						if refreshIsConfirm.Get() {
-							return colArcSuccessBorder
-						}
-						if refreshExpanded.Get() {
-							return colExpandPillBorder
-						}
-						return colBorder
-					}),
-					s.Shadow(func() s.BoxShadow {
-						if refreshIsConfirm.Get() {
-							return s.BoxShadow{}
-						}
-						if refreshExpanded.Get() {
-							return s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colSecBtnShadow}
-						}
-						return s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}
-					}),
-					s.Hover(s.Y(-0.5)),
-					s.Pressed(s.Scale(0.93), s.Y(0.5)),
-					myui.Animate(trExpandBtn),
+					refreshSurface,
 				).OnHover(func(in bool) {
 					if in {
 						refreshHovered.Set("refresh")
@@ -216,12 +282,15 @@ func renderSidebar(m *MailModel) {
 									return colArcSuccessIcon
 								}
 								if m.syncing.Get() {
+									if smartisan {
+										return smAccent
+									}
 									return colAccentIndigo
 								}
 								if refreshExpanded.Get() {
-									return colTextPrimary
+									return textPri
 								}
-								return colTextSecondary
+								return textSec
 							}),
 							s.Rotate(m.refreshAngle),
 							myui.Animate(trSpin),
@@ -258,7 +327,7 @@ func renderSidebar(m *MailModel) {
 								if refreshIsConfirm.Get() {
 									return colArcSuccessFg
 								}
-								return colTextPrimary
+								return textPri
 							}),
 						)
 					})
@@ -291,7 +360,7 @@ func renderSidebar(m *MailModel) {
 					myui.Text("Plume").Style(
 						s.FontSize(13.5),
 						s.FontWeight(s.Semibold),
-						s.TextColor(colTextPrimary),
+						s.TextColor(uiTextPrimaryCol()),
 						s.SingleLine(true),
 					)
 				})
@@ -310,13 +379,13 @@ func renderSidebar(m *MailModel) {
 				s.Padding(2, 10, 14, 10),
 				s.Gap(2),
 			).Children(func() {
-				renderSidebarQuickItem(m, ViewAllInbox, "所有收件箱", icoInbox, colTextPrimary, m.inboxCount, true)
-				renderSidebarQuickItem(m, ViewAllUnread, "所有未读", icoMail, colTextSecondary, m.unreadCount, false)
-				renderSidebarQuickItem(m, ViewFlagged, "红旗邮件", icoFlag, colTextSecondary, m.flaggedCount, false)
-				renderSidebarQuickItem(m, ViewSent, "已发送", icoSend, colTextSecondary, nil, false)
-				renderSidebarQuickItem(m, ViewDrafts, "草稿箱", icoDraft, colTextSecondary, m.draftsCount, false)
-				renderSidebarQuickItem(m, ViewArchive, "归档", icoArchive, colTextSecondary, nil, false)
-				renderSidebarQuickItem(m, ViewTrash, "已删除", icoTrash, colTextSecondary, nil, false)
+				renderSidebarQuickItem(m, ViewAllInbox, "所有收件箱", icoInbox, uiTextPrimaryCol(), m.inboxCount, true)
+				renderSidebarQuickItem(m, ViewAllUnread, "所有未读", icoMail, uiTextSecondaryCol(), m.unreadCount, false)
+				renderSidebarQuickItem(m, ViewFlagged, "红旗邮件", icoFlag, uiTextSecondaryCol(), m.flaggedCount, false)
+				renderSidebarQuickItem(m, ViewSent, "已发送", icoSend, uiTextSecondaryCol(), nil, false)
+				renderSidebarQuickItem(m, ViewDrafts, "草稿箱", icoDraft, uiTextSecondaryCol(), m.draftsCount, false)
+				renderSidebarQuickItem(m, ViewArchive, "归档", icoArchive, uiTextSecondaryCol(), nil, false)
+				renderSidebarQuickItem(m, ViewTrash, "已删除", icoTrash, uiTextSecondaryCol(), nil, false)
 
 				// 邮箱分组标题 + 紧凑可展开胶囊操作（+ 添加 / 滑块 管理）
 				myui.Row().Style(
@@ -325,7 +394,7 @@ func renderSidebar(m *MailModel) {
 					s.Align(s.Center),
 					s.Justify(s.SpaceBetween),
 				).Children(func() {
-					myui.Text("邮箱").Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(colTextMuted))
+					myui.Text("邮箱").Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(uiTextMutedCol()))
 					renderArcCompactExpandingButtonGroup(nil, nil, []ArcExpandingAction{
 						{
 							ID:    "add-account",
@@ -367,52 +436,87 @@ func renderSidebar(m *MailModel) {
 
 				// 尚未添加任何邮箱时，在邮箱分组下提供清爽空态入口
 				myui.Show(func() bool { return len(sidebarAccts.Get()) == 0 }, func() {
+					var addEmptyAttr s.Attr
+					if smartisan {
+						addEmptyAttr = smButtonAttr(true, 8, true)
+					} else {
+						addEmptyAttr = s.Of(
+							s.Radius(8),
+							s.Background(colSubtleBg),
+							s.BorderWidth(1),
+							s.BorderColor(colBorder),
+							s.Hover(s.Background(colNavHover), s.BorderColor(colBorderStrong)),
+							s.Pressed(s.Scale(0.98)),
+							myui.Animate(trTactile),
+						)
+					}
 					myui.Row().Style(
 						s.Width(s.Fill),
 						s.Height(32),
 						s.Margin(4, 2, 0, 2),
 						s.Padding(0, 10),
-						s.Radius(8),
 						s.Align(s.Center),
 						s.Gap(7),
 						s.Cursor(s.CursorPointer),
-						s.Background(colSubtleBg),
-						s.BorderWidth(1),
-						s.BorderColor(colBorder),
-						s.Hover(s.Background(colNavHover), s.BorderColor(colBorderStrong)),
-						s.Pressed(s.Scale(0.98)),
-						myui.Animate(trTactile),
+						addEmptyAttr,
 					).OnClick(func() {
 						m.OpenManageAccounts()
 					}).Children(func() {
-						myui.Icon(icoPlus).Style(s.Width(13), s.Height(13), s.TextColor(colTextPrimary))
-						myui.Text("添加第一个邮箱").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
+						plusCol := colTextPrimary
+						if smartisan {
+							plusCol = smAccent
+						}
+						myui.Icon(icoPlus).Style(s.Width(13), s.Height(13), s.TextColor(plusCol))
+						myui.Text("添加第一个邮箱").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(uiTextSecondaryCol()))
 					})
 				})
 			})
 		})
 
-		// 左栏底部极简「设置」胶囊入口（悬停浮雕胶囊+齿轮微旋 45°，有新版本可用或已就绪时右侧点亮克制提示圆点）
+		// 左栏底部「设置」入口（悬停浮雕键帽/胶囊 + 齿轮微旋 45°，有新版本可用或已就绪时右侧点亮提示灯珠/圆点）
 		hasUpdateBadge := myui.NewMemo(func() bool {
 			return m.updateInstalledSig.Get() || m.updateDownloadingSig.Get() || m.updateAvailableSig.Get() != ""
 		})
 		settingsHovered := myui.NewSignal(false)
-		myui.Row().Style(
-			s.Width(s.Fill),
-			s.Height(42),
-			s.Padding(0, 10),
-			s.BorderWidth(1, 0, 0, 0),
-			s.BorderColor(colBorderSubtle),
-			s.Align(s.Center),
-			s.Justify(s.SpaceBetween),
-		).Children(func() {
-			myui.Row().Style(
-				s.Height(28),
-				s.Padding(0, 10),
+		var footerChromeAttr s.Attr
+		if smartisan {
+			footerChromeAttr = smChromeBottomAttr(true)
+		} else {
+			footerChromeAttr = s.Of(
+				s.BorderWidth(1, 0, 0, 0),
+				s.BorderColor(colBorderSubtle),
+			)
+		}
+		var settingsBtnAttr s.Attr
+		if smartisan {
+			smSetIdle := s.Of(
+				s.Radius(7.5),
+				s.Background(s.Transparent),
+				s.BorderWidth(1),
+				s.BorderColor(s.Transparent),
+				s.Shadow(s.BoxShadow{}),
+			)
+			smSetHover := smButtonAttr(true, 7.5, false)
+			settingsBtnAttr = s.Of(
+				s.Dynamic(func() s.Attr {
+					if settingsHovered.Get() {
+						return smSetHover
+					}
+					return smSetIdle
+				}),
+				s.Pressed(
+					s.Background(smPressBg),
+					s.Shadow(
+						s.BoxShadow{X: 0, Y: 1.5, Blur: 3, Color: smPressTopShd, Inset: true},
+						s.BoxShadow{X: 0, Y: -1, Blur: 0, Color: smPressBotHi, Inset: true},
+					),
+					s.Y(0.5),
+				),
+				myui.Animate(trTactile),
+			)
+		} else {
+			settingsBtnAttr = s.Of(
 				s.Radius(999),
-				s.Gap(6),
-				s.Align(s.Center),
-				s.Cursor(s.CursorPointer),
 				s.Background(func() s.Color {
 					if settingsHovered.Get() {
 						return colExpandPillBg
@@ -435,6 +539,23 @@ func renderSidebar(m *MailModel) {
 				s.Hover(s.Scale(1.02)),
 				s.Pressed(s.Scale(0.94)),
 				myui.Animate(trTactile),
+			)
+		}
+		myui.Row().Style(
+			s.Width(s.Fill),
+			s.Height(42),
+			s.Padding(0, 10),
+			footerChromeAttr,
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+		).Children(func() {
+			myui.Row().Style(
+				s.Height(28),
+				s.Padding(0, 10),
+				s.Gap(6),
+				s.Align(s.Center),
+				s.Cursor(s.CursorPointer),
+				settingsBtnAttr,
 			).OnHover(func(in bool) {
 				settingsHovered.Set(in)
 			}).OnClick(func() {
@@ -448,9 +569,9 @@ func renderSidebar(m *MailModel) {
 					s.Height(14),
 					s.TextColor(func() s.Color {
 						if settingsHovered.Get() {
-							return colTextPrimary
+							return textPri
 						}
-						return colTextSecondary
+						return textSec
 					}),
 					s.Rotate(func() float32 {
 						if settingsHovered.Get() {
@@ -464,12 +585,20 @@ func renderSidebar(m *MailModel) {
 					s.FontSize(12.5),
 					s.TextColor(func() s.Color {
 						if settingsHovered.Get() {
-							return colTextPrimary
+							return textPri
 						}
-						return colTextSecondary
+						return textSec
 					}),
 				)
 				myui.Show(hasUpdateBadge, func() {
+					if smartisan {
+						myui.Show(m.updateInstalledSig, func() {
+							renderStatusLed(colAccentGreen, 6.5, true)
+						}, func() {
+							renderStatusLed(smAccent, 6.5, true)
+						})
+						return
+					}
 					myui.Box().Style(
 						s.Width(7), s.Height(7), s.Radius(4),
 						s.Background(func() s.Color {
@@ -494,7 +623,12 @@ func renderSidebarQuickItem(
 	badge *myui.Memo[int],
 	darkBadge bool,
 ) {
-	// 仅在顶部「快捷视图」作用域下才亮白卡，点击下方具体邮箱文件夹时彻底不联动
+	smartisan := isSmartisanUI()
+	hoverBg := colNavHover
+	if smartisan {
+		hoverBg = uiRowHoverBg()
+	}
+	// 仅在顶部「快捷视图」作用域下才亮选中卡，点击下方具体邮箱文件夹时彻底不联动
 	active := myui.NewMemo(func() bool {
 		return m.activeScope.Get() == ScopeQuick && m.activeView.Get() == view
 	})
@@ -504,13 +638,29 @@ func renderSidebarQuickItem(
 		s.Height(33),
 		s.Radius(9),
 		s.Cursor(s.CursorPointer),
-		s.Hover(s.Background(colNavHover)),
+		s.Hover(s.Background(hoverBg)),
 		s.Pressed(s.Scale(0.985)),
 		myui.Animate(trTactile),
 	).OnClick(func() {
 		m.SelectQuickView(view)
 	}).Children(func() {
 		myui.Show(active, func() {
+			if smartisan {
+				myui.Box().Style(
+					s.Position(s.Absolute),
+					s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
+					s.Radius(8),
+					myui.GradientFill(myui.LinearGradient{From: smBtnFrom, To: smBtnTo, Angle: 180}),
+					s.BorderWidth(1),
+					s.BorderColor(smInputBorder),
+					s.Shadow(
+						s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: smBtnHi, Inset: true},
+						s.BoxShadow{X: 0, Y: 1, Blur: 2.5, Color: smCardShadow},
+					),
+					myui.Animate(trNavPill),
+				)
+				return
+			}
 			myui.Box().Style(
 				s.Position(s.Absolute),
 				s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
@@ -531,12 +681,14 @@ func renderSidebarQuickItem(
 			s.Justify(s.SpaceBetween),
 		).Children(func() {
 			myui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+				priCol := uiTextPrimaryCol()
+				secCol := uiTextSecondaryCol()
 				myui.Icon(icon).Style(
 					s.Width(14),
 					s.Height(14),
 					s.TextColor(func() s.Color {
-						if active.Get() && iconColor == colTextSecondary {
-							return colTextPrimary
+						if active.Get() && (iconColor == colTextSecondary || iconColor == secCol) {
+							return priCol
 						}
 						return iconColor
 					}),
@@ -551,9 +703,9 @@ func renderSidebarQuickItem(
 					}),
 					s.TextColor(func() s.Color {
 						if active.Get() {
-							return colTextPrimary
+							return priCol
 						}
-						return colTextSecondary
+						return secCol
 					}),
 				)
 			})
@@ -561,24 +713,19 @@ func renderSidebarQuickItem(
 			if badge != nil {
 				hasBadge := myui.NewMemo(func() bool { return badge.Get() > 0 })
 				myui.Show(hasBadge, func() {
-					bg := colBadgeLightBg
-					fg := colBadgeLightFg
-					if darkBadge {
-						bg = colBadgeDarkBg
-						fg = colBadgeDarkFg
-					}
+					badgeAttr, badgeFg := smCounterBadgeAttr(smartisan, darkBadge)
 					myui.Row().Style(
 						s.MinWidth(20),
 						s.Height(18),
 						s.Padding(0, 6),
-						s.Radius(9),
 						centerBoth,
-						s.Background(bg),
+						badgeAttr,
 					).Children(func() {
 						myui.Text(func() string { return strconv.Itoa(badge.Get()) }).Style(
 							s.FontSize(11),
 							s.FontWeight(s.Medium),
-							s.TextColor(fg),
+							s.FontFeatures("tnum"),
+							s.TextColor(badgeFg),
 						)
 					})
 				})
@@ -599,6 +746,13 @@ type sidebarFolderDrag struct {
 }
 
 func renderSidebarAccountTree(m *MailModel, acct sidebarAccountItem) {
+	smartisan := isSmartisanUI()
+	hoverBg := colNavHover
+	dragLineCol := colArcControlOn
+	if smartisan {
+		hoverBg = uiRowHoverBg()
+		dragLineCol = smAccent
+	}
 	acctID := acct.id
 	provider := acct.provider
 	title := acct.title
@@ -633,14 +787,14 @@ func renderSidebarAccountTree(m *MailModel, acct sidebarAccountItem) {
 			m.ReorderAccount(v.id, acctID)
 		}
 	}).Children(func() {
-		// 拖动悬停至该邮箱上方时，浮现精致的 2px Arc 单色插入指示线
+		// 拖动悬停至该邮箱上方时，浮现精致的 2px 插入指示线
 		myui.Show(isDragOver, func() {
 			myui.Box().Style(
 				s.Width(s.Fill),
 				s.Height(2),
 				s.Margin(0, 8, 2, 8),
 				s.Radius(99),
-				s.Background(colArcControlOn),
+				s.Background(dragLineCol),
 			)
 		})
 
@@ -654,7 +808,7 @@ func renderSidebarAccountTree(m *MailModel, acct sidebarAccountItem) {
 			s.Align(s.Center),
 			s.Justify(s.SpaceBetween),
 			s.Cursor(s.CursorPointer),
-			s.Hover(s.Background(colNavHover)),
+			s.Hover(s.Background(hoverBg)),
 			s.Pressed(s.Scale(0.985)),
 			myui.Animate(trTactile),
 		).Drag(sidebarAccountDrag{id: acctID}).
@@ -671,7 +825,7 @@ func renderSidebarAccountTree(m *MailModel, acct sidebarAccountItem) {
 					myui.Icon(icoChevronRt).Style(
 						s.Width(12),
 						s.Height(12),
-						s.TextColor(colTextMuted),
+						s.TextColor(uiTextMutedCol()),
 						s.Rotate(func() float32 {
 							if isExpanded.Get() {
 								return 90
@@ -682,23 +836,24 @@ func renderSidebarAccountTree(m *MailModel, acct sidebarAccountItem) {
 					)
 					renderProviderBadge(provider, 16)
 				})
-				myui.Text(title).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colTextPrimary), s.SingleLine(true))
+				myui.Text(title).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(uiTextPrimaryCol()), s.SingleLine(true))
 			})
 
 			hasUnread := myui.NewMemo(func() bool { return acctUnread.Get() > 0 })
 			myui.Show(hasUnread, func() {
+				badgeAttr, badgeFg := smCounterBadgeAttr(smartisan, false)
 				myui.Row().Style(
 					s.MinWidth(20),
 					s.Height(18),
 					s.Padding(0, 6),
-					s.Radius(9),
 					centerBoth,
-					s.Background(colBadgeLightBg),
+					badgeAttr,
 				).Children(func() {
 					myui.Text(func() string { return strconv.Itoa(acctUnread.Get()) }).Style(
 						s.FontSize(11),
 						s.FontWeight(s.Medium),
-						s.TextColor(colBadgeLightFg),
+						s.FontFeatures("tnum"),
+						s.TextColor(badgeFg),
 					)
 				})
 			})
@@ -786,7 +941,7 @@ func renderSidebarAccountTree(m *MailModel, acct sidebarAccountItem) {
 								s.Height(2),
 								s.Margin(0, 6, 2, 6),
 								s.Radius(99),
-								s.Background(colArcControlOn),
+								s.Background(dragLineCol),
 							)
 						})
 
@@ -795,7 +950,7 @@ func renderSidebarAccountTree(m *MailModel, acct sidebarAccountItem) {
 							s.Height(29),
 							s.Radius(8),
 							s.Cursor(s.CursorPointer),
-							s.Hover(s.Background(colNavHover)),
+							s.Hover(s.Background(hoverBg)),
 							s.Pressed(s.Scale(0.985)),
 							myui.Animate(trTactile),
 						).Drag(sidebarFolderDrag{acctID: acctID, folderID: folderID}).
@@ -806,76 +961,96 @@ func renderSidebarAccountTree(m *MailModel, acct sidebarAccountItem) {
 							}).OnClick(func() {
 							m.SelectAccountFolder(acctID, folderID, folderName, folderRole)
 						}).Children(func() {
-						myui.Show(isFolderActive, func() {
-							myui.Box().Style(
-								s.Position(s.Absolute),
-								s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
-								s.Radius(8),
-								s.Background(colNavSelected),
-								s.BorderWidth(1),
-								s.BorderColor(colBorder),
-								s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}),
-								myui.Animate(trNavPill),
-							)
-						})
-						// 子文件夹内部行：外层左缩进 18 + 行左内边距 8 = 26px，与上方 16px Logo 及 50px 文字左缘精确一线对齐
-						myui.Row().Style(
-							s.Width(s.Fill),
-							s.Height(s.Fill),
-							s.Padding(0, 8),
-							s.Align(s.Center),
-							s.Justify(s.SpaceBetween),
-							s.Gap(6),
-						).Children(func() {
-							myui.Row().Style(s.Align(s.Center), s.Gap(8), s.Grow(1), s.MinWidth(0)).Children(func() {
-								myui.Row().Style(s.Width(16), s.Height(16), s.NoShrink(true), centerBoth).Children(func() {
-									myui.Icon(ico).Style(
-										s.Width(14),
-										s.Height(14),
-										s.TextColor(func() s.Color {
-											if isFolderActive.Get() {
-												return colTextPrimary
-											}
-											return colTextMuted
-										}),
+							myui.Show(isFolderActive, func() {
+								if smartisan {
+									myui.Box().Style(
+										s.Position(s.Absolute),
+										s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
+										s.Radius(8),
+										myui.GradientFill(myui.LinearGradient{From: smBtnFrom, To: smBtnTo, Angle: 180}),
+										s.BorderWidth(1),
+										s.BorderColor(smInputBorder),
+										s.Shadow(
+											s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: smBtnHi, Inset: true},
+											s.BoxShadow{X: 0, Y: 1, Blur: 2.5, Color: smCardShadow},
+										),
+										myui.Animate(trNavPill),
 									)
-								})
-								myui.Text(folderName).Style(
-									s.FontSize(12.5),
-									s.FontWeight(func() s.Weight {
-										if isFolderActive.Get() || hasFolderUnread.Get() {
-											return s.Medium
-										}
-										return s.Regular
-									}),
-									s.TextColor(func() s.Color {
-										if isFolderActive.Get() || hasFolderUnread.Get() {
-											return colTextPrimary
-										}
-										return colTextSecondary
-									}),
-									s.SingleLine(true),
+									return
+								}
+								myui.Box().Style(
+									s.Position(s.Absolute),
+									s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
+									s.Radius(8),
+									s.Background(colNavSelected),
+									s.BorderWidth(1),
+									s.BorderColor(colBorder),
+									s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}),
+									myui.Animate(trNavPill),
 								)
 							})
-
-							myui.Show(hasFolderUnread, func() {
-								myui.Row().Style(
-									s.MinWidth(18),
-									s.Height(17),
-									s.Padding(0, 5),
-									s.Radius(9),
-									s.NoShrink(true),
-									centerBoth,
-									s.Background(colBadgeLightBg),
-								).Children(func() {
-									myui.Text(func() string { return strconv.Itoa(folderUnread.Get()) }).Style(
-										s.FontSize(10.5),
-										s.FontWeight(s.Medium),
-										s.TextColor(colBadgeLightFg),
+							// 子文件夹内部行：外层左缩进 18 + 行左内边距 8 = 26px，与上方 16px Logo 及 50px 文字左缘精确一线对齐
+							myui.Row().Style(
+								s.Width(s.Fill),
+								s.Height(s.Fill),
+								s.Padding(0, 8),
+								s.Align(s.Center),
+								s.Justify(s.SpaceBetween),
+								s.Gap(6),
+							).Children(func() {
+								myui.Row().Style(s.Align(s.Center), s.Gap(8), s.Grow(1), s.MinWidth(0)).Children(func() {
+									fPriCol := uiTextPrimaryCol()
+									fSecCol := uiTextSecondaryCol()
+									fMutedCol := uiTextMutedCol()
+									myui.Row().Style(s.Width(16), s.Height(16), s.NoShrink(true), centerBoth).Children(func() {
+										myui.Icon(ico).Style(
+											s.Width(14),
+											s.Height(14),
+											s.TextColor(func() s.Color {
+												if isFolderActive.Get() {
+													return fPriCol
+												}
+												return fMutedCol
+											}),
+										)
+									})
+									myui.Text(folderName).Style(
+										s.FontSize(12.5),
+										s.FontWeight(func() s.Weight {
+											if isFolderActive.Get() || hasFolderUnread.Get() {
+												return s.Medium
+											}
+											return s.Regular
+										}),
+										s.TextColor(func() s.Color {
+											if isFolderActive.Get() || hasFolderUnread.Get() {
+												return fPriCol
+											}
+											return fSecCol
+										}),
+										s.SingleLine(true),
 									)
 								})
+
+								myui.Show(hasFolderUnread, func() {
+									badgeAttr, badgeFg := smCounterBadgeAttr(smartisan, false)
+									myui.Row().Style(
+										s.MinWidth(18),
+										s.Height(17),
+										s.Padding(0, 5),
+										s.NoShrink(true),
+										centerBoth,
+										badgeAttr,
+									).Children(func() {
+										myui.Text(func() string { return strconv.Itoa(folderUnread.Get()) }).Style(
+											s.FontSize(10.5),
+											s.FontWeight(s.Medium),
+											s.FontFeatures("tnum"),
+											s.TextColor(badgeFg),
+										)
+									})
+								})
 							})
-						})
 						})
 					})
 				})
@@ -903,9 +1078,10 @@ func folderIcon(role mail.FolderRole) *myui.SVG {
 	}
 }
 
-// renderComposeButton 渲染全应用统一风格的 Arc 单色高对比圆角胶囊「写邮件」主按钮：
-// 深色模式下为纯净高亮白底深炭黑字，浅色模式下为深炭黑底纯白字，轻盈高级且无蓝紫渐变噪音。
+// renderComposeButton 渲染全应用统一风格的「写邮件」主按钮：
+// 拟物风采用 8px 精工工业蓝立体主按键 + 纯白图文；简约风采用 Arc 单色高对比圆角胶囊。
 func renderComposeButton(fullWidth bool, onClick func()) {
+	smartisan := isSmartisanUI()
 	sizeAttrs := s.Of(s.Height(32), s.Padding(0, 15))
 	fontSize := float32(12.5)
 	iconSize := float32(13.5)
@@ -914,21 +1090,30 @@ func renderComposeButton(fullWidth bool, onClick func()) {
 		fontSize = 13
 		iconSize = 14
 	}
+	fg := primaryBtnTextColor(smartisan)
+	var btnSurface s.Attr
+	if smartisan {
+		btnSurface = smPrimaryButtonAttr(true, "accent", 8, true)
+	} else {
+		btnSurface = s.Of(
+			s.Radius(999),
+			s.Background(colArcPrimaryBg),
+			s.BorderWidth(1),
+			s.BorderColor(colArcPrimaryBorder),
+			s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}),
+			s.Hover(s.Background(colArcPrimaryHover)),
+			s.Pressed(s.Scale(0.97)),
+			myui.Animate(trTactile),
+		)
+	}
 	myui.Row().Style(
 		sizeAttrs,
-		s.Radius(999),
 		centerBoth,
 		s.Gap(7),
 		s.Cursor(s.CursorPointer),
-		s.Background(colArcPrimaryBg),
-		s.BorderWidth(1),
-		s.BorderColor(colArcPrimaryBorder),
-		s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}),
-		s.Hover(s.Background(colArcPrimaryHover)),
-		s.Pressed(s.Scale(0.97)),
-		myui.Animate(trTactile),
+		btnSurface,
 	).OnClick(onClick).Children(func() {
-		myui.Icon(icoCompose).Style(s.Width(iconSize), s.Height(iconSize), s.TextColor(colArcPrimaryFg))
-		myui.Text("写邮件").Style(s.FontSize(fontSize), s.FontWeight(s.Semibold), s.TextColor(colArcPrimaryFg))
+		myui.Icon(icoCompose).Style(s.Width(iconSize), s.Height(iconSize), s.TextColor(fg))
+		myui.Text("写邮件").Style(s.FontSize(fontSize), s.FontWeight(s.Semibold), s.TextColor(fg))
 	})
 }

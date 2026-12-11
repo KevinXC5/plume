@@ -486,22 +486,30 @@ func providerTintFor(pt mail.ProviderType) providerTintPalette {
 	}
 }
 
+var (
+	tagRedBg    = s.LightDark(s.RGBA(220, 38, 38, 0.10), s.RGBA(248, 113, 113, 0.16))
+	tagRedFg    = s.LightDark(s.Hex("#DC2626"), s.Hex("#FCA5A5"))
+	tagPurpleBg = s.LightDark(s.RGBA(124, 58, 237, 0.10), s.RGBA(167, 139, 250, 0.16))
+	tagPurpleFg = s.LightDark(s.Hex("#7C3AED"), s.Hex("#C4B5FD"))
+	tagSkyBg    = s.LightDark(s.RGBA(14, 165, 233, 0.10), s.RGBA(56, 189, 248, 0.16))
+	tagSkyFg    = s.LightDark(s.Hex("#0284C7"), s.Hex("#7DD3FC"))
+	tagIndigoBg = s.LightDark(s.RGBA(79, 70, 229, 0.10), s.RGBA(129, 140, 248, 0.16))
+	tagIndigoFg = s.LightDark(s.Hex("#4F46E5"), s.Hex("#A5B4FC"))
+	tagBlueBg   = s.LightDark(s.RGBA(37, 99, 235, 0.10), s.RGBA(96, 165, 250, 0.16))
+	tagBlueFg   = s.LightDark(s.Hex("#2563EB"), s.Hex("#93C5FD"))
+)
+
 func tagColorsForHex(hex string) (bg, fg s.Color) {
 	switch hex {
 	case "#EA4335", "#DC2626":
-		return s.LightDark(s.RGBA(220, 38, 38, 0.10), s.RGBA(248, 113, 113, 0.16)),
-			s.LightDark(s.Hex("#DC2626"), s.Hex("#FCA5A5"))
+		return tagRedBg, tagRedFg
 	case "#7C3AED":
-		return s.LightDark(s.RGBA(124, 58, 237, 0.10), s.RGBA(167, 139, 250, 0.16)),
-			s.LightDark(s.Hex("#7C3AED"), s.Hex("#C4B5FD"))
+		return tagPurpleBg, tagPurpleFg
 	case "#0284C7":
-		return s.LightDark(s.RGBA(14, 165, 233, 0.10), s.RGBA(56, 189, 248, 0.16)),
-			s.LightDark(s.Hex("#0284C7"), s.Hex("#7DD3FC"))
+		return tagSkyBg, tagSkyFg
 	case "#6366F1", "#4F46E5":
-		return s.LightDark(s.RGBA(79, 70, 229, 0.10), s.RGBA(129, 140, 248, 0.16)),
-			s.LightDark(s.Hex("#4F46E5"), s.Hex("#A5B4FC"))
+		return tagIndigoBg, tagIndigoFg
 	default:
-		return s.LightDark(s.RGBA(37, 99, 235, 0.10), s.RGBA(96, 165, 250, 0.16)),
-			s.LightDark(s.Hex("#2563EB"), s.Hex("#93C5FD"))
+		return tagBlueBg, tagBlueFg
 	}
 }

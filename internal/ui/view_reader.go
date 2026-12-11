@@ -48,12 +48,16 @@ func computeReaderGroupViewKey(g *MessageGroup) readerGroupViewKey {
 }
 
 func renderReaderPane(m *MailModel) {
+	smartisan := isSmartisanUI()
+	textPriCol := uiTextPrimaryCol()
+	textMutedCol := uiTextMutedCol()
+
 	groupViewKey := myui.NewMemo(func() readerGroupViewKey {
 		return computeReaderGroupViewKey(m.selectedGroup.Get())
 	})
 
 	myui.Column().Style(stylePaneCardShell).Children(func() {
-		myui.Column().Style(stylePaneCard).Children(func() {
+		myui.Column().Style(paneCardAttr(smartisan)).Children(func() {
 			renderReaderToolbar(m)
 
 			myui.ScrollView().TrackScroll(m.readerScroll).Style(
@@ -66,55 +70,80 @@ func renderReaderPane(m *MailModel) {
 					if vk.empty || g == nil || len(g.Messages) == 0 {
 						hasNoAccts := myui.NewMemo(func() bool { return len(m.accounts.Get()) == 0 })
 						myui.Show(hasNoAccts, func() {
-							// 全新安装无账号时的 Arc UI 干净欢迎页（零虚假示例数据）
+							// 全新安装无账号时的干净欢迎页（零虚假示例数据）
 							myui.Column().Style(s.Width(s.Fill), s.Padding(120, 32), centerBoth, s.Gap(16)).Children(func() {
 								renderPlumeAppLogo(m.darkMode, 58)
 								myui.Column().Style(centerBoth, s.Gap(6)).Children(func() {
-									myui.Text("欢迎使用 Plume").Style(s.FontSize(20), s.FontWeight(s.Bold), s.TextColor(colTextPrimary))
-									myui.Text("轻盈如羽，信达瞬息 · 添加你的邮箱账号立即开始收发邮件").Style(s.FontSize(13), s.TextColor(colTextMuted))
+									myui.Text("欢迎使用 Plume").Style(s.FontSize(20), s.FontWeight(s.Bold), s.TextColor(textPriCol))
+									myui.Text("轻盈如羽，信达瞬息 · 添加你的邮箱账号立即开始收发邮件").Style(s.FontSize(13), s.TextColor(textMutedCol))
 								})
 								welcomeAddHovered := myui.NewSignal(false)
-								myui.Row().Style(
-									s.Height(36), s.Padding(0, 20), s.Radius(999), centerBoth, s.Gap(7),
-									s.Cursor(s.CursorPointer),
-									s.Background(func() s.Color {
-										if welcomeAddHovered.Get() {
-											return colArcPrimaryHover
-										}
-										return colArcPrimaryBg
-									}),
-									s.BorderWidth(1), s.BorderColor(colArcPrimaryBorder),
-									s.Shadow(func() s.BoxShadow {
-										if welcomeAddHovered.Get() {
-											return s.BoxShadow{X: 0, Y: 4, Blur: 12, Color: colPopShadow}
-										}
-										return s.BoxShadow{X: 0, Y: 2, Blur: 8, Color: colSecBtnShadow}
-									}),
-									s.Hover(s.Scale(1.035), s.Y(-0.5)),
-									s.Pressed(s.Scale(0.93), s.Y(0.5)),
-									myui.Animate(trTactile),
-								).OnHover(func(in bool) {
-									welcomeAddHovered.Set(in)
-								}).OnClick(func() {
-									m.OpenManageAccounts()
-								}).Children(func() {
-									myui.Icon(icoPlus).Style(
-										s.Width(14), s.Height(14), s.TextColor(colArcPrimaryFg),
-										s.Rotate(func() float32 {
+								if smartisan {
+									btnFg := primaryBtnTextColor(true)
+									myui.Row().Style(
+										s.Height(36), s.Padding(0, 20), centerBoth, s.Gap(7),
+										s.Cursor(s.CursorPointer),
+										smPrimaryButtonAttr(true, "accent", 8.5, true),
+									).OnHover(func(in bool) {
+										welcomeAddHovered.Set(in)
+									}).OnClick(func() {
+										m.OpenManageAccounts()
+									}).Children(func() {
+										myui.Icon(icoPlus).Style(
+											s.Width(14), s.Height(14), s.TextColor(btnFg),
+											s.Rotate(func() float32 {
+												if welcomeAddHovered.Get() {
+													return 90
+												}
+												return 0
+											}),
+											myui.Animate(trTactile),
+										)
+										myui.Text("添加第一个邮箱").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(btnFg))
+									})
+								} else {
+									myui.Row().Style(
+										s.Height(36), s.Padding(0, 20), s.Radius(999), centerBoth, s.Gap(7),
+										s.Cursor(s.CursorPointer),
+										s.Background(func() s.Color {
 											if welcomeAddHovered.Get() {
-												return 90
+												return colArcPrimaryHover
 											}
-											return 0
+											return colArcPrimaryBg
 										}),
+										s.BorderWidth(1), s.BorderColor(colArcPrimaryBorder),
+										s.Shadow(func() s.BoxShadow {
+											if welcomeAddHovered.Get() {
+												return s.BoxShadow{X: 0, Y: 4, Blur: 12, Color: colPopShadow}
+											}
+											return s.BoxShadow{X: 0, Y: 2, Blur: 8, Color: colSecBtnShadow}
+										}),
+										s.Hover(s.Scale(1.035), s.Y(-0.5)),
+										s.Pressed(s.Scale(0.93), s.Y(0.5)),
 										myui.Animate(trTactile),
-									)
-									myui.Text("添加第一个邮箱").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colArcPrimaryFg))
-								})
+									).OnHover(func(in bool) {
+										welcomeAddHovered.Set(in)
+									}).OnClick(func() {
+										m.OpenManageAccounts()
+									}).Children(func() {
+										myui.Icon(icoPlus).Style(
+											s.Width(14), s.Height(14), s.TextColor(colArcPrimaryFg),
+											s.Rotate(func() float32 {
+												if welcomeAddHovered.Get() {
+													return 90
+												}
+												return 0
+											}),
+											myui.Animate(trTactile),
+										)
+										myui.Text("添加第一个邮箱").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colArcPrimaryFg))
+									})
+								}
 							})
 						}, func() {
 							myui.Column().Style(s.Width(s.Fill), s.Padding(80, 24), centerBoth, s.Gap(8)).Children(func() {
 								myui.Icon(icoMail).Style(s.Width(32), s.Height(32), s.TextColor(colTextSubtle))
-								myui.Text("选择一封邮件开始阅读").Style(s.FontSize(14), s.TextColor(colTextMuted))
+								myui.Text("选择一封邮件开始阅读").Style(s.FontSize(14), s.TextColor(textMutedCol))
 							})
 						})
 						return
@@ -131,16 +160,31 @@ func renderReaderPane(m *MailModel) {
 }
 
 func renderReaderToolbar(m *MailModel) {
+	smartisan := isSmartisanUI()
+	textPriCol := uiTextPrimaryCol()
+	textSecCol := uiTextSecondaryCol()
+	popItemHover := colNavHover
+	if smartisan {
+		popItemHover = smCardHover
+	}
 	rightPad := float32(20)
 	if isWindowsUI() {
 		rightPad = winReaderToolbarRightInset
+	}
+	var toolbarSurface s.Attr
+	if smartisan {
+		toolbarSurface = smChromeTopAttr(true)
+	} else {
+		toolbarSurface = s.Of(
+			s.BorderWidth(0, 0, 1, 0),
+			s.BorderColor(colBorderSubtle),
+		)
 	}
 	myui.Row().Style(
 		s.Width(s.Fill),
 		s.Height(44),
 		s.Padding(0, rightPad, 0, 20),
-		s.BorderWidth(0, 0, 1, 0),
-		s.BorderColor(colBorderSubtle),
+		toolbarSurface,
 		s.Align(s.Center),
 		s.Justify(s.SpaceBetween),
 	).DragWindow().Children(func() {
@@ -284,7 +328,7 @@ func renderReaderToolbar(m *MailModel) {
 					s.Align(s.Center),
 					s.Gap(8),
 					s.Cursor(s.CursorPointer),
-					s.Hover(s.Background(colNavHover)),
+					s.Hover(s.Background(popItemHover)),
 					s.Pressed(s.Scale(0.98)),
 					myui.Animate(trTactile),
 				).OnClick(func() {
@@ -293,13 +337,13 @@ func renderReaderToolbar(m *MailModel) {
 						m.ToggleAggregateSender(*cur)
 					}
 				}).Children(func() {
-					myui.Icon(icoLayers).Style(s.Width(13.5), s.Height(13.5), s.TextColor(colTextSecondary))
+					myui.Icon(icoLayers).Style(s.Width(13.5), s.Height(13.5), s.TextColor(textSecCol))
 					myui.Text(func() string {
 						if cur := m.selectedMessage.Get(); cur != nil && m.IsSenderAggregated(cur.FromName, cur.FromEmail) {
 							return "取消聚合该发件人"
 						}
 						return "聚合该发件人邮件"
-					}).Style(s.FontSize(12.5), s.TextColor(colTextPrimary), s.SingleLine(true))
+					}).Style(s.FontSize(12.5), s.TextColor(textPriCol), s.SingleLine(true))
 				})
 				renderPopoverItem(icoCode, "切换富文本 / 纯文本", "", func() {
 					m.moreMenuOpen.Set(false)
@@ -355,12 +399,55 @@ func renderToolbarIcon(icon *myui.SVG, tip string, color s.Color, onClick func()
 }
 
 func renderEmailDetailContent(m *MailModel, email mail.Message) {
+	smartisan := isSmartisanUI()
+	textPriCol := uiTextPrimaryCol()
+	textSecCol := uiTextSecondaryCol()
+	textMutedCol := uiTextMutedCol()
+
 	_, timeFull, timeCN := mail.FormatMessageTimes(email.Date)
 	avatarSeed := email.FromEmail
 	if avatarSeed == "" {
 		avatarSeed = email.FromName
 	}
 	avBg, avFg, avBorder := avatarColorsFor(avatarSeed)
+
+	var hintBannerSurface s.Attr
+	var metaCardSurface s.Attr
+	if smartisan {
+		hintBannerSurface = s.Of(
+			s.Radius(10.5),
+			s.Background(smCardElevated),
+			s.BorderWidth(1),
+			s.BorderColor(smBorder),
+			s.Shadow(
+				s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: smInputInset, Inset: true},
+				s.BoxShadow{X: 0, Y: -0.75, Blur: 0, Color: smPressBotHi, Inset: true},
+			),
+		)
+		metaCardSurface = s.Of(
+			s.Radius(10),
+			s.Background(smCardElevated),
+			s.BorderWidth(1),
+			s.BorderColor(smBorder),
+			s.Shadow(
+				s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: smInputInset, Inset: true},
+				s.BoxShadow{X: 0, Y: -0.75, Blur: 0, Color: smPressBotHi, Inset: true},
+			),
+		)
+	} else {
+		hintBannerSurface = s.Of(
+			s.Radius(11),
+			s.Background(colBannerBg),
+			s.BorderWidth(1),
+			s.BorderColor(colBorder),
+		)
+		metaCardSurface = s.Of(
+			s.Radius(10),
+			s.Background(colMetaCardBg),
+			s.BorderWidth(1),
+			s.BorderColor(colBorder),
+		)
+	}
 
 	myui.Column().Style(
 		s.Width(s.Fill),
@@ -378,10 +465,7 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 				myui.Row().Style(
 					s.Width(s.Fill),
 					s.Padding(9, 14),
-					s.Radius(11),
-					s.Background(colBannerBg),
-					s.BorderWidth(1),
-					s.BorderColor(colBorder),
+					hintBannerSurface,
 					s.Align(s.Center),
 					s.Justify(s.SpaceBetween),
 					s.Gap(12),
@@ -389,18 +473,18 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 					myui.Animate(trExpandPanel),
 				).Children(func() {
 					myui.Row().Style(s.Align(s.Center), s.Gap(9), s.MinWidth(0), s.Grow(1)).Children(func() {
-						myui.Icon(icoLayers).Style(s.Width(14.5), s.Height(14.5), s.TextColor(colTextSecondary))
-						myui.Text(email.AggregateHint).Style(s.FontSize(12.5), s.TextColor(colTextSecondary))
+						myui.Icon(icoLayers).Style(s.Width(14.5), s.Height(14.5), s.TextColor(textSecCol))
+						myui.Text(email.AggregateHint).Style(s.FontSize(12.5), s.TextColor(textSecCol))
 					})
 					myui.Row().Style(
-						styleSecondaryBtn,
+						secondaryBtnAttr(),
 						s.Height(27),
 						s.Padding(0, 11),
 						centerBoth,
 					).OnClick(func() {
 						m.AggregateSenderByMsg(email)
 					}).Children(func() {
-						myui.Text("立即聚合").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+						myui.Text("立即聚合").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(textPriCol))
 					})
 				})
 			})
@@ -415,7 +499,7 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 			s.FontSize(22),
 			s.FontWeight(s.Bold),
 			s.LineHeight(1.32),
-			s.TextColor(colTextPrimary),
+			s.TextColor(textPriCol),
 		)
 
 		// 4. 发件人行（自动从往来联系人簿解析中文名）
@@ -444,7 +528,7 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 					s.Align(s.Center), s.Gap(6), s.Wrap(true), s.MinWidth(0),
 					s.Padding(3, 6), s.Radius(7),
 					s.Cursor(s.CursorPointer),
-					s.Hover(s.Background(colSubtleBg)),
+					s.Hover(s.Background(uiSubtleBg())),
 					myui.Animate(trTactile),
 				).Tooltip(email.FromEmail).OnClick(func() {
 					m.OpenContactHistory(email.FromName, email.FromEmail)
@@ -452,13 +536,13 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 					myui.Text(func() string {
 						name, _ := m.ResolveContactDisplay(email.FromName, email.FromEmail)
 						return name
-					}).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
-					myui.Text(email.FromEmail).Style(s.FontSize(13), s.TextColor(colTextMuted))
+					}).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(textPriCol))
+					myui.Text(email.FromEmail).Style(s.FontSize(13), s.TextColor(textMutedCol))
 				})
 			})
 
 			myui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-				myui.Text(timeFull).Style(s.FontSize(12), s.TextColor(colTextMuted))
+				myui.Text(timeFull).Style(s.FontSize(12), s.TextColor(textMutedCol))
 				renderArcStandaloneExpandingPill(ArcExpandingAction{
 					ID:    "meta-toggle",
 					Icon:  icoChevronDown,
@@ -487,10 +571,7 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 			myui.Column().Style(
 				s.Width(s.Fill),
 				s.Padding(12, 16),
-				s.Radius(10),
-				s.Background(colMetaCardBg),
-				s.BorderWidth(1),
-				s.BorderColor(colBorder),
+				metaCardSurface,
 				s.Gap(8),
 				s.Enter(s.Opacity(0), s.Y(-4)),
 				s.Exit(s.Opacity(0), s.Y(-4)),
@@ -531,6 +612,10 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 // renderGroupedEmailsContent 渲染聚合邮件组的手风琴堆叠视图：
 // 顶部展示聚合总标题与账号标识，默认展开最新一封，下方按时间顺序折叠排列其余全部邮件。
 func renderGroupedEmailsContent(m *MailModel, group MessageGroup) {
+	smartisan := isSmartisanUI()
+	textPriCol := uiTextPrimaryCol()
+	textMutedCol := uiTextMutedCol()
+
 	acctID := group.AccountID
 	fallbackLabel := group.AccountLabel
 	fallbackColorHex := group.AccountColorHex
@@ -552,7 +637,7 @@ func renderGroupedEmailsContent(m *MailModel, group MessageGroup) {
 			s.Width(s.Fill),
 			s.Padding(0, 2, 12, 2),
 			s.BorderWidth(0, 0, 1, 0),
-			s.BorderColor(colBorderSubtle),
+			s.BorderColor(uiBorderSubtleCol()),
 			s.Align(s.Center),
 			s.Justify(s.SpaceBetween),
 			s.Gap(12),
@@ -571,28 +656,40 @@ func renderGroupedEmailsContent(m *MailModel, group MessageGroup) {
 				s.MinWidth(0),
 				s.FontSize(16),
 				s.FontWeight(s.Bold),
-				s.TextColor(colTextPrimary),
+				s.TextColor(textPriCol),
 				s.SingleLine(true),
 			)
 
 			myui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 				myui.Text("共 " + strconv.Itoa(len(group.Messages)) + " 封").Style(
 					s.FontSize(12),
-					s.TextColor(colTextMuted),
+					s.TextColor(textMutedCol),
 					s.SingleLine(true),
 				)
 				myui.Show(hasAcctBadge, func() {
+					var badgeSurface s.Attr
+					if smartisan {
+						badgeSurface = s.Dynamic(func() s.Attr {
+							_, colHex := m.AccountBadgeFor(acctID, fallbackLabel, fallbackColorHex)
+							bg, fg := tagColorsForHex(colHex)
+							return smMiniTagAttr(true, fg, bg, 5.5)
+						})
+					} else {
+						badgeSurface = s.Of(
+							s.Radius(5),
+							s.Background(func() s.Color {
+								_, colHex := m.AccountBadgeFor(acctID, fallbackLabel, fallbackColorHex)
+								bg, _ := tagColorsForHex(colHex)
+								return bg
+							}),
+						)
+					}
 					myui.Row().Style(
 						s.Height(19),
 						s.Padding(0, 7),
-						s.Radius(5),
 						s.NoShrink(true),
 						centerBoth,
-						s.Background(func() s.Color {
-							_, colHex := m.AccountBadgeFor(acctID, fallbackLabel, fallbackColorHex)
-							bg, _ := tagColorsForHex(colHex)
-							return bg
-						}),
+						badgeSurface,
 					).Children(func() {
 						myui.Text(func() string {
 							lbl, _ := m.AccountBadgeFor(acctID, fallbackLabel, fallbackColorHex)
@@ -610,14 +707,14 @@ func renderGroupedEmailsContent(m *MailModel, group MessageGroup) {
 				})
 				if group.Kind == GroupSender {
 					myui.Row().Style(
-						styleSecondaryBtn,
+						secondaryBtnAttr(),
 						s.Height(24),
 						s.Padding(0, 9),
 						centerBoth,
 					).OnClick(func() {
 						m.UnaggregateSenderByMsg(leadSnap)
 					}).Children(func() {
-						myui.Text("取消聚合").Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+						myui.Text("取消聚合").Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(textPriCol))
 					})
 				}
 			})
@@ -634,6 +731,12 @@ func renderGroupedEmailsContent(m *MailModel, group MessageGroup) {
 
 // renderGroupedAccordionItem 渲染聚合阅读区中的单封邮件卡片（折叠紧凑行 / 展开完整阅读卡）。
 func renderGroupedAccordionItem(m *MailModel, initial mail.Message) {
+	smartisan := isSmartisanUI()
+	textPriCol := uiTextPrimaryCol()
+	textSecCol := uiTextSecondaryCol()
+	textMutedCol := uiTextMutedCol()
+	rowHoverBg := uiRowHoverBg()
+
 	msgID := initial.ID
 	avatarSeed := initial.FromEmail
 	if avatarSeed == "" {
@@ -674,20 +777,31 @@ func renderGroupedAccordionItem(m *MailModel, initial mail.Message) {
 
 		if !expanded {
 			// 折叠行：头像 + 发件人 + 主题 + 附件/标星 + 右侧时间，点击立即展开
+			var collapsedSurface s.Attr
+			if smartisan {
+				collapsedSurface = s.Of(
+					smCardAttr(true, 10),
+					s.Hover(s.Background(smCardHover), s.BorderColor(smInputBorder)),
+				)
+			} else {
+				collapsedSurface = s.Of(
+					s.Radius(10),
+					s.Background(colCardBg),
+					s.BorderWidth(1),
+					s.BorderColor(colBorderSubtle),
+					s.Hover(s.Background(colRowHover), s.BorderColor(colBorder)),
+				)
+			}
 			myui.Row().
 				Label("展开邮件：" + msg.Subject).
 				Style(
 					s.Width(s.Fill),
 					s.Padding(10, 14),
-					s.Radius(10),
-					s.Background(colCardBg),
-					s.BorderWidth(1),
-					s.BorderColor(colBorderSubtle),
+					collapsedSurface,
 					s.Align(s.Center),
 					s.Justify(s.SpaceBetween),
 					s.Gap(12),
 					s.Cursor(s.CursorPointer),
-					s.Hover(s.Background(colRowHover), s.BorderColor(colBorder)),
 					s.Pressed(s.Scale(0.995)),
 					myui.Animate(trRow),
 				).OnClick(func() {
@@ -695,13 +809,17 @@ func renderGroupedAccordionItem(m *MailModel, initial mail.Message) {
 			}).Children(func() {
 				myui.Row().Style(s.Align(s.Center), s.Gap(9), s.MinWidth(0), s.Grow(1)).Children(func() {
 					myui.Show(isUnread, func() {
-						myui.Box().Style(
-							s.Width(6),
-							s.Height(6),
-							s.Radius(3),
-							s.NoShrink(true),
-							s.Background(colAccentBlue),
-						)
+						if smartisan {
+							renderStatusLed(smAccent, 6, true)
+						} else {
+							myui.Box().Style(
+								s.Width(6),
+								s.Height(6),
+								s.Radius(3),
+								s.NoShrink(true),
+								s.Background(colAccentBlue),
+							)
+						}
 					})
 					myui.Row().Style(
 						s.Width(26), s.Height(26), s.Radius(13), s.NoShrink(true),
@@ -723,17 +841,17 @@ func renderGroupedAccordionItem(m *MailModel, initial mail.Message) {
 					}).Style(
 						s.FontSize(13),
 						s.FontWeight(s.Semibold),
-						s.TextColor(colTextPrimary),
+						s.TextColor(textPriCol),
 						s.NoShrink(true),
 						s.SingleLine(true),
 					)
 					myui.Text(msg.Subject).Style(
 						s.FontSize(12.5),
-						s.TextColor(colTextSecondary),
+						s.TextColor(textSecCol),
 						s.SingleLine(true),
 					)
 					myui.Show(hasAttach, func() {
-						myui.Icon(icoPaperclip).Style(s.Width(12), s.Height(12), s.NoShrink(true), s.TextColor(colTextMuted))
+						myui.Icon(icoPaperclip).Style(s.Width(12), s.Height(12), s.NoShrink(true), s.TextColor(textMutedCol))
 					})
 				})
 
@@ -743,7 +861,7 @@ func renderGroupedAccordionItem(m *MailModel, initial mail.Message) {
 					})
 					myui.Text(timeLabel).Style(
 						s.FontSize(12),
-						s.TextColor(colTextMuted),
+						s.TextColor(textMutedCol),
 						s.SingleLine(true),
 					)
 				})
@@ -752,14 +870,46 @@ func renderGroupedAccordionItem(m *MailModel, initial mail.Message) {
 		}
 
 		// 展开态阅读卡：发件人头部 + 可折叠元数据详情卡 + AI 摘要 + 主题 + 附件 + 完整正文
+		var expandedCardSurface s.Attr
+		var metaCardSurface s.Attr
+		if smartisan {
+			expandedCardSurface = s.Of(
+				smCardAttr(true, 11.5),
+				s.BorderColor(smInputBorder),
+				s.Shadow(
+					s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: smCardHi, Inset: true},
+					s.BoxShadow{X: 0, Y: 3, Blur: 10, Color: smCardShadow},
+				),
+			)
+			metaCardSurface = s.Of(
+				s.Radius(10),
+				s.Background(smCardElevated),
+				s.BorderWidth(1),
+				s.BorderColor(smBorder),
+				s.Shadow(
+					s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: smInputInset, Inset: true},
+					s.BoxShadow{X: 0, Y: -0.75, Blur: 0, Color: smPressBotHi, Inset: true},
+				),
+			)
+		} else {
+			expandedCardSurface = s.Of(
+				s.Radius(12),
+				s.Background(colCardBg),
+				s.BorderWidth(1),
+				s.BorderColor(colBorder),
+				s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 10, Color: colSecBtnShadow}),
+			)
+			metaCardSurface = s.Of(
+				s.Radius(10),
+				s.Background(colMetaCardBg),
+				s.BorderWidth(1),
+				s.BorderColor(colBorder),
+			)
+		}
 		myui.Column().Style(
 			s.Width(s.Fill),
 			s.Padding(16, 20, 22, 20),
-			s.Radius(12),
-			s.Background(colCardBg),
-			s.BorderWidth(1),
-			s.BorderColor(colBorder),
-			s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 10, Color: colSecBtnShadow}),
+			expandedCardSurface,
 			s.Gap(14),
 		).Children(func() {
 			// 发件人头部行（点击头部整行空白或头像/发件人/时间区均可收起当前卡片，与折叠行点击展开对称）
@@ -774,7 +924,7 @@ func renderGroupedAccordionItem(m *MailModel, initial mail.Message) {
 					s.Justify(s.SpaceBetween),
 					s.Gap(12),
 					s.Cursor(s.CursorPointer),
-					s.Hover(s.Background(colRowHover)),
+					s.Hover(s.Background(rowHoverBg)),
 					myui.Animate(trRow),
 				).OnClick(func() {
 				m.SelectReaderMessage(msgID)
@@ -801,9 +951,9 @@ func renderGroupedAccordionItem(m *MailModel, initial mail.Message) {
 							myui.Text(func() string {
 								name, _ := m.ResolveContactDisplay(msg.FromName, msg.FromEmail)
 								return name
-							}).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
+							}).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(textPriCol))
 							if msg.FromEmail != "" {
-								myui.Text(msg.FromEmail).Style(s.FontSize(12.5), s.TextColor(colTextMuted))
+								myui.Text(msg.FromEmail).Style(s.FontSize(12.5), s.TextColor(textMutedCol))
 							}
 						})
 						myui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
@@ -813,7 +963,7 @@ func renderGroupedAccordionItem(m *MailModel, initial mail.Message) {
 									return "发至 " + formatShortRecipient(m, toCopy)
 								}).Style(
 									s.FontSize(12),
-									s.TextColor(colTextMuted),
+									s.TextColor(textMutedCol),
 									s.SingleLine(true),
 								)
 							}
@@ -824,9 +974,9 @@ func renderGroupedAccordionItem(m *MailModel, initial mail.Message) {
 								return "详情"
 							}).Label("切换详情：" + msg.Subject).Style(
 								s.FontSize(12),
-								s.TextColor(colTextSecondary),
+								s.TextColor(textSecCol),
 								s.Cursor(s.CursorPointer),
-								s.Hover(s.TextColor(colTextPrimary)),
+								s.Hover(s.TextColor(textPriCol)),
 							).OnClick(func() {
 								m.metaExpanded.Set(!m.metaExpanded.Peek())
 							})
@@ -854,13 +1004,13 @@ func renderGroupedAccordionItem(m *MailModel, initial mail.Message) {
 							if isStarred.Get() {
 								return colAccentAmber
 							}
-							return colTextMuted
+							return textMutedCol
 						},
 						OnClick: func() {
 							m.ToggleStar(msgID)
 						},
 					}, 24, false)
-					myui.Text(timeLabel).Style(s.FontSize(12), s.TextColor(colTextMuted), s.SingleLine(true))
+					myui.Text(timeLabel).Style(s.FontSize(12), s.TextColor(textMutedCol), s.SingleLine(true))
 					renderArcStandaloneExpandingPill(ArcExpandingAction{
 						ID:           "group-collapse-" + msgID,
 						ElementLabel: "收起邮件：" + msg.Subject,
@@ -874,15 +1024,12 @@ func renderGroupedAccordionItem(m *MailModel, initial mail.Message) {
 				})
 			})
 
-			// 联系人与主题详情卡（与截图灰底详情卡片一致）
+			// 联系人与主题详情卡
 			myui.Show(m.metaExpanded, func() {
 				myui.Column().Style(
 					s.Width(s.Fill),
 					s.Padding(11, 14),
-					s.Radius(10),
-					s.Background(colMetaCardBg),
-					s.BorderWidth(1),
-					s.BorderColor(colBorder),
+					metaCardSurface,
 					s.Gap(7),
 					s.Enter(s.Opacity(0), s.Y(-4)),
 					s.Exit(s.Opacity(0), s.Y(-4)),
@@ -912,7 +1059,7 @@ func renderGroupedAccordionItem(m *MailModel, initial mail.Message) {
 					s.FontSize(15),
 					s.FontWeight(s.Semibold),
 					s.LineHeight(1.38),
-					s.TextColor(colTextPrimary),
+					s.TextColor(textPriCol),
 				)
 			}
 
@@ -958,6 +1105,10 @@ func formatShortRecipient(m *MailModel, to []string) string {
 }
 
 func renderAISummaryCard(m *MailModel, emailID string) {
+	smartisan := isSmartisanUI()
+	textPriCol := uiTextPrimaryCol()
+	textSecCol := uiTextSecondaryCol()
+
 	myui.Show(m.aiSummaryOpen, func() {
 		canRegenerate := myui.NewMemo(func() bool {
 			return m.aiKeyConfigured.Get() && !m.aiSummaryLoading.Get()
@@ -991,22 +1142,44 @@ func renderAISummaryCard(m *MailModel, emailID string) {
 			return len(aiReplies.Get()) > 0
 		})
 
+		var aiCardSurface s.Attr
+		if smartisan {
+			aiCardSurface = s.Of(
+				smCardAttr(true, 11.5),
+				myui.GradientFill(myui.LinearGradient{From: smChromeTopFrom, To: smCardElevated, Angle: 180}),
+				s.BorderColor(smInputBorder),
+			)
+		} else {
+			aiCardSurface = s.Of(
+				s.Radius(12),
+				s.Background(colAIBannerBg),
+				s.BorderWidth(1),
+				s.BorderColor(colAIBannerEdge),
+			)
+		}
+
 		myui.Column().Style(
 			s.Width(s.Fill),
 			s.Padding(14, 16),
-			s.Radius(12),
-			s.Background(colAIBannerBg),
-			s.BorderWidth(1),
-			s.BorderColor(colAIBannerEdge),
+			aiCardSurface,
 			s.Gap(10),
 			s.Enter(s.Opacity(0), s.Y(-8), s.Scale(0.99)),
 			s.Exit(s.Opacity(0), s.Y(-6), s.Scale(0.99)),
 			myui.Animate(trExpandPanel),
 		).Children(func() {
-			myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+			headerStyle := []s.Attr{s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)}
+			if smartisan {
+				headerStyle = append(headerStyle, s.Padding(0, 0, 8, 0), s.BorderWidth(0, 0, 1, 0), s.BorderColor(smBorderSubtle))
+			}
+			myui.Row().Style(headerStyle...).Children(func() {
 				myui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-					myui.Icon(icoSparkles).Style(s.Width(14), s.Height(14), s.TextColor(colTextPrimary))
-					myui.Text("AI 智能摘要").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
+					if smartisan {
+						renderStatusLed(smAccent, 5.5, true)
+						myui.Icon(icoSparkles).Style(s.Width(14), s.Height(14), s.TextColor(smAccent))
+					} else {
+						myui.Icon(icoSparkles).Style(s.Width(14), s.Height(14), s.TextColor(colTextPrimary))
+					}
+					myui.Text("AI 智能摘要").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(textPriCol))
 				})
 				renderArcCompactExpandingButtonGroup(nil, nil, []ArcExpandingAction{
 					{
@@ -1042,7 +1215,7 @@ func renderAISummaryCard(m *MailModel, emailID string) {
 							s.Grow(1),
 							s.FontSize(12.5),
 							s.LineHeight(1.55),
-							s.TextColor(colTextSecondary),
+							s.TextColor(textSecCol),
 						)
 						renderArcActionButton(ArcActionButtonSpec{
 							Variant:   ArcBtnPrimary,
@@ -1060,7 +1233,7 @@ func renderAISummaryCard(m *MailModel, emailID string) {
 					myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 						myui.Text("正在使用 AI 分析邮件内容…").Style(
 							s.FontSize(13),
-							s.TextColor(colTextSecondary),
+							s.TextColor(textSecCol),
 						)
 					})
 
@@ -1078,7 +1251,7 @@ func renderAISummaryCard(m *MailModel, emailID string) {
 							s.TextColor(colAccentRed),
 						)
 						myui.Row().Style(
-							styleSecondaryBtn,
+							secondaryBtnAttr(),
 							s.Height(28),
 							s.Padding(0, 12),
 							s.NoShrink(true),
@@ -1086,7 +1259,7 @@ func renderAISummaryCard(m *MailModel, emailID string) {
 						).OnClick(func() {
 							m.RegenerateAISummary()
 						}).Children(func() {
-							myui.Text("重试").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+							myui.Text("重试").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(textPriCol))
 						})
 					})
 
@@ -1103,22 +1276,35 @@ func renderAISummaryCard(m *MailModel, emailID string) {
 						markdown.View(aiSummaryText, &m.aiMarkdownOpts)
 
 						myui.Show(hasReplies, func() {
-							myui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Wrap(true), s.Padding(2, 0, 0, 0)).Children(func() {
+							replyBarStyle := []s.Attr{s.Width(s.Fill), s.Gap(8), s.Wrap(true), s.Padding(2, 0, 0, 0)}
+							if smartisan {
+								replyBarStyle = []s.Attr{
+									s.Width(s.Fill), s.Gap(8), s.Wrap(true),
+									s.Padding(10, 0, 0, 0),
+									s.BorderWidth(1, 0, 0, 0),
+									s.BorderColor(smBorderSubtle),
+								}
+							}
+							myui.Row().Style(replyBarStyle...).Children(func() {
 								myui.For(aiReplies, func(it indexedText) string {
 									return strconv.Itoa(it.idx) + ":" + it.text
 								}, func(it indexedText) {
 									qr := it.text
+									replyRadius := float32(999)
+									if smartisan {
+										replyRadius = 7.5
+									}
 									myui.Row().Style(
-										styleSecondaryBtn,
+										secondaryBtnAttr(),
 										s.Padding(5, 11),
-										s.Radius(999),
+										s.Radius(replyRadius),
 										s.Gap(5),
 										s.Align(s.Center),
 									).OnClick(func() {
 										m.OpenReplyCompose("回复", qr)
 									}).Children(func() {
-										myui.Icon(icoReply).Style(s.Width(11.5), s.Height(11.5), s.TextColor(colTextSecondary))
-										myui.Text(qr).Style(s.FontSize(12), s.TextColor(colTextPrimary))
+										myui.Icon(icoReply).Style(s.Width(11.5), s.Height(11.5), s.TextColor(textSecCol))
+										myui.Text(qr).Style(s.FontSize(12), s.TextColor(textPriCol))
 									})
 								})
 							})
@@ -1131,6 +1317,10 @@ func renderAISummaryCard(m *MailModel, emailID string) {
 }
 
 func renderEmailBodyContent(m *MailModel, email mail.Message) {
+	bodyBg := colMainBg
+	if isSmartisanUI() {
+		bodyBg = smCard
+	}
 	useHTML := myui.NewMemo(func() bool {
 		return email.HasHTML() && (m.htmlViewCapable || m.htmlView.Get() != nil) && !m.preferPlainText.Get()
 	})
@@ -1146,7 +1336,7 @@ func renderEmailBodyContent(m *MailModel, email mail.Message) {
 			}),
 			s.Radius(12),
 			s.Overflow(s.Clip),
-			s.Background(colMainBg),
+			s.Background(bodyBg),
 		).Children(func() {
 			myui.DynamicOn(m.htmlView.Get, func(wv *mygo.WebView) {
 				if wv != nil {
@@ -1160,6 +1350,10 @@ func renderEmailBodyContent(m *MailModel, email mail.Message) {
 }
 
 func renderEmailBodyContentLive(m *MailModel, liveMsg *myui.Memo[mail.Message]) {
+	bodyBg := colMainBg
+	if isSmartisanUI() {
+		bodyBg = smCard
+	}
 	useHTML := myui.NewMemo(func() bool {
 		return liveMsg.Get().HasHTML() && (m.htmlViewCapable || m.htmlView.Get() != nil) && !m.preferPlainText.Get()
 	})
@@ -1178,7 +1372,7 @@ func renderEmailBodyContentLive(m *MailModel, liveMsg *myui.Memo[mail.Message]) 
 			}),
 			s.Radius(12),
 			s.Overflow(s.Clip),
-			s.Background(colMainBg),
+			s.Background(bodyBg),
 		).Children(func() {
 			myui.DynamicOn(m.htmlView.Get, func(wv *mygo.WebView) {
 				if wv != nil {
@@ -1194,6 +1388,11 @@ func renderEmailBodyContentLive(m *MailModel, liveMsg *myui.Memo[mail.Message]) 
 }
 
 func renderAttachmentCard(m *MailModel, email mail.Message, att mail.Attachment) {
+	smartisan := isSmartisanUI()
+	textPriCol := uiTextPrimaryCol()
+	textSecCol := uiTextSecondaryCol()
+	textMutedCol := uiTextMutedCol()
+
 	tip := att.Filename
 	if att.Size > 0 {
 		tip += " (" + mail.FormatByteSize(att.Size) + ")"
@@ -1207,10 +1406,43 @@ func renderAttachmentCard(m *MailModel, email mail.Message, att mail.Attachment)
 		return hovered.Get() || menuActive.Get()
 	})
 
+	var cardBase s.Attr
+	if smartisan {
+		cardBase = s.Of(
+			s.Cursor(s.CursorPointer),
+			s.Radius(10),
+			myui.GradientFill(myui.LinearGradient{From: smBtnFrom, To: smBtnTo, Angle: 180}),
+			s.BorderWidth(1),
+			s.BorderColor(smInputBorder),
+			s.Shadow(
+				s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: smBtnHi, Inset: true},
+				s.BoxShadow{X: 0, Y: 1.5, Blur: 3.5, Color: smCardShadow},
+			),
+			s.Hover(
+				myui.GradientFill(myui.LinearGradient{From: smBtnHoverFrom, To: smBtnHoverTo, Angle: 180}),
+				s.Y(-0.5),
+				s.Shadow(
+					s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: smBtnHi, Inset: true},
+					s.BoxShadow{X: 0, Y: 3, Blur: 7, Color: smCardShadow},
+				),
+			),
+			s.Pressed(
+				s.Background(smPressBg),
+				s.Y(0.5),
+				s.Shadow(
+					s.BoxShadow{X: 0, Y: 1.5, Blur: 3, Color: smPressTopShd, Inset: true},
+					s.BoxShadow{X: 0, Y: -1, Blur: 0, Color: smPressBotHi, Inset: true},
+				),
+			),
+			myui.Animate(trTactile),
+		)
+	} else {
+		cardBase = s.Of(secondaryBtnAttr(), s.Radius(10))
+	}
+
 	myui.Row().Style(
-		styleSecondaryBtn,
+		cardBase,
 		s.Padding(8, 10),
-		s.Radius(10),
 		s.Gap(9),
 		s.MinWidth(236),
 		s.MaxWidth(296),
@@ -1230,7 +1462,7 @@ func renderAttachmentCard(m *MailModel, email mail.Message, att mail.Attachment)
 			myui.Text(att.Filename).Style(
 				s.FontSize(12),
 				s.FontWeight(s.Medium),
-				s.TextColor(colTextPrimary),
+				s.TextColor(textPriCol),
 				s.SingleLine(true),
 			)
 			myui.Row().Style(
@@ -1242,24 +1474,36 @@ func renderAttachmentCard(m *MailModel, email mail.Message, att mail.Attachment)
 			).Children(func() {
 				myui.Text(mail.FormatByteSize(att.Size)).Style(
 					s.FontSize(11),
-					s.TextColor(colTextMuted),
+					s.TextColor(textMutedCol),
 					s.SingleLine(true),
 				)
 				myui.Show(showActions, func() {
+					actionRadius := float32(999)
+					actionHovBg := colExpandPillBg
+					actionHovBdr := colExpandPillBorder
+					actionHovShd := colSecBtnShadow
+					saveCol := colAccentBlue
+					if smartisan {
+						actionRadius = 5.5
+						actionHovBg = smCard
+						actionHovBdr = smInputBorder
+						actionHovShd = smCardShadow
+						saveCol = smAccent
+					}
 					myui.Row().Style(s.Align(s.Center), s.Gap(3), s.NoShrink(true)).Children(func() {
 						myui.Row().Style(
 							s.Height(19),
 							s.Padding(0, 6),
-							s.Radius(999),
+							s.Radius(actionRadius),
 							centerBoth,
 							s.Cursor(s.CursorPointer),
 							s.Background(s.Transparent),
 							s.BorderWidth(1),
 							s.BorderColor(s.Transparent),
 							s.Hover(
-								s.Background(colExpandPillBg),
-								s.BorderColor(colExpandPillBorder),
-								s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}),
+								s.Background(actionHovBg),
+								s.BorderColor(actionHovBdr),
+								s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: actionHovShd}),
 							),
 							s.Pressed(s.Scale(0.92)),
 							myui.Animate(trTactile),
@@ -1269,23 +1513,23 @@ func renderAttachmentCard(m *MailModel, email mail.Message, att mail.Attachment)
 							myui.Text("复制").Style(
 								s.FontSize(11),
 								s.FontWeight(s.Medium),
-								s.TextColor(colTextSecondary),
+								s.TextColor(textSecCol),
 								s.SingleLine(true),
 							)
 						})
 						myui.Row().Style(
 							s.Height(19),
 							s.Padding(0, 6),
-							s.Radius(999),
+							s.Radius(actionRadius),
 							centerBoth,
 							s.Cursor(s.CursorPointer),
 							s.Background(s.Transparent),
 							s.BorderWidth(1),
 							s.BorderColor(s.Transparent),
 							s.Hover(
-								s.Background(colExpandPillBg),
-								s.BorderColor(colExpandPillBorder),
-								s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}),
+								s.Background(actionHovBg),
+								s.BorderColor(actionHovBdr),
+								s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: actionHovShd}),
 							),
 							s.Pressed(s.Scale(0.92)),
 							myui.Animate(trTactile),
@@ -1295,33 +1539,33 @@ func renderAttachmentCard(m *MailModel, email mail.Message, att mail.Attachment)
 							myui.Text("保存").Style(
 								s.FontSize(11),
 								s.FontWeight(s.Medium),
-								s.TextColor(colAccentBlue),
+								s.TextColor(saveCol),
 								s.SingleLine(true),
 							)
 						})
 						myui.Row().Style(
 							s.Width(19),
 							s.Height(19),
-							s.Radius(999),
+							s.Radius(actionRadius),
 							centerBoth,
 							s.Cursor(s.CursorPointer),
 							s.Background(func() s.Color {
 								if menuActive.Get() {
-									return colExpandPillBg
+									return actionHovBg
 								}
 								return s.Transparent
 							}),
 							s.BorderWidth(1),
 							s.BorderColor(func() s.Color {
 								if menuActive.Get() {
-									return colExpandPillBorder
+									return actionHovBdr
 								}
 								return s.Transparent
 							}),
 							s.Hover(
-								s.Background(colExpandPillBg),
-								s.BorderColor(colExpandPillBorder),
-								s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}),
+								s.Background(actionHovBg),
+								s.BorderColor(actionHovBdr),
+								s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: actionHovShd}),
 							),
 							s.Pressed(s.Scale(0.92)),
 							myui.Animate(trTactile),
@@ -1332,7 +1576,7 @@ func renderAttachmentCard(m *MailModel, email mail.Message, att mail.Attachment)
 						}).OnClick(func() {
 							// 消费点击事件避免冒泡触发外层卡片默认保存弹窗
 						}).Children(func() {
-							myui.Icon(icoMore).Style(s.Width(12), s.Height(12), s.TextColor(colTextSecondary))
+							myui.Icon(icoMore).Style(s.Width(12), s.Height(12), s.TextColor(textSecCol))
 						})
 					})
 				})
@@ -1342,6 +1586,7 @@ func renderAttachmentCard(m *MailModel, email mail.Message, att mail.Attachment)
 }
 
 func renderPlainTextBody(body string) {
+	textPriCol := uiTextPrimaryCol()
 	paras := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n\n")
 	myui.Column().Style(s.Width(s.Fill), s.Padding(4, 0, 2, 0), s.Gap(14)).Children(func() {
 		for _, para := range paras {
@@ -1353,7 +1598,7 @@ func renderPlainTextBody(body string) {
 				s.Width(s.Fill),
 				s.FontSize(14.5),
 				s.LineHeight(1.78),
-				s.TextColor(colTextPrimary),
+				s.TextColor(textPriCol),
 			)
 		}
 	})
@@ -1361,8 +1606,8 @@ func renderPlainTextBody(body string) {
 
 func renderMetaRow(label, value string) {
 	myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
-		myui.Text(label).Style(s.Width(44), s.NoShrink(true), s.FontSize(12), s.TextColor(colTextMuted))
-		myui.Text(value).Style(s.Grow(1), s.FontSize(12.5), s.TextColor(colTextPrimary))
+		myui.Text(label).Style(s.Width(44), s.NoShrink(true), s.FontSize(12), s.TextColor(uiTextMutedCol()))
+		myui.Text(value).Style(s.Grow(1), s.FontSize(12.5), s.TextColor(uiTextPrimaryCol()))
 	})
 }
 
@@ -1384,6 +1629,10 @@ func formatSenderMetaAddr(name, email string) string {
 }
 
 func renderMetaContactRow(m *MailModel, label string, addrs []string) {
+	smartisan := isSmartisanUI()
+	textPriCol := uiTextPrimaryCol()
+	textMutedCol := uiTextMutedCol()
+
 	valid := make([]string, 0, len(addrs))
 	for _, raw := range addrs {
 		if trimmed := strings.TrimSpace(raw); trimmed != "" {
@@ -1392,6 +1641,22 @@ func renderMetaContactRow(m *MailModel, label string, addrs []string) {
 	}
 	if len(valid) == 0 {
 		return
+	}
+
+	var chipSurface s.Attr
+	if smartisan {
+		chipSurface = s.Of(
+			smMiniTagAttr(true, smBorder, smCard, 6.5),
+			s.Hover(s.Background(smAccentSoft), s.BorderColor(smBorderStrong)),
+		)
+	} else {
+		chipSurface = s.Of(
+			s.Radius(6),
+			s.Background(colCardBg),
+			s.BorderWidth(1),
+			s.BorderColor(colBorderSubtle),
+			s.Hover(s.Background(colAccentSoft), s.BorderColor(colSelBorder)),
+		)
 	}
 
 	renderChip := func(raw string) {
@@ -1403,14 +1668,10 @@ func renderMetaContactRow(m *MailModel, label string, addrs []string) {
 		}
 		myui.Row().Style(
 			s.Padding(2, 7),
-			s.Radius(6),
 			s.Align(s.Center),
 			s.Gap(2),
 			s.Cursor(s.CursorPointer),
-			s.Background(colCardBg),
-			s.BorderWidth(1),
-			s.BorderColor(colBorderSubtle),
-			s.Hover(s.Background(colAccentSoft), s.BorderColor(colSelBorder)),
+			chipSurface,
 			s.Pressed(s.Scale(0.97)),
 			myui.Animate(trTactile),
 		).Tooltip(tip).OnClick(func() {
@@ -1419,7 +1680,7 @@ func renderMetaContactRow(m *MailModel, label string, addrs []string) {
 			myui.Text(func() string {
 				name, _ := m.ResolveContactDisplay(rawName, raw)
 				return name
-			}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+			}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(textPriCol))
 			if emailAddr != "" {
 				showEmail := myui.NewMemo(func() bool {
 					name, resolvedEmail := m.ResolveContactDisplay(rawName, raw)
@@ -1437,7 +1698,7 @@ func renderMetaContactRow(m *MailModel, label string, addrs []string) {
 							addr = emailAddr
 						}
 						return "<" + addr + ">"
-					}).Style(s.FontSize(11.5), s.TextColor(colTextMuted))
+					}).Style(s.FontSize(11.5), s.TextColor(textMutedCol))
 				})
 			}
 		})
@@ -1449,7 +1710,7 @@ func renderMetaContactRow(m *MailModel, label string, addrs []string) {
 			s.NoShrink(true),
 			s.Padding(4, 0, 0, 0),
 			s.FontSize(12),
-			s.TextColor(colTextMuted),
+			s.TextColor(textMutedCol),
 		)
 		myui.ScrollView().Style(
 			s.Grow(1),

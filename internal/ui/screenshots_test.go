@@ -14,6 +14,7 @@ import (
 
 	"github.com/KevinXC5/plume/internal/ai"
 	"github.com/KevinXC5/plume/internal/mail"
+	"github.com/KevinXC5/plume/internal/store"
 )
 
 // TestGenerateDemoScreenshots 仅在设置 PLUME_GEN_SHOTS=1 时执行，使用纯脱敏演示数据离屏渲染带 macOS 原生窗口圆角、红绿灯与阴影的 README 预览图。
@@ -261,6 +262,26 @@ func TestGenerateDemoScreenshots(t *testing.T) {
 	mAISet.settingsTab.Set("ai")
 	mAISet.settingsOpen.Set(true)
 	saveShot(ttAISet, "plume-ai-settings.png", false)
+
+	// 7. 锤子 OS 轻拟物浅色主界面（暖象牙压纹、工业蓝立体按键、微凹搜索槽、左蓝指示条、精工铭牌）
+	mSmLight, ttSmLight := newShowcaseModel(false)
+	mSmLight.uiStyle.Set(store.UIStyleSmartisan)
+	saveShot(ttSmLight, "plume-smartisan-light-home.png", false)
+
+	// 8. 锤子 OS 轻拟物深色主界面（纯正炭黑拉丝压纹、阳极氧化倒角描边、发件人聚合与折角附件）
+	mSmDark, ttSmDark := newShowcaseModel(true)
+	mSmDark.uiStyle.Set(store.UIStyleSmartisan)
+	mSmDark.metaExpanded.Set(false)
+	mSmDark.selectedID.Set("demo:linear")
+	mSmDark.activeReaderID.Set("demo:linear")
+	saveShot(ttSmDark, "plume-smartisan-dark-home.png", true)
+
+	// 9. 锤子 OS 设置中心（通用与外观双风格实时预览选择器 + 物理微凹分段器）
+	mSmSet, ttSmSet := newShowcaseModel(false)
+	mSmSet.uiStyle.Set(store.UIStyleSmartisan)
+	mSmSet.settingsTab.Set("general")
+	mSmSet.settingsOpen.Set(true)
+	saveShot(ttSmSet, "plume-smartisan-settings.png", false)
 }
 
 // frameAsMacOSWindow 为离屏窗口内容套上 macOS 原生连续曲率（Squircle）大圆角、

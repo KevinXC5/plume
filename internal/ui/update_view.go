@@ -89,11 +89,34 @@ func (m *MailModel) updateFloatingCardMode() updateBannerMode {
 
 // renderFeatherProgressBar 渲染带平滑阻尼宽度动画（trProgress）的 Plume 羽色极光进度条（零高负载空转动画）。
 func renderFeatherProgressBar(ratioFn func() float64, height float32) {
+	smartisan := isSmartisanUI()
+	var trackSurface s.Attr
+	var fillSurface s.Attr
+	if smartisan {
+		trackSurface = smWellAttr(true, 99)
+		fillSurface = s.Of(
+			myui.GradientFill(myui.LinearGradient{
+				From:  smAccent,
+				To:    smAccentBot,
+				Angle: 180,
+			}),
+			s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: s.RGBA(255, 255, 255, 0.35), Inset: true}),
+		)
+	} else {
+		trackSurface = s.Of(s.Radius(99), s.Background(colSubtleBg))
+		fillSurface = myui.GradientFill(myui.LinearGradient{
+			Angle: 90,
+			Oklab: true,
+			Stops: []myui.GradientStop{
+				{Color: colArcControlOn, At: 0},
+				{Color: colArcControlOn, At: 1},
+			},
+		})
+	}
 	myui.Box().Style(
 		s.Width(s.Fill),
 		s.Height(height),
-		s.Radius(99),
-		s.Background(colSubtleBg),
+		trackSurface,
 		s.Overflow(s.Clip),
 	).Children(func() {
 		myui.Box().Style(
@@ -113,22 +136,36 @@ func renderFeatherProgressBar(ratioFn func() float64, height float32) {
 				}
 				return s.Percent(float32(r * 100))
 			}),
-			myui.GradientFill(myui.LinearGradient{
-				Angle: 90,
-				Oklab: true,
-				Stops: []myui.GradientStop{
-					{Color: colArcControlOn, At: 0},
-					{Color: colArcControlOn, At: 1},
-				},
-			}),
+			fillSurface,
 			myui.Animate(trProgress),
 		)
 	})
 }
 
-// renderUpdateFloatingCard 在窗口右下角以 Arc UI 悬浮卡片形式展示后台下载进度或简洁重启提示，
+// renderUpdateFloatingCard 在窗口右下角以悬浮卡片形式展示后台下载进度或简洁重启提示，
 // 避免遮挡左上角红绿灯与「关于」页面内容。
 func renderUpdateFloatingCard(m *MailModel) {
+	smartisan := isSmartisanUI()
+	textPriCol := uiTextPrimaryCol()
+	textSecCol := uiTextSecondaryCol()
+	textMutedCol := uiTextMutedCol()
+
+	var floatCardSurface s.Attr
+	if smartisan {
+		floatCardSurface = smModalPanelAttr(true, 12)
+	} else {
+		floatCardSurface = s.Of(
+			s.Radius(14),
+			s.Background(colCardBg),
+			s.BorderWidth(1),
+			s.BorderColor(colBorder),
+			s.Shadow(
+				s.BoxShadow{X: 0, Y: 14, Blur: 36, Color: colPopShadow},
+				s.BoxShadow{X: 0, Y: 2, Blur: 8, Color: colSecBtnShadow},
+			),
+		)
+	}
+
 	isVisible := myui.NewMemo(func() bool {
 		return m.updateFloatingCardMode() != updateBannerNone
 	})
@@ -147,42 +184,43 @@ func renderUpdateFloatingCard(m *MailModel) {
 						myui.Column().Style(
 							s.Width(s.Fill),
 							s.Padding(14, 16),
-							s.Radius(14),
 							s.Gap(10),
-							s.Background(colCardBg),
-							s.BorderWidth(1),
-							s.BorderColor(colBorder),
-							s.Shadow(
-								s.BoxShadow{X: 0, Y: 14, Blur: 36, Color: colPopShadow},
-								s.BoxShadow{X: 0, Y: 2, Blur: 8, Color: colSecBtnShadow},
-							),
+							floatCardSurface,
 							s.Enter(s.Opacity(0), s.Y(12), s.Scale(0.96)),
 							s.Exit(s.Opacity(0), s.Y(8), s.Scale(0.97)),
 							myui.Animate(trPopup),
 						).Children(func() {
 							myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
 								myui.Row().Style(s.Align(s.Center), s.Gap(8), s.MinWidth(0), s.Grow(1)).Children(func() {
+									var iconBadgeSt s.Attr
+									iconCol := colArcSelFg
+									if smartisan {
+										iconBadgeSt = smMiniTagAttr(true, smAccent, smAccentSoft, 7.5)
+										iconCol = smAccent
+									} else {
+										iconBadgeSt = s.Of(s.Radius(8), s.Background(colAccentSoft))
+									}
 									myui.Row().Style(
-										s.Width(26), s.Height(26), s.Radius(8), centerBoth, s.NoShrink(true),
-										s.Background(colAccentSoft),
+										s.Width(26), s.Height(26), centerBoth, s.NoShrink(true),
+										iconBadgeSt,
 									).Children(func() {
-										myui.Icon(icoDownload).Style(s.Width(13.5), s.Height(13.5), s.TextColor(colArcSelFg))
+										myui.Icon(icoDownload).Style(s.Width(13.5), s.Height(13.5), s.TextColor(iconCol))
 									})
 									myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
 										myui.Text(func() string {
 											title, _, _, _ := m.updateProgressState()
 											return title
-										}).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary), s.SingleLine(true))
+										}).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(textPriCol), s.SingleLine(true))
 										myui.Text(func() string {
 											_, detail, _, _ := m.updateProgressState()
 											return detail
-										}).Style(s.FontSize(11), s.TextColor(colTextMuted), s.SingleLine(true))
+										}).Style(s.FontSize(11), s.TextColor(textMutedCol), s.SingleLine(true))
 									})
 								})
 								myui.Text(func() string {
 									_, _, pct, _ := m.updateProgressState()
 									return pct
-								}).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary), s.NoShrink(true))
+								}).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(textPriCol), s.NoShrink(true))
 							})
 
 							renderFeatherProgressBar(func() float64 {
@@ -191,41 +229,61 @@ func renderUpdateFloatingCard(m *MailModel) {
 							}, 6)
 
 							myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-								myui.Row().Style(
-									s.Height(24), s.Padding(0, 9), s.Radius(999), centerBoth, s.Cursor(s.CursorPointer),
-									s.Background(s.Transparent),
-									s.BorderWidth(1), s.BorderColor(s.Transparent),
-									s.Hover(
-										s.Background(colExpandPillBg),
-										s.BorderColor(colExpandPillBorder),
-										s.Y(-0.5),
-										s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}),
-									),
-									s.Pressed(s.Scale(0.94), s.Y(0.5)),
-									myui.Animate(trTactile),
-								).OnClick(func() {
-									m.settingsTab.Set("about")
-									m.settingsOpen.Set(true)
-								}).Children(func() {
-									myui.Text("查看详情").Style(s.FontSize(11.5), s.TextColor(colTextSecondary))
-								})
-								myui.Row().Style(
-									s.Height(24), s.Padding(0, 10), s.Radius(999), centerBoth, s.Cursor(s.CursorPointer),
-									s.Background(s.Transparent),
-									s.BorderWidth(1), s.BorderColor(s.Transparent),
-									s.Hover(
-										s.Background(colDangerSoft),
-										s.BorderColor(colArcErrorBorder),
-										s.Y(-0.5),
-										s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}),
-									),
-									s.Pressed(s.Scale(0.94), s.Y(0.5)),
-									myui.Animate(trTactile),
-								).OnClick(func() {
-									m.cancelUpdateDownload()
-								}).Children(func() {
-									myui.Text("取消").Style(s.FontSize(11.5), s.TextColor(colAccentRed))
-								})
+								if smartisan {
+									myui.Row().Style(
+										secondaryBtnAttr(),
+										s.Height(25), s.Padding(0, 10), centerBoth,
+									).OnClick(func() {
+										m.settingsTab.Set("about")
+										m.settingsOpen.Set(true)
+									}).Children(func() {
+										myui.Text("查看详情").Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(textSecCol))
+									})
+									myui.Row().Style(
+										secondaryBtnAttr(),
+										s.Height(25), s.Padding(0, 10), centerBoth,
+									).OnClick(func() {
+										m.cancelUpdateDownload()
+									}).Children(func() {
+										myui.Text("取消").Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(colAccentRed))
+									})
+								} else {
+									myui.Row().Style(
+										s.Height(24), s.Padding(0, 9), s.Radius(999), centerBoth, s.Cursor(s.CursorPointer),
+										s.Background(s.Transparent),
+										s.BorderWidth(1), s.BorderColor(s.Transparent),
+										s.Hover(
+											s.Background(colExpandPillBg),
+											s.BorderColor(colExpandPillBorder),
+											s.Y(-0.5),
+											s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}),
+										),
+										s.Pressed(s.Scale(0.94), s.Y(0.5)),
+										myui.Animate(trTactile),
+									).OnClick(func() {
+										m.settingsTab.Set("about")
+										m.settingsOpen.Set(true)
+									}).Children(func() {
+										myui.Text("查看详情").Style(s.FontSize(11.5), s.TextColor(colTextSecondary))
+									})
+									myui.Row().Style(
+										s.Height(24), s.Padding(0, 10), s.Radius(999), centerBoth, s.Cursor(s.CursorPointer),
+										s.Background(s.Transparent),
+										s.BorderWidth(1), s.BorderColor(s.Transparent),
+										s.Hover(
+											s.Background(colDangerSoft),
+											s.BorderColor(colArcErrorBorder),
+											s.Y(-0.5),
+											s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}),
+										),
+										s.Pressed(s.Scale(0.94), s.Y(0.5)),
+										myui.Animate(trTactile),
+									).OnClick(func() {
+										m.cancelUpdateDownload()
+									}).Children(func() {
+										myui.Text("取消").Style(s.FontSize(11.5), s.TextColor(colAccentRed))
+									})
+								}
 							})
 						})
 
@@ -239,81 +297,108 @@ func renderUpdateFloatingCard(m *MailModel) {
 						myui.Column().Style(
 							s.Width(s.Fill),
 							s.Padding(14, 16),
-							s.Radius(14),
 							s.Gap(12),
-							s.Background(colCardBg),
-							s.BorderWidth(1),
-							s.BorderColor(colBorder),
-							s.Shadow(
-								s.BoxShadow{X: 0, Y: 14, Blur: 36, Color: colPopShadow},
-								s.BoxShadow{X: 0, Y: 2, Blur: 8, Color: colSecBtnShadow},
-							),
+							floatCardSurface,
 							s.Enter(s.Opacity(0), s.Y(12), s.Scale(0.96)),
 							s.Exit(s.Opacity(0), s.Y(8), s.Scale(0.97)),
 							myui.Animate(trPopup),
 						).Children(func() {
 							myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
+								var readyBadgeSt s.Attr
+								if smartisan {
+									readyBadgeSt = smMiniTagAttr(true, colAccentGreen, colSuccessSoft, 7.5)
+								} else {
+									readyBadgeSt = s.Of(s.Radius(8), s.Background(colSuccessSoft))
+								}
 								myui.Row().Style(
-									s.Width(28), s.Height(28), s.Radius(8), centerBoth, s.NoShrink(true),
-									s.Background(colSuccessSoft),
+									s.Width(28), s.Height(28), centerBoth, s.NoShrink(true),
+									readyBadgeSt,
 								).Children(func() {
 									myui.Icon(icoCheck).Style(s.Width(14.5), s.Height(14.5), s.TextColor(colAccentGreen))
 								})
 								myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-									myui.Text(func() string {
-										return fmt.Sprintf("Plume %s 已就绪", m.readyUpdateVersion())
-									}).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
+									myui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+										if smartisan {
+											renderStatusLed(colAccentGreen, 5.5, true)
+										}
+										myui.Text(func() string {
+											return fmt.Sprintf("Plume %s 已就绪", m.readyUpdateVersion())
+										}).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(textPriCol))
+									})
 									myui.Show(hasAutoRestartHint, func() {
 										myui.Text(func() string {
 											if m.updateAutoRestartState.Get() == autoRestartStateDeferred {
 												return "完成当前操作后自动重启"
 											}
 											return "即将自动重启以完成更新"
-										}).Style(s.FontSize(11.5), s.TextColor(colTextMuted))
+										}).Style(s.FontSize(11.5), s.TextColor(textMutedCol))
 									})
 								})
 							})
 
 							myui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
 								myui.Show(autoRestartScheduled, func() {
-									myui.Row().Style(
-										s.Height(28), s.Padding(0, 12), s.Radius(999), centerBoth,
-										s.Cursor(s.CursorPointer),
-										s.Background(colArcSecondaryBg),
-										s.BorderWidth(1), s.BorderColor(colBorderStrong),
-										s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}),
-										s.Hover(
-											s.Background(colArcSecondaryHover),
-											s.Y(-0.5),
-											s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colSecBtnShadow}),
-										),
-										s.Pressed(s.Scale(0.94), s.Y(0.5)),
-										myui.Animate(trTactile),
-									).OnClick(func() {
-										m.deferAutoRestartForCurrentUpdate()
-									}).Children(func() {
-										myui.Text("稍后").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colArcSecondaryFg))
-									})
+									if smartisan {
+										myui.Row().Style(
+											secondaryBtnAttr(),
+											s.Height(28), s.Padding(0, 12), centerBoth,
+										).OnClick(func() {
+											m.deferAutoRestartForCurrentUpdate()
+										}).Children(func() {
+											myui.Text("稍后").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(textPriCol))
+										})
+									} else {
+										myui.Row().Style(
+											s.Height(28), s.Padding(0, 12), s.Radius(999), centerBoth,
+											s.Cursor(s.CursorPointer),
+											s.Background(colArcSecondaryBg),
+											s.BorderWidth(1), s.BorderColor(colBorderStrong),
+											s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}),
+											s.Hover(
+												s.Background(colArcSecondaryHover),
+												s.Y(-0.5),
+												s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colSecBtnShadow}),
+											),
+											s.Pressed(s.Scale(0.94), s.Y(0.5)),
+											myui.Animate(trTactile),
+										).OnClick(func() {
+											m.deferAutoRestartForCurrentUpdate()
+										}).Children(func() {
+											myui.Text("稍后").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colArcSecondaryFg))
+										})
+									}
 								}, func() {
-									myui.Row().Style(
-										s.Height(28), s.Padding(0, 12), s.Radius(999), centerBoth,
-										s.Cursor(s.CursorPointer),
-										s.Background(colArcSecondaryBg),
-										s.BorderWidth(1), s.BorderColor(colBorderStrong),
-										s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}),
-										s.Hover(
-											s.Background(colArcSecondaryHover),
-											s.Y(-0.5),
-											s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colSecBtnShadow}),
-										),
-										s.Pressed(s.Scale(0.94), s.Y(0.5)),
-										myui.Animate(trTactile),
-									).OnClick(func() {
-										m.settingsTab.Set("about")
-										m.settingsOpen.Set(true)
-									}).Children(func() {
-										myui.Text("查看日志").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colArcSecondaryFg))
-									})
+									if smartisan {
+										myui.Row().Style(
+											secondaryBtnAttr(),
+											s.Height(28), s.Padding(0, 12), centerBoth,
+										).OnClick(func() {
+											m.settingsTab.Set("about")
+											m.settingsOpen.Set(true)
+										}).Children(func() {
+											myui.Text("查看日志").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(textPriCol))
+										})
+									} else {
+										myui.Row().Style(
+											s.Height(28), s.Padding(0, 12), s.Radius(999), centerBoth,
+											s.Cursor(s.CursorPointer),
+											s.Background(colArcSecondaryBg),
+											s.BorderWidth(1), s.BorderColor(colBorderStrong),
+											s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}),
+											s.Hover(
+												s.Background(colArcSecondaryHover),
+												s.Y(-0.5),
+												s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colSecBtnShadow}),
+											),
+											s.Pressed(s.Scale(0.94), s.Y(0.5)),
+											myui.Animate(trTactile),
+										).OnClick(func() {
+											m.settingsTab.Set("about")
+											m.settingsOpen.Set(true)
+										}).Children(func() {
+											myui.Text("查看日志").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colArcSecondaryFg))
+										})
+									}
 								})
 								renderArcActionButton(ArcActionButtonSpec{
 									Variant:   ArcBtnPrimary,
@@ -336,6 +421,12 @@ func renderUpdateFloatingCard(m *MailModel) {
 }
 
 func renderUpdateSettingsSection(m *MailModel) {
+	smartisan := isSmartisanUI()
+	textPriCol := uiTextPrimaryCol()
+	textSecCol := uiTextSecondaryCol()
+	textMutedCol := uiTextMutedCol()
+	borderSubtleCol := uiBorderSubtleCol()
+
 	currentVer := strings.TrimPrefix(strings.TrimSpace(mygo.App.Version()), "v")
 	if currentVer == "" || currentVer == "0.0.0" {
 		currentVer = strings.TrimPrefix(strings.TrimSpace(version.Version), "v")
@@ -384,15 +475,41 @@ func renderUpdateSettingsSection(m *MailModel) {
 		}
 	}
 
+	statusLedTone := func() string {
+		switch {
+		case m.updateErrSig.Get() != "":
+			return "error"
+		case m.updateInstalledSig.Get():
+			return "success"
+		case m.updateDownloadingSig.Get(), m.checkingUpdateSig.Get():
+			return "accent"
+		case m.updateNativeEnabledSig.Get() && m.updateAvailableSig.Get() != "":
+			return "accent"
+		case m.updateResultSig.Get() != nil:
+			if m.updateResultSig.Get().HasUpdate {
+				return "accent"
+			}
+			return "success"
+		default:
+			return "idle"
+		}
+	}
+
+	heroCardSurface := smCardAttr(false, 14)
+	if smartisan {
+		heroCardSurface = smCardAttr(true, 11.5)
+	}
+	groupCardSurface := smCardAttr(false, 12)
+	if smartisan {
+		groupCardSurface = smCardAttr(true, 11.5)
+	}
+
 	myui.Column().Style(s.Width(s.Fill), s.Gap(18)).Children(func() {
 		// 1. 顶部品牌英雄卡 + 软件更新主区
 		myui.Column().Style(
 			s.Width(s.Fill),
 			s.Padding(18, 20),
-			s.Radius(14),
-			s.Background(colMetaCardBg),
-			s.BorderWidth(1),
-			s.BorderColor(colBorder),
+			heroCardSurface,
 			s.Gap(14),
 		).Children(func() {
 			myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(14)).Children(func() {
@@ -402,63 +519,114 @@ func renderUpdateSettingsSection(m *MailModel) {
 
 					myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(5)).Children(func() {
 						myui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
-							myui.Text("Plume").Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(colTextPrimary))
-							myui.Row().Style(
-								s.Height(20), s.Padding(0, 8), s.Radius(999), centerBoth,
-								s.Background(colSubtleBg), s.BorderWidth(1), s.BorderColor(colBorder),
-							).Children(func() {
-								myui.Text("v" + currentVer).Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
-							})
-							// 发现新版本时展示单色/成功版本跃迁胶囊
-							myui.Show(func() bool { return m.updateAvailableSig.Get() != "" || m.readyUpdateVersion() != "" }, func() {
+							myui.Text("Plume").Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(textPriCol))
+							if smartisan {
+								myui.Row().Style(
+									s.Height(20), s.Padding(0, 8), centerBoth,
+									smMiniTagAttr(true, smTextSec, smCardElevated, 6),
+								).Children(func() {
+									myui.Text("v" + currentVer).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(textSecCol))
+								})
+							} else {
 								myui.Row().Style(
 									s.Height(20), s.Padding(0, 8), s.Radius(999), centerBoth,
-									s.Background(func() s.Color {
-										if m.updateInstalledSig.Get() {
-											return colSuccessSoft
-										}
-										return colAccentSoft
-									}),
+									s.Background(colSubtleBg), s.BorderWidth(1), s.BorderColor(colBorder),
 								).Children(func() {
-									myui.Text(func() string {
-										target := m.readyUpdateVersion()
-										if target == "" {
-											target = m.updateAvailableSig.Get()
-										}
-										return "→ " + target
-									}).Style(
-										s.FontSize(11),
-										s.FontWeight(s.Semibold),
-										s.TextColor(func() s.Color {
-											if m.updateInstalledSig.Get() {
-												return colAccentGreen
-											}
-											return colArcSelFg
-										}),
-									)
+									myui.Text("v" + currentVer).Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
 								})
+							}
+							// 发现新版本时展示版本跃迁徽标
+							myui.Show(func() bool { return m.updateAvailableSig.Get() != "" || m.readyUpdateVersion() != "" }, func() {
+								if smartisan {
+									myui.DynamicOn(m.updateInstalledSig.Get, func(installed bool) {
+										fg, bg := smAccent, smAccentSoft
+										if installed {
+											fg, bg = colAccentGreen, colSuccessSoft
+										}
+										myui.Row().Style(
+											s.Height(20), s.Padding(0, 8), centerBoth, s.Gap(5),
+											smMiniTagAttr(true, fg, bg, 6),
+										).Children(func() {
+											renderStatusLed(fg, 5, true)
+											myui.Text(func() string {
+												target := m.readyUpdateVersion()
+												if target == "" {
+													target = m.updateAvailableSig.Get()
+												}
+												return "→ " + target
+											}).Style(
+												s.FontSize(11),
+												s.FontWeight(s.Semibold),
+												s.TextColor(fg),
+											)
+										})
+									})
+								} else {
+									myui.Row().Style(
+										s.Height(20), s.Padding(0, 8), s.Radius(999), centerBoth,
+										s.Background(func() s.Color {
+											if m.updateInstalledSig.Get() {
+												return colSuccessSoft
+											}
+											return colAccentSoft
+										}),
+									).Children(func() {
+										myui.Text(func() string {
+											target := m.readyUpdateVersion()
+											if target == "" {
+												target = m.updateAvailableSig.Get()
+											}
+											return "→ " + target
+										}).Style(
+											s.FontSize(11),
+											s.FontWeight(s.Semibold),
+											s.TextColor(func() s.Color {
+												if m.updateInstalledSig.Get() {
+													return colAccentGreen
+												}
+												return colArcSelFg
+											}),
+										)
+									})
+								}
 							})
 						})
 
-						myui.Text(statusText).Style(
-							s.FontSize(12.5),
-							s.TextColor(func() s.Color {
-								if m.updateErrSig.Get() != "" {
-									return colAccentRed
-								}
-								if m.updateInstalledSig.Get() {
-									return colAccentGreen
-								}
-								if m.updateAvailableSig.Get() != "" {
-									return colTextPrimary
-								}
-								return colTextMuted
-							}),
-						)
+						myui.Row().Style(s.Align(s.Center), s.Gap(7)).Children(func() {
+							if smartisan {
+								myui.DynamicOn(statusLedTone, func(tone string) {
+									switch tone {
+									case "error":
+										renderStatusLed(colAccentRed, 6, true)
+									case "success":
+										renderStatusLed(colAccentGreen, 6, true)
+									case "accent":
+										renderStatusLed(smAccent, 6, true)
+									default:
+										renderStatusLed(smTextMuted, 5.5, false)
+									}
+								})
+							}
+							myui.Text(statusText).Style(
+								s.FontSize(12.5),
+								s.TextColor(func() s.Color {
+									if m.updateErrSig.Get() != "" {
+										return colAccentRed
+									}
+									if m.updateInstalledSig.Get() {
+										return colAccentGreen
+									}
+									if m.updateAvailableSig.Get() != "" {
+										return textPriCol
+									}
+									return textMutedCol
+								}),
+							)
+						})
 					})
 				})
 
-				// 右侧动作按钮组（统一 Arc 高对比单色胶囊 + 状态过渡动画）
+				// 右侧动作按钮组（统一高对比按键 + 状态过渡动画）
 				myui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 					// 已就绪：重启更新（自动重启缓冲中额外提供「稍后」按钮）
 					autoRestartPending := myui.NewMemo(func() bool {
@@ -532,27 +700,38 @@ func renderUpdateSettingsSection(m *MailModel) {
 						})
 					})
 
-					// 下载中显示取消按钮；空闲时显示动态状态「检查更新」胶囊
+					// 下载中显示取消按钮；空闲时显示动态状态「检查更新」按钮
 					myui.Show(m.updateDownloadingSig, func() {
-						myui.Row().Style(
-							s.Height(34), s.Padding(0, 14), s.Radius(999), centerBoth,
-							s.Cursor(s.CursorPointer),
-							s.Background(colArcSecondaryBg),
-							s.BorderWidth(1), s.BorderColor(colBorderStrong),
-							s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}),
-							s.Hover(
-								s.Background(colDangerSoft),
-								s.BorderColor(colArcErrorBorder),
-								s.Y(-0.5),
-								s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colSecBtnShadow}),
-							),
-							s.Pressed(s.Scale(0.94), s.Y(0.5)),
-							myui.Animate(trTactile),
-						).OnClick(func() {
-							m.cancelUpdateDownload()
-						}).Children(func() {
-							myui.Text("取消下载").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colAccentRed))
-						})
+						if smartisan {
+							myui.Row().Style(
+								secondaryBtnAttr(),
+								s.Height(34), s.Padding(0, 14), centerBoth,
+							).OnClick(func() {
+								m.cancelUpdateDownload()
+							}).Children(func() {
+								myui.Text("取消下载").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colAccentRed))
+							})
+						} else {
+							myui.Row().Style(
+								s.Height(34), s.Padding(0, 14), s.Radius(999), centerBoth,
+								s.Cursor(s.CursorPointer),
+								s.Background(colArcSecondaryBg),
+								s.BorderWidth(1), s.BorderColor(colBorderStrong),
+								s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}),
+								s.Hover(
+									s.Background(colDangerSoft),
+									s.BorderColor(colArcErrorBorder),
+									s.Y(-0.5),
+									s.Shadow(s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colSecBtnShadow}),
+								),
+								s.Pressed(s.Scale(0.94), s.Y(0.5)),
+								myui.Animate(trTactile),
+							).OnClick(func() {
+								m.cancelUpdateDownload()
+							}).Children(func() {
+								myui.Text("取消下载").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colAccentRed))
+							})
+						}
 					}, func() {
 						renderArcActionButton(ArcActionButtonSpec{
 							State:        m.updateCheckState,
@@ -574,15 +753,23 @@ func renderUpdateSettingsSection(m *MailModel) {
 				})
 			})
 
-			// 下载进度面板（3 阶段精简胶囊 + 8px 单调平滑羽色进度条）
+			// 下载进度面板（3 阶段精简胶囊 + 8px 单调平滑进度条）
 			myui.Show(m.updateDownloadingSig, func() {
+				var progressPanelSurface s.Attr
+				if smartisan {
+					progressPanelSurface = smWellAttr(true, 9.5)
+				} else {
+					progressPanelSurface = s.Of(
+						s.Radius(10),
+						s.Background(colCardBg),
+						s.BorderWidth(1),
+						s.BorderColor(colBorderSubtle),
+					)
+				}
 				myui.Column().Style(
 					s.Width(s.Fill),
 					s.Padding(12, 14),
-					s.Radius(10),
-					s.Background(colCardBg),
-					s.BorderWidth(1),
-					s.BorderColor(colBorderSubtle),
+					progressPanelSurface,
 					s.Gap(10),
 					s.Enter(s.Opacity(0), s.Y(-6)),
 					s.Exit(s.Opacity(0), s.Y(-4)),
@@ -602,14 +789,30 @@ func renderUpdateSettingsSection(m *MailModel) {
 						myui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 							for idx, lbl := range []string{"1. 连接中", "2. 下载更新", "3. 准备安装"} {
 								stepIdx := idx
-								myui.Row().Style(
-									s.Height(22), s.Padding(0, 8), s.Radius(999), centerBoth,
-									s.Background(func() s.Color {
+								var stepSt s.Attr
+								if smartisan {
+									activeTag := smMiniTagAttr(true, smAccent, smAccentSoft, 6)
+									idleTag := s.Of(s.Radius(6), s.Background(s.Transparent))
+									stepSt = s.Dynamic(func() s.Attr {
 										if stageStep() == stepIdx {
-											return colAccentSoft
+											return activeTag
 										}
-										return s.Transparent
-									}),
+										return idleTag
+									})
+								} else {
+									stepSt = s.Of(
+										s.Radius(999),
+										s.Background(func() s.Color {
+											if stageStep() == stepIdx {
+												return colAccentSoft
+											}
+											return s.Transparent
+										}),
+									)
+								}
+								myui.Row().Style(
+									s.Height(22), s.Padding(0, 8), centerBoth,
+									stepSt,
 								).Children(func() {
 									myui.Text(lbl).Style(
 										s.FontSize(11),
@@ -622,12 +825,15 @@ func renderUpdateSettingsSection(m *MailModel) {
 										s.TextColor(func() s.Color {
 											cur := stageStep()
 											if cur == stepIdx {
+												if smartisan {
+													return smAccent
+												}
 												return colTextPrimary
 											}
 											if cur > stepIdx {
 												return colAccentGreen
 											}
-											return colTextMuted
+											return textMutedCol
 										}),
 									)
 								})
@@ -636,7 +842,7 @@ func renderUpdateSettingsSection(m *MailModel) {
 						myui.Text(func() string {
 							_, _, pct, _ := m.updateProgressState()
 							return pct
-						}).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
+						}).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(textPriCol))
 					})
 
 					renderFeatherProgressBar(func() float64 {
@@ -647,7 +853,7 @@ func renderUpdateSettingsSection(m *MailModel) {
 					myui.Text(func() string {
 						_, detail, _, _ := m.updateProgressState()
 						return detail
-					}).Style(s.FontSize(11.5), s.TextColor(colTextMuted))
+					}).Style(s.FontSize(11.5), s.TextColor(textMutedCol))
 				})
 			})
 		})
@@ -690,20 +896,21 @@ func renderUpdateSettingsSection(m *MailModel) {
 							})
 							myui.Column().Style(
 								s.Width(s.Fill),
-								s.Radius(12),
-								s.Background(colMetaCardBg),
-								s.BorderWidth(1),
-								s.BorderColor(colBorder),
+								groupCardSurface,
 								s.Overflow(s.Clip),
 							).Children(func() {
 								// 版本卡片头部（多版本时点击可折叠/展开）
+								hdrHoverBg := colSubtleBg
+								if smartisan {
+									hdrHoverBg = smCardHover
+								}
 								myui.Row().Style(
 									s.Width(s.Fill),
 									s.Padding(11, 16),
 									s.Align(s.Center),
 									s.Justify(s.SpaceBetween),
 									s.Cursor(s.CursorPointer),
-									s.Hover(s.Background(colSubtleBg)),
+									s.Hover(s.Background(hdrHoverBg)),
 									myui.Animate(trTactile),
 								).OnClick(func() {
 									if isLatest {
@@ -714,40 +921,66 @@ func renderUpdateSettingsSection(m *MailModel) {
 								}).Children(func() {
 									myui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 										if secVer != "" {
-											myui.Row().Style(
-												s.Height(20), s.Padding(0, 8), s.Radius(999), centerBoth,
-												s.Background(func() s.Color {
-													if isLatest {
-														return colAccentSoft
-													}
-													return colSubtleBg
-												}),
-											).Children(func() {
-												myui.Text("v" + secVer).Style(
-													s.FontSize(11), s.FontWeight(s.Semibold),
-													s.TextColor(func() s.Color {
+											if smartisan {
+												vFg, vBg := smTextSec, smCardElevated
+												if isLatest {
+													vFg, vBg = smAccent, smAccentSoft
+												}
+												myui.Row().Style(
+													s.Height(20), s.Padding(0, 8), centerBoth,
+													smMiniTagAttr(true, vFg, vBg, 6),
+												).Children(func() {
+													myui.Text("v" + secVer).Style(
+														s.FontSize(11), s.FontWeight(s.Semibold),
+														s.TextColor(vFg),
+													)
+												})
+											} else {
+												myui.Row().Style(
+													s.Height(20), s.Padding(0, 8), s.Radius(999), centerBoth,
+													s.Background(func() s.Color {
 														if isLatest {
-															return colArcSelFg
+															return colAccentSoft
 														}
-														return colTextSecondary
+														return colSubtleBg
 													}),
-												)
-											})
+												).Children(func() {
+													myui.Text("v" + secVer).Style(
+														s.FontSize(11), s.FontWeight(s.Semibold),
+														s.TextColor(func() s.Color {
+															if isLatest {
+																return colArcSelFg
+															}
+															return colTextSecondary
+														}),
+													)
+												})
+											}
 										}
 										if isLatest {
-											myui.Row().Style(
-												s.Height(18), s.Padding(0, 7), s.Radius(999), centerBoth,
-												s.Background(colSuccessSoft),
-											).Children(func() {
-												myui.Text("最新").Style(s.FontSize(10.5), s.FontWeight(s.Medium), s.TextColor(colAccentGreen))
-											})
+											if smartisan {
+												myui.Row().Style(
+													s.Height(19), s.Padding(0, 7), centerBoth, s.Gap(5),
+													smMiniTagAttr(true, colAccentGreen, colSuccessSoft, 5.5),
+												).Children(func() {
+													renderStatusLed(colAccentGreen, 5, true)
+													myui.Text("最新").Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(colAccentGreen))
+												})
+											} else {
+												myui.Row().Style(
+													s.Height(18), s.Padding(0, 7), s.Radius(999), centerBoth,
+													s.Background(colSuccessSoft),
+												).Children(func() {
+													myui.Text("最新").Style(s.FontSize(10.5), s.FontWeight(s.Medium), s.TextColor(colAccentGreen))
+												})
+											}
 										} else {
-											myui.Text("包含于本次升级").Style(s.FontSize(11.5), s.TextColor(colTextMuted))
+											myui.Text("包含于本次升级").Style(s.FontSize(11.5), s.TextColor(textMutedCol))
 										}
 									})
 									myui.Icon(icoChevronDown).Style(
 										s.Width(13), s.Height(13),
-										s.TextColor(colTextMuted),
+										s.TextColor(textMutedCol),
 										s.Rotate(func() float32 {
 											if expanded.Get() {
 												return 0
@@ -759,12 +992,16 @@ func renderUpdateSettingsSection(m *MailModel) {
 								})
 
 								myui.Show(expanded, func() {
+									bodyBg := colCardBg
+									if smartisan {
+										bodyBg = smCardElevated
+									}
 									myui.Column().Style(
 										s.Width(s.Fill),
 										s.Padding(12, 16),
-										s.Background(colCardBg),
+										s.Background(bodyBg),
 										s.BorderWidth(1, 0, 0, 0),
-										s.BorderColor(colBorderSubtle),
+										s.BorderColor(borderSubtleCol),
 									).Children(func() {
 										markdown.View(func() string { return secBody }, &m.updateMarkdownOpts)
 									})
@@ -781,10 +1018,7 @@ func renderUpdateSettingsSection(m *MailModel) {
 			renderAboutGroupHeader("更新", "软件打开时自动检查一次，之后每隔 5 分钟自动检查一次")
 			myui.Column().Style(
 				s.Width(s.Fill),
-				s.Radius(12),
-				s.Background(colMetaCardBg),
-				s.BorderWidth(1),
-				s.BorderColor(colBorder),
+				groupCardSurface,
 				s.Overflow(s.Clip),
 			).Children(func() {
 				renderUpdatePolicyOption(
@@ -827,10 +1061,7 @@ func renderUpdateSettingsSection(m *MailModel) {
 			renderAboutGroupHeader("项目与官网", "")
 			myui.Column().Style(
 				s.Width(s.Fill),
-				s.Radius(12),
-				s.Background(colMetaCardBg),
-				s.BorderWidth(1),
-				s.BorderColor(colBorder),
+				groupCardSurface,
 				s.Overflow(s.Clip),
 			).Children(func() {
 				renderAboutLinkRow(icoGlobe, "官方网站", "kevinxc5.github.io/plume-site · 产品介绍与多平台下载", "打开", true, false, func() {
@@ -858,17 +1089,27 @@ func renderUpdateSettingsSection(m *MailModel) {
 
 func renderAboutGroupHeader(title, subtitle string) {
 	myui.Column().Style(s.Width(s.Fill), s.Gap(2), s.Padding(0, 2)).Children(func() {
-		myui.Text(title).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
+		myui.Text(title).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(uiTextPrimaryCol()))
 		if subtitle != "" {
-			myui.Text(subtitle).Style(s.FontSize(11.5), s.TextColor(colTextMuted))
+			myui.Text(subtitle).Style(s.FontSize(11.5), s.TextColor(uiTextMutedCol()))
 		}
 	})
 }
 
 func renderUpdatePolicyOption(m *MailModel, policy, title, badge, desc string, topDivider bool) {
+	smartisan := isSmartisanUI()
+	textPriCol := uiTextPrimaryCol()
+	textMutedCol := uiTextMutedCol()
+
 	selected := myui.NewMemo(func() bool {
 		return normalizeUpdatePolicy(m.updatePolicy.Get()) == policy
 	})
+	selBg := colAccentSoft
+	hovBg := colSubtleBg
+	if smartisan {
+		selBg = smCardSelected
+		hovBg = smCardHover
+	}
 	rowStyle := []s.Attr{
 		s.Width(s.Fill),
 		s.Padding(12, 16),
@@ -878,61 +1119,116 @@ func renderUpdatePolicyOption(m *MailModel, policy, title, badge, desc string, t
 		s.Cursor(s.CursorPointer),
 		s.Background(func() s.Color {
 			if selected.Get() {
-				return colAccentSoft
+				return selBg
 			}
 			return s.Transparent
 		}),
-		s.Hover(s.Background(colSubtleBg)),
+		s.Hover(s.Background(hovBg)),
 		myui.Animate(trTactile),
 	}
 	if topDivider {
-		rowStyle = append(rowStyle, s.BorderWidth(1, 0, 0, 0), s.BorderColor(colBorderSubtle))
+		rowStyle = append(rowStyle, s.BorderWidth(1, 0, 0, 0), s.BorderColor(uiBorderSubtleCol()))
 	}
 	myui.Row().Style(rowStyle...).OnClick(func() {
 		m.SetUpdatePolicy(policy)
 	}).Children(func() {
 		myui.Row().Style(s.Align(s.Center), s.Gap(12), s.Grow(1), s.MinWidth(0)).Children(func() {
-			// Arc 单色单选圆点指示器
-			myui.Row().Style(
-				s.Width(17), s.Height(17), s.Radius(999), centerBoth, s.NoShrink(true),
-				s.BorderWidth(1.5),
-				s.BorderColor(func() s.Color {
-					if selected.Get() {
-						return colArcControlOn
-					}
-					return colBorderStrong
-				}),
-				s.Background(func() s.Color {
-					if selected.Get() {
-						return colArcControlOn
-					}
-					return s.Transparent
-				}),
-			).Children(func() {
-				myui.Show(selected, func() {
-					myui.Box().Style(s.Width(6), s.Height(6), s.Radius(999), s.Background(colArcControlGlyph))
+			// 单选圆点指示器（拟物：工业蓝光晕圆钮；简约：Arc 单色圆点）
+			if smartisan {
+				onShadow := []s.BoxShadow{
+					{X: 0, Y: 0.8, Blur: 0, Color: s.RGBA(255, 255, 255, 0.35), Inset: true},
+					{X: 0, Y: 1, Blur: 4, Color: smSwLedGlow},
+				}
+				offShadow := []s.BoxShadow{
+					{X: 0, Y: 1, Blur: 2, Color: smWellInset, Inset: true},
+				}
+				myui.Row().Style(
+					s.Width(17), s.Height(17), s.Radius(999), centerBoth, s.NoShrink(true),
+					s.BorderWidth(1.5),
+					s.BorderColor(func() s.Color {
+						if selected.Get() {
+							return smAccent
+						}
+						return smInputBorder
+					}),
+					s.Background(func() s.Color {
+						if selected.Get() {
+							return smAccent
+						}
+						return smWellBg
+					}),
+					s.Shadow(func() []s.BoxShadow {
+						if selected.Get() {
+							return onShadow
+						}
+						return offShadow
+					}),
+				).Children(func() {
+					myui.Show(selected, func() {
+						myui.Box().Style(s.Width(6), s.Height(6), s.Radius(999), s.Background(s.Hex("#FFFFFF")))
+					})
 				})
-			})
+			} else {
+				myui.Row().Style(
+					s.Width(17), s.Height(17), s.Radius(999), centerBoth, s.NoShrink(true),
+					s.BorderWidth(1.5),
+					s.BorderColor(func() s.Color {
+						if selected.Get() {
+							return colArcControlOn
+						}
+						return colBorderStrong
+					}),
+					s.Background(func() s.Color {
+						if selected.Get() {
+							return colArcControlOn
+						}
+						return s.Transparent
+					}),
+				).Children(func() {
+					myui.Show(selected, func() {
+						myui.Box().Style(s.Width(6), s.Height(6), s.Radius(999), s.Background(colArcControlGlyph))
+					})
+				})
+			}
 
 			myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 				myui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-					myui.Text(title).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+					myui.Text(title).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(textPriCol))
 					if badge != "" {
-						myui.Row().Style(
-							s.Height(18), s.Padding(0, 7), s.Radius(999), centerBoth,
-							s.Background(colSubtleBg), s.BorderWidth(1), s.BorderColor(colBorder),
-						).Children(func() {
-							myui.Text(badge).Style(s.FontSize(10.5), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
-						})
+						if smartisan {
+							myui.Row().Style(
+								s.Height(18), s.Padding(0, 7), centerBoth,
+								smMiniTagAttr(true, smAccent, smAccentSoft, 5.5),
+							).Children(func() {
+								myui.Text(badge).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(smAccent))
+							})
+						} else {
+							myui.Row().Style(
+								s.Height(18), s.Padding(0, 7), s.Radius(999), centerBoth,
+								s.Background(colSubtleBg), s.BorderWidth(1), s.BorderColor(colBorder),
+							).Children(func() {
+								myui.Text(badge).Style(s.FontSize(10.5), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
+							})
+						}
 					}
 				})
-				myui.Text(desc).Style(s.FontSize(11.5), s.TextColor(colTextMuted))
+				myui.Text(desc).Style(s.FontSize(11.5), s.TextColor(textMutedCol))
 			})
 		})
 	})
 }
 
 func renderAboutLinkRow(icon *myui.SVG, title, subtitle, actionLabel string, external, topDivider bool, onClick func()) {
+	smartisan := isSmartisanUI()
+	textPriCol := uiTextPrimaryCol()
+	textSecCol := uiTextSecondaryCol()
+	textMutedCol := uiTextMutedCol()
+	borderSubtleCol := uiBorderSubtleCol()
+
+	hovBg := colSubtleBg
+	if smartisan {
+		hovBg = smCardHover
+	}
 	rowStyle := []s.Attr{
 		s.Width(s.Fill),
 		s.Padding(12, 16),
@@ -940,34 +1236,40 @@ func renderAboutLinkRow(icon *myui.SVG, title, subtitle, actionLabel string, ext
 		s.Justify(s.SpaceBetween),
 		s.Gap(12),
 		s.Cursor(s.CursorPointer),
-		s.Hover(s.Background(colSubtleBg)),
+		s.Hover(s.Background(hovBg)),
 		s.Pressed(s.Scale(0.995)),
 		myui.Animate(trTactile),
 	}
 	if topDivider {
-		rowStyle = append(rowStyle, s.BorderWidth(1, 0, 0, 0), s.BorderColor(colBorderSubtle))
+		rowStyle = append(rowStyle, s.BorderWidth(1, 0, 0, 0), s.BorderColor(borderSubtleCol))
 	}
 	myui.Row().Style(rowStyle...).OnClick(onClick).Children(func() {
 		myui.Row().Style(s.Align(s.Center), s.Gap(11), s.Grow(1), s.MinWidth(0)).Children(func() {
+			var tileSt s.Attr
+			if smartisan {
+				tileSt = smButtonAttr(true, 8, false)
+			} else {
+				tileSt = s.Of(s.Radius(8), s.Background(colSubtleBg), s.BorderWidth(1), s.BorderColor(colBorderSubtle))
+			}
 			myui.Row().Style(
-				s.Width(30), s.Height(30), s.Radius(8), centerBoth, s.NoShrink(true),
-				s.Background(colSubtleBg), s.BorderWidth(1), s.BorderColor(colBorderSubtle),
+				s.Width(30), s.Height(30), centerBoth, s.NoShrink(true),
+				tileSt,
 			).Children(func() {
-				myui.Icon(icon).Style(s.Width(14.5), s.Height(14.5), s.TextColor(colTextSecondary))
+				myui.Icon(icon).Style(s.Width(14.5), s.Height(14.5), s.TextColor(textSecCol))
 			})
 			myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-				myui.Text(title).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
-				myui.Text(subtitle).Style(s.FontSize(11.5), s.TextColor(colTextMuted), s.SingleLine(true))
+				myui.Text(title).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(textPriCol))
+				myui.Text(subtitle).Style(s.FontSize(11.5), s.TextColor(textMutedCol), s.SingleLine(true))
 			})
 		})
 		myui.Row().Style(s.Align(s.Center), s.Gap(4), s.NoShrink(true)).Children(func() {
 			if actionLabel != "" {
-				myui.Text(actionLabel).Style(s.FontSize(12), s.TextColor(colTextSecondary))
+				myui.Text(actionLabel).Style(s.FontSize(12), s.TextColor(textSecCol))
 			}
 			if external {
-				myui.Icon(icoExternalLink).Style(s.Width(12.5), s.Height(12.5), s.TextColor(colTextMuted))
+				myui.Icon(icoExternalLink).Style(s.Width(12.5), s.Height(12.5), s.TextColor(textMutedCol))
 			} else {
-				myui.Icon(icoChevronRt).Style(s.Width(13), s.Height(13), s.TextColor(colTextMuted))
+				myui.Icon(icoChevronRt).Style(s.Width(13), s.Height(13), s.TextColor(textMutedCol))
 			}
 		})
 	})

@@ -30,9 +30,27 @@ type AccountSignature struct {
 	Text    string `json:"text,omitempty"`
 }
 
+const (
+	// UIStyleClassic 原版经典 Arc 现代简约界面风格（默认）。
+	UIStyleClassic = "classic"
+	// UIStyleSmartisan 锤子 OS 轻拟物工业设计界面风格。
+	UIStyleSmartisan = "smartisan"
+)
+
+// NormalizeUIStyle 规范化界面风格配置值，未配置或无效值均默认回退为原版经典简约风格。
+func NormalizeUIStyle(style string) string {
+	switch strings.ToLower(strings.TrimSpace(style)) {
+	case UIStyleSmartisan:
+		return UIStyleSmartisan
+	default:
+		return UIStyleClassic
+	}
+}
+
 // Prefs 保存用户外观、布局、阅读/撰写、同步与 AI 配置。
 type Prefs struct {
-	ThemeMode           string                      `json:"themeMode"` // "light" | "dark" | "system"
+	ThemeMode           string                      `json:"themeMode"`         // "light" | "dark" | "system"
+	UIStyle             string                      `json:"uiStyle,omitempty"` // "smartisan" | "classic"
 	SidebarWidth        float32                     `json:"sidebarWidth,omitempty"`
 	ListWidth           float32                     `json:"listWidth,omitempty"`
 	AggregatedSenders   map[string]bool             `json:"aggregatedSenders,omitempty"`
@@ -270,6 +288,7 @@ func (s *Store) LoadPrefs() Prefs {
 	// 先填入默认值（含默认 true 的开关），旧 JSON 缺失对应键时 Unmarshal 不会覆盖
 	p := Prefs{
 		ThemeMode:           "system",
+		UIStyle:             UIStyleClassic,
 		SidebarWidth:        236,
 		ListWidth:           364,
 		AggregatedSenders:   map[string]bool{},
@@ -299,6 +318,7 @@ func (s *Store) LoadPrefs() Prefs {
 	if p.ThemeMode != "light" && p.ThemeMode != "dark" && p.ThemeMode != "system" {
 		p.ThemeMode = "system"
 	}
+	p.UIStyle = NormalizeUIStyle(p.UIStyle)
 	if p.AggregatedSenders == nil {
 		p.AggregatedSenders = map[string]bool{}
 	}

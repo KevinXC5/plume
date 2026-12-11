@@ -54,11 +54,12 @@ type trayPopoverSnapshot struct {
 	UnreadCount int
 	Syncing     bool
 	HasAccounts bool
+	Smartisan   bool
 	Previews    []trayUnreadPreview
 }
 
 func trayPopoverSnapshotEqual(a, b trayPopoverSnapshot) bool {
-	if a.UnreadCount != b.UnreadCount || a.Syncing != b.Syncing || a.HasAccounts != b.HasAccounts || len(a.Previews) != len(b.Previews) {
+	if a.UnreadCount != b.UnreadCount || a.Syncing != b.Syncing || a.HasAccounts != b.HasAccounts || a.Smartisan != b.Smartisan || len(a.Previews) != len(b.Previews) {
 		return false
 	}
 	for i := range a.Previews {
@@ -159,6 +160,7 @@ func buildTrayPopoverSnapshot(m *MailModel) trayPopoverSnapshot {
 		UnreadCount: unreadTotal,
 		Syncing:     m.syncing.Peek(),
 		HasAccounts: hasAccounts,
+		Smartisan:   m.IsSmartisanPeek(),
 		Previews:    previews,
 	}
 }
@@ -238,357 +240,626 @@ func buildTrayPopoverView(state *myui.Signal[trayPopoverSnapshot], actions trayP
 		unreadWithoutList := myui.NewMemo(func() bool {
 			return unreadCount.Get() > 0 && len(previews.Get()) == 0
 		})
+		smartisanMemo := myui.NewMemo(func() bool {
+			return state.Get().Smartisan
+		})
 
-		myui.Column().Style(
-			s.Width(trayPopoverWidth),
-			s.Overflow(s.Clip),
-			s.Dynamic(func() s.Attr {
-				if vibrant.Get() {
-					return s.Background(s.Transparent)
-				}
-				if runtime.GOOS == "windows" {
-					return s.Background(colTrayPopFallbackBg)
-				}
-				return s.Of(
-					s.Background(colTrayPopFallbackBg),
-					s.Radius(12),
-					s.BorderWidth(1),
-					s.BorderColor(colTrayPopFallbackEdge),
-				)
-			}),
-		).Children(func() {
-			// 1. 顶部栏：品牌标识 + 状态胶囊 + 快捷同步/写信按钮
-			myui.Row().Style(
-				s.Width(s.Fill),
-				s.Padding(12, 12, 10, 14),
-				s.Align(s.Center),
-				s.Justify(s.SpaceBetween),
-				s.Gap(8),
-			).Children(func() {
-				myui.Row().Style(s.Align(s.Center), s.Gap(8), s.MinWidth(0)).Children(func() {
-					// 精致迷你 Plume 品牌羽标
-					myui.Row().Style(
-						s.Width(22),
-						s.Height(22),
-						s.Radius(6),
-						s.NoShrink(true),
-						centerBoth,
-						myui.GradientFill(myui.LinearGradient{
-							Angle: 135,
-							Stops: []myui.GradientStop{
-								{Color: colComposeBgStart, At: 0},
-								{Color: colComposeBgEnd, At: 1},
-							},
-						}),
-					).Children(func() {
-						myui.Icon(icoFeather).Style(s.Width(12), s.Height(12), s.TextColor(colComposeFg))
-					})
+		myui.OnCleanup(func() {
+			unbindContextUIStyle(c)
+		})
 
-					myui.Text("Plume").Style(
-						s.FontSize(13.5),
-						s.FontWeight(s.Semibold),
-						s.TextColor(colTextPrimary),
+		myui.DynamicOn(smartisanMemo.Get, func(smartisan bool) {
+			bindContextUIStyle(c, smartisan)
+			dividerCol := colTrayPopDivider
+			titleCol := colTextPrimary
+			mutedCol := colTextMuted
+			if smartisan {
+				dividerCol = smBorder
+				titleCol = smText
+				mutedCol = smTextMuted
+			}
+
+			myui.Column().Style(
+				s.Width(trayPopoverWidth),
+				s.Overflow(s.Clip),
+				s.Dynamic(func() s.Attr {
+					if vibrant.Get() {
+						return s.Background(s.Transparent)
+					}
+					if smartisan {
+						if runtime.GOOS == "windows" {
+							return s.Of(
+								s.Background(smCard),
+								s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: smCardHi, Inset: true}),
+							)
+						}
+						return s.Of(
+							s.Background(smCard),
+							s.Radius(12),
+							s.BorderWidth(1),
+							s.BorderColor(smInputBorder),
+							s.Shadow(
+								s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: smCardHi, Inset: true},
+								s.BoxShadow{X: 0, Y: 8, Blur: 24, Color: colPopShadow},
+								s.BoxShadow{X: 0, Y: 1.5, Blur: 4, Color: smCardShadow},
+							),
+						)
+					}
+					if runtime.GOOS == "windows" {
+						return s.Background(colTrayPopFallbackBg)
+					}
+					return s.Of(
+						s.Background(colTrayPopFallbackBg),
+						s.Radius(12),
+						s.BorderWidth(1),
+						s.BorderColor(colTrayPopFallbackEdge),
 					)
+				}),
+			).Children(func() {
+				// 1. 顶部栏：品牌标识 + 状态胶囊/精工铭牌 + 快捷同步/写信按钮
+				myui.Row().Style(
+					s.Width(s.Fill),
+					s.Padding(12, 12, 10, 14),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Gap(8),
+				).Children(func() {
+					myui.Row().Style(s.Align(s.Center), s.Gap(8), s.MinWidth(0)).Children(func() {
+						// 精致迷你 Plume 品牌羽标
+						if smartisan {
+							myui.Row().Style(
+								s.Width(22),
+								s.Height(22),
+								s.Radius(6),
+								s.NoShrink(true),
+								centerBoth,
+								myui.GradientFill(myui.LinearGradient{From: smAccent, To: smAccentBot, Angle: 180}),
+								s.BorderWidth(0.75),
+								s.BorderColor(s.RGBA(0, 0, 0, 0.16)),
+								s.Shadow(
+									s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: s.RGBA(255, 255, 255, 0.34), Inset: true},
+									s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: smCardShadow},
+								),
+							).Children(func() {
+								myui.Icon(icoFeather).Style(s.Width(12), s.Height(12), s.TextColor(s.Hex("#FFFFFF")))
+							})
+						} else {
+							myui.Row().Style(
+								s.Width(22),
+								s.Height(22),
+								s.Radius(6),
+								s.NoShrink(true),
+								centerBoth,
+								myui.GradientFill(myui.LinearGradient{
+									Angle: 135,
+									Stops: []myui.GradientStop{
+										{Color: colComposeBgStart, At: 0},
+										{Color: colComposeBgEnd, At: 1},
+									},
+								}),
+							).Children(func() {
+								myui.Icon(icoFeather).Style(s.Width(12), s.Height(12), s.TextColor(colComposeFg))
+							})
+						}
 
-					// 未读数量圆角红标 / 全部已读柔绿胶囊
-					myui.Show(hasUnread, func() {
-						myui.Row().Style(
-							s.Height(19),
-							s.Padding(0, 7, 0, 7),
-							s.Radius(9.5),
-							centerBoth,
-							s.Background(colTrayPopBadgeBg),
-						).Children(func() {
-							myui.Text(func() string {
-								n := unreadCount.Get()
-								if n > 99 {
-									return "99+ 未读"
-								}
-								return strconv.Itoa(n) + " 未读"
-							}).Style(
-								s.FontSize(11),
-								s.FontWeight(s.Semibold),
-								s.TextColor(colTrayPopBadgeFg),
-								s.SingleLine(true),
-							)
-						})
-					}, func() {
-						myui.Row().Style(
-							s.Height(19),
-							s.Padding(0, 7, 0, 7),
-							s.Radius(9.5),
-							centerBoth,
-							s.Background(colTrayPopOkBg),
-						).Children(func() {
-							myui.Text("全部已读").Style(
-								s.FontSize(11),
-								s.FontWeight(s.Medium),
-								s.TextColor(colTrayPopOkFg),
-								s.SingleLine(true),
-							)
-						})
-					})
-				})
+						myui.Text("Plume").Style(
+							s.FontSize(13.5),
+							s.FontWeight(s.Semibold),
+							s.TextColor(titleCol),
+						)
 
-				// 右侧快捷工具组：同步 + 写邮件
-				myui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
-					traySyncAngle := myui.NewSignal(float32(0))
-					renderArcStandaloneExpandingPill(ArcExpandingAction{
-						ID:    "tray-sync",
-						Icon:  icoRefresh,
-						Label: "同步",
-						IconColorFn: func() s.Color {
-							if syncing.Get() {
-								return colAccentIndigo
-							}
-							return colTextSecondary
-						},
-						IconRotateFn: traySyncAngle.Get,
-						DisabledFn:   syncing.Get,
-						OnClick: func() {
-							if syncing.Peek() || actions.OnSyncNow == nil {
+						// 未读数量徽章 / 全部已读状态标识（拟物升级为精工铭牌 + 发光 LED 灯珠）
+						myui.Show(hasUnread, func() {
+							if smartisan {
+								myui.Row().Style(
+									s.Height(20),
+									s.Padding(0, 7, 0, 6),
+									s.Gap(5),
+									centerBoth,
+									smMiniTagAttr(true, smDangerTop, colTrayPopQuitHoverBg, 6),
+								).Children(func() {
+									renderStatusLed(smDangerTop, 5.5, true)
+									myui.Text(func() string {
+										n := unreadCount.Get()
+										if n > 99 {
+											return "99+ 未读"
+										}
+										return strconv.Itoa(n) + " 未读"
+									}).Style(
+										s.FontSize(11),
+										s.FontWeight(s.Semibold),
+										s.TextColor(smDangerTop),
+										s.SingleLine(true),
+									)
+								})
 								return
 							}
-							traySyncAngle.Set(traySyncAngle.Peek() + 360)
-							actions.OnSyncNow()
-						},
-					}, 28, true)
+							myui.Row().Style(
+								s.Height(19),
+								s.Padding(0, 7, 0, 7),
+								s.Radius(9.5),
+								centerBoth,
+								s.Background(colTrayPopBadgeBg),
+							).Children(func() {
+								myui.Text(func() string {
+									n := unreadCount.Get()
+									if n > 99 {
+										return "99+ 未读"
+									}
+									return strconv.Itoa(n) + " 未读"
+								}).Style(
+									s.FontSize(11),
+									s.FontWeight(s.Semibold),
+									s.TextColor(colTrayPopBadgeFg),
+									s.SingleLine(true),
+								)
+							})
+						}, func() {
+							if smartisan {
+								myui.Row().Style(
+									s.Height(20),
+									s.Padding(0, 7, 0, 6),
+									s.Gap(5),
+									centerBoth,
+									smMiniTagAttr(true, colTrayPopOkFg, colTrayPopOkBg, 6),
+								).Children(func() {
+									renderStatusLed(smSuccessTop, 5.5, true)
+									myui.Text("全部已读").Style(
+										s.FontSize(11),
+										s.FontWeight(s.Medium),
+										s.TextColor(colTrayPopOkFg),
+										s.SingleLine(true),
+									)
+								})
+								return
+							}
+							myui.Row().Style(
+								s.Height(19),
+								s.Padding(0, 7, 0, 7),
+								s.Radius(9.5),
+								centerBoth,
+								s.Background(colTrayPopOkBg),
+							).Children(func() {
+								myui.Text("全部已读").Style(
+									s.FontSize(11),
+									s.FontWeight(s.Medium),
+									s.TextColor(colTrayPopOkFg),
+									s.SingleLine(true),
+								)
+							})
+						})
+					})
 
-					trayComposeHovered := myui.NewSignal(false)
-					myui.Row().Label("写邮件").Style(
-						s.Height(28),
-						s.Padding(0, 10, 0, 9),
-						s.Radius(999),
-						s.Gap(5),
-						centerBoth,
-						s.NoShrink(true),
-						s.Cursor(s.CursorPointer),
-						s.Background(func() s.Color {
-							if trayComposeHovered.Get() {
-								return colArcPrimaryHover
-							}
-							return colArcPrimaryBg
-						}),
-						s.BorderWidth(1),
-						s.BorderColor(colArcPrimaryBorder),
-						s.Shadow(func() s.BoxShadow {
-							if trayComposeHovered.Get() {
-								return s.BoxShadow{X: 0, Y: 3, Blur: 10, Color: colPopShadow}
-							}
-							return s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}
-						}),
-						s.Hover(s.Scale(1.035), s.Y(-0.5)),
-						s.Pressed(s.Scale(0.93), s.Y(0.5)),
-						myui.Animate(trTactile),
-					).OnHover(func(in bool) {
-						trayComposeHovered.Set(in)
-					}).OnClick(func() {
-						if actions.OnOpenCompose != nil {
-							actions.OnOpenCompose()
+					// 右侧快捷工具组：同步 + 写邮件
+					myui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
+						traySyncAngle := myui.NewSignal(float32(0))
+						if smartisan {
+							// 锤子实体微凸键帽「同步」按钮
+							myui.Row().Label("同步").Style(
+								s.Height(28),
+								s.Padding(0, 9, 0, 8),
+								s.Gap(5),
+								centerBoth,
+								s.NoShrink(true),
+								s.Cursor(s.CursorPointer),
+								smButtonAttr(true, 7.5, true),
+								s.Opacity(func() float32 {
+									if syncing.Get() {
+										return 0.65
+									}
+									return 1
+								}),
+							).OnClick(func() {
+								if syncing.Peek() || actions.OnSyncNow == nil {
+									return
+								}
+								traySyncAngle.Set(traySyncAngle.Peek() + 360)
+								actions.OnSyncNow()
+							}).Children(func() {
+								myui.Icon(icoRefresh).Style(
+									s.Width(13),
+									s.Height(13),
+									s.TextColor(func() s.Color {
+										if syncing.Get() {
+											return smAccent
+										}
+										return smTextSec
+									}),
+									s.Rotate(traySyncAngle.Get),
+									myui.Animate(trTactile),
+								)
+								myui.Text("同步").Style(
+									s.FontSize(11.5),
+									s.FontWeight(s.Medium),
+									s.TextColor(smTextSec),
+									s.SingleLine(true),
+								)
+							})
+
+							// 锤子工业蓝立体主按键「写邮件」
+							trayComposeHovered := myui.NewSignal(false)
+							myui.Row().Label("写邮件").Style(
+								s.Height(28),
+								s.Padding(0, 10, 0, 9),
+								s.Gap(5),
+								centerBoth,
+								s.NoShrink(true),
+								s.Cursor(s.CursorPointer),
+								smPrimaryButtonAttr(true, "primary", 7.5, true),
+							).OnHover(func(in bool) {
+								trayComposeHovered.Set(in)
+							}).OnClick(func() {
+								if actions.OnOpenCompose != nil {
+									actions.OnOpenCompose()
+								}
+							}).Children(func() {
+								myui.Icon(icoCompose).Style(
+									s.Width(12.5),
+									s.Height(12.5),
+									s.TextColor(s.Hex("#FFFFFF")),
+									s.Rotate(func() float32 {
+										if trayComposeHovered.Get() {
+											return -8
+										}
+										return 0
+									}),
+									s.Scale(func() float32 {
+										if trayComposeHovered.Get() {
+											return 1.08
+										}
+										return 1
+									}),
+									myui.Animate(trTactile),
+								)
+								myui.Text("写邮件").Style(
+									s.FontSize(12),
+									s.FontWeight(s.Medium),
+									s.TextColor(s.Hex("#FFFFFF")),
+									s.SingleLine(true),
+								)
+							})
+							return
 						}
-					}).Children(func() {
-						myui.Icon(icoCompose).Style(
-							s.Width(12.5),
-							s.Height(12.5),
-							s.TextColor(colArcPrimaryFg),
-							s.Rotate(func() float32 {
-								if trayComposeHovered.Get() {
-									return -8
+
+						renderArcStandaloneExpandingPill(ArcExpandingAction{
+							ID:    "tray-sync",
+							Icon:  icoRefresh,
+							Label: "同步",
+							IconColorFn: func() s.Color {
+								if syncing.Get() {
+									return colAccentIndigo
 								}
-								return 0
-							}),
-							s.Scale(func() float32 {
-								if trayComposeHovered.Get() {
-									return 1.08
+								return colTextSecondary
+							},
+							IconRotateFn: traySyncAngle.Get,
+							DisabledFn:   syncing.Get,
+							OnClick: func() {
+								if syncing.Peek() || actions.OnSyncNow == nil {
+									return
 								}
-								return 1
-							}),
-							myui.Animate(trTactile),
-						)
-						myui.Text("写邮件").Style(
-							s.FontSize(12),
-							s.FontWeight(s.Medium),
-							s.TextColor(colArcPrimaryFg),
-							s.SingleLine(true),
-						)
-					})
-				})
-			})
+								traySyncAngle.Set(traySyncAngle.Peek() + 360)
+								actions.OnSyncNow()
+							},
+						}, 28, true)
 
-			// 顶部分隔线
-			myui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(colTrayPopDivider))
-
-			// 2. 中间主体：最新未读邮件预览 / 未读入口 / 清爽 Inbox Zero
-			myui.Show(hasPreviews, func() {
-				myui.Column().Style(
-					s.Width(s.Fill),
-					s.Padding(6, 6, 6, 6),
-					s.Gap(2),
-				).Children(func() {
-					myui.For(previews, func(item trayUnreadPreview) string {
-						return item.ID + "|" + item.TimeText + "|" + item.Subject
-					}, func(item trayUnreadPreview) {
-						renderTrayPreviewRow(item, actions)
-					})
-
-					myui.Show(hasMoreUnread, func() {
-						myui.Row().Style(
-							s.Width(s.Fill),
-							s.Height(30),
-							s.Padding(0, 10, 0, 10),
-							s.Radius(8),
-							s.Align(s.Center),
-							s.Justify(s.Center),
-							s.Gap(4),
+						trayComposeHovered := myui.NewSignal(false)
+						myui.Row().Label("写邮件").Style(
+							s.Height(28),
+							s.Padding(0, 10, 0, 9),
+							s.Radius(999),
+							s.Gap(5),
+							centerBoth,
+							s.NoShrink(true),
 							s.Cursor(s.CursorPointer),
-							s.Background(s.Transparent),
-							s.Hover(s.Background(colTrayPopRowHover)),
-							s.Pressed(s.Scale(0.98)),
+							s.Background(func() s.Color {
+								if trayComposeHovered.Get() {
+									return colArcPrimaryHover
+								}
+								return colArcPrimaryBg
+							}),
+							s.BorderWidth(1),
+							s.BorderColor(colArcPrimaryBorder),
+							s.Shadow(func() s.BoxShadow {
+								if trayComposeHovered.Get() {
+									return s.BoxShadow{X: 0, Y: 3, Blur: 10, Color: colPopShadow}
+								}
+								return s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}
+							}),
+							s.Hover(s.Scale(1.035), s.Y(-0.5)),
+							s.Pressed(s.Scale(0.93), s.Y(0.5)),
 							myui.Animate(trTactile),
-						).OnClick(func() {
-							if actions.OnOpenUnread != nil {
-								actions.OnOpenUnread()
+						).OnHover(func(in bool) {
+							trayComposeHovered.Set(in)
+						}).OnClick(func() {
+							if actions.OnOpenCompose != nil {
+								actions.OnOpenCompose()
 							}
 						}).Children(func() {
-							myui.Text(func() string {
-								return fmt.Sprintf("查看全部 %d 封未读", unreadCount.Get())
-							}).Style(
+							myui.Icon(icoCompose).Style(
+								s.Width(12.5),
+								s.Height(12.5),
+								s.TextColor(colArcPrimaryFg),
+								s.Rotate(func() float32 {
+									if trayComposeHovered.Get() {
+										return -8
+									}
+									return 0
+								}),
+								s.Scale(func() float32 {
+									if trayComposeHovered.Get() {
+										return 1.08
+									}
+									return 1
+								}),
+								myui.Animate(trTactile),
+							)
+							myui.Text("写邮件").Style(
 								s.FontSize(12),
 								s.FontWeight(s.Medium),
-								s.TextColor(colAccentBlue),
+								s.TextColor(colArcPrimaryFg),
 								s.SingleLine(true),
 							)
-							myui.Icon(icoChevronRt).Style(s.Width(13), s.Height(13), s.TextColor(colAccentBlue))
 						})
 					})
 				})
-			}, func() {
-				myui.Show(unreadWithoutList, func() {
-					myui.Column().Style(s.Width(s.Fill), s.Padding(8, 8, 8, 8)).Children(func() {
-						myui.Row().Style(
-							s.Width(s.Fill),
-							s.Padding(12, 12, 12, 12),
-							s.Radius(9),
-							s.Align(s.Center),
-							s.Justify(s.SpaceBetween),
-							s.Cursor(s.CursorPointer),
-							s.Background(colTrayPopBtnBg),
-							s.Hover(s.Background(colTrayPopRowHover)),
-							s.Pressed(s.Scale(0.98)),
-							myui.Animate(trTactile),
-						).OnClick(func() {
-							if actions.OnOpenUnread != nil {
-								actions.OnOpenUnread()
-							}
-						}).Children(func() {
-							myui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-								myui.Icon(icoMail).Style(s.Width(15), s.Height(15), s.TextColor(colAccentBlue))
-								myui.Text(func() string {
-									return fmt.Sprintf("查看 %d 封未读邮件", unreadCount.Get())
-								}).Style(
-									s.FontSize(12.5),
-									s.FontWeight(s.Medium),
-									s.TextColor(colTextPrimary),
+
+				// 顶部分隔线
+				myui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(dividerCol))
+
+				// 2. 中间主体：最新未读邮件预览 / 未读入口 / 清爽 Inbox Zero
+				myui.Show(hasPreviews, func() {
+					myui.Column().Style(
+						s.Width(s.Fill),
+						s.Padding(6, 6, 6, 6),
+						s.Gap(2),
+					).Children(func() {
+						myui.For(previews, func(item trayUnreadPreview) string {
+							return item.ID + "|" + item.TimeText + "|" + item.Subject
+						}, func(item trayUnreadPreview) {
+							renderTrayPreviewRow(item, actions, smartisan)
+						})
+
+						myui.Show(hasMoreUnread, func() {
+							moreBtnSt := s.Of(
+								s.Width(s.Fill),
+								s.Height(30),
+								s.Padding(0, 10, 0, 10),
+								s.Radius(8),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+								s.Gap(4),
+								s.Cursor(s.CursorPointer),
+								s.Background(s.Transparent),
+								s.Hover(s.Background(colTrayPopRowHover)),
+								s.Pressed(s.Scale(0.98)),
+								myui.Animate(trTactile),
+							)
+							moreAccent := colAccentBlue
+							if smartisan {
+								moreBtnSt = s.Of(
+									s.Width(s.Fill),
+									s.Height(30),
+									s.Padding(0, 10, 0, 10),
+									s.Align(s.Center),
+									s.Justify(s.Center),
+									s.Gap(4),
+									s.Cursor(s.CursorPointer),
+									smButtonAttr(true, 7.5, true),
 								)
+								moreAccent = smAccent
+							}
+							myui.Row().Style(moreBtnSt).OnClick(func() {
+								if actions.OnOpenUnread != nil {
+									actions.OnOpenUnread()
+								}
+							}).Children(func() {
+								myui.Text(func() string {
+									return fmt.Sprintf("查看全部 %d 封未读", unreadCount.Get())
+								}).Style(
+									s.FontSize(12),
+									s.FontWeight(s.Medium),
+									s.TextColor(moreAccent),
+									s.SingleLine(true),
+								)
+								myui.Icon(icoChevronRt).Style(s.Width(13), s.Height(13), s.TextColor(moreAccent))
 							})
-							myui.Icon(icoChevronRt).Style(s.Width(14), s.Height(14), s.TextColor(colTextMuted))
 						})
 					})
 				}, func() {
-					// 0 未读：清爽克制的 Inbox Zero 状态
-					myui.Column().Style(
-						s.Width(s.Fill),
-						s.Padding(22, 16, 22, 16),
-						s.Align(s.Center),
-						s.Justify(s.Center),
-						s.Gap(8),
-					).Children(func() {
-						myui.Row().Style(
-							s.Width(36),
-							s.Height(36),
-							s.Radius(18),
-							centerBoth,
-							s.Background(colTrayPopEmptyCircleBg),
-						).Children(func() {
-							myui.Icon(icoCheck).Style(s.Width(17), s.Height(17), s.TextColor(colTrayPopOkFg))
+					myui.Show(unreadWithoutList, func() {
+						myui.Column().Style(s.Width(s.Fill), s.Padding(8, 8, 8, 8)).Children(func() {
+							entrySt := s.Of(
+								s.Width(s.Fill),
+								s.Padding(12, 12, 12, 12),
+								s.Radius(9),
+								s.Align(s.Center),
+								s.Justify(s.SpaceBetween),
+								s.Cursor(s.CursorPointer),
+								s.Background(colTrayPopBtnBg),
+								s.Hover(s.Background(colTrayPopRowHover)),
+								s.Pressed(s.Scale(0.98)),
+								myui.Animate(trTactile),
+							)
+							entryAccent := colAccentBlue
+							if smartisan {
+								entrySt = s.Of(
+									s.Width(s.Fill),
+									s.Padding(12, 12, 12, 12),
+									s.Align(s.Center),
+									s.Justify(s.SpaceBetween),
+									s.Cursor(s.CursorPointer),
+									smButtonAttr(true, 8.5, true),
+								)
+								entryAccent = smAccent
+							}
+							myui.Row().Style(entrySt).OnClick(func() {
+								if actions.OnOpenUnread != nil {
+									actions.OnOpenUnread()
+								}
+							}).Children(func() {
+								myui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+									if smartisan {
+										renderStatusLed(smAccent, 6, true)
+									}
+									myui.Icon(icoMail).Style(s.Width(15), s.Height(15), s.TextColor(entryAccent))
+									myui.Text(func() string {
+										return fmt.Sprintf("查看 %d 封未读邮件", unreadCount.Get())
+									}).Style(
+										s.FontSize(12.5),
+										s.FontWeight(s.Medium),
+										s.TextColor(titleCol),
+									)
+								})
+								myui.Icon(icoChevronRt).Style(s.Width(14), s.Height(14), s.TextColor(mutedCol))
+							})
 						})
-						myui.Text("所有邮件均已阅读").Style(
-							s.FontSize(13),
+					}, func() {
+						// 0 未读：清爽克制的 Inbox Zero 状态
+						myui.Column().Style(
+							s.Width(s.Fill),
+							s.Padding(22, 16, 22, 16),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+							s.Gap(8),
+						).Children(func() {
+							emptyCircleSt := s.Of(
+								s.Width(36),
+								s.Height(36),
+								s.Radius(18),
+								centerBoth,
+								s.Background(colTrayPopEmptyCircleBg),
+							)
+							if smartisan {
+								emptyCircleSt = s.Of(
+									s.Width(36),
+									s.Height(36),
+									centerBoth,
+									smWellAttr(true, 18),
+								)
+							}
+							myui.Row().Style(emptyCircleSt).Children(func() {
+								myui.Icon(icoCheck).Style(s.Width(17), s.Height(17), s.TextColor(colTrayPopOkFg))
+							})
+							myui.Text("所有邮件均已阅读").Style(
+								s.FontSize(13),
+								s.FontWeight(s.Medium),
+								s.TextColor(titleCol),
+							)
+							myui.Text(func() string {
+								if !hasAccounts.Get() {
+									return "打开 Plume 添加邮箱账号"
+								}
+								if syncing.Get() {
+									return "正在同步最新邮件…"
+								}
+								return "收件箱保持清爽"
+							}).Style(
+								s.FontSize(11.5),
+								s.TextColor(mutedCol),
+							)
+						})
+					})
+				})
+
+				// 底部分隔线
+				myui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(dividerCol))
+
+				// 3. 底部快捷栏：打开 Plume + 退出
+				myui.Row().Style(
+					s.Width(s.Fill),
+					s.Padding(7, 8, 8, 8),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Gap(8),
+				).Children(func() {
+					if smartisan {
+						myui.Row().Style(
+							s.Height(30),
+							s.Padding(0, 11, 0, 10),
+							s.Align(s.Center),
+							s.Gap(6),
+							s.Cursor(s.CursorPointer),
+							smButtonAttr(true, 7.5, true),
+						).OnClick(func() {
+							if actions.OnShowWindow != nil {
+								actions.OnShowWindow()
+							}
+						}).Children(func() {
+							myui.Icon(icoInbox).Style(s.Width(13.5), s.Height(13.5), s.TextColor(smTextSec))
+							myui.Text("打开 Plume").Style(
+								s.FontSize(12.5),
+								s.FontWeight(s.Medium),
+								s.TextColor(smText),
+							)
+						})
+
+						myui.Row().Style(
+							s.Height(30),
+							s.Padding(0, 11, 0, 11),
+							centerBoth,
+							s.Cursor(s.CursorPointer),
+							smButtonAttr(true, 7.5, true),
+						).OnClick(func() {
+							if actions.OnQuit != nil {
+								actions.OnQuit()
+							}
+						}).Children(func() {
+							myui.Text("退出").Style(
+								s.FontSize(12),
+								s.FontWeight(s.Medium),
+								s.TextColor(smTextSec),
+								s.Hover(s.TextColor(colTrayPopQuitHoverFg)),
+							)
+						})
+						return
+					}
+
+					myui.Row().Style(
+						s.Height(30),
+						s.Padding(0, 10, 0, 9),
+						s.Radius(8),
+						s.Align(s.Center),
+						s.Gap(6),
+						s.Cursor(s.CursorPointer),
+						s.Background(s.Transparent),
+						s.Hover(s.Background(colTrayPopRowHover)),
+						s.Pressed(s.Scale(0.97)),
+						myui.Animate(trTactile),
+					).OnClick(func() {
+						if actions.OnShowWindow != nil {
+							actions.OnShowWindow()
+						}
+					}).Children(func() {
+						myui.Icon(icoInbox).Style(s.Width(13.5), s.Height(13.5), s.TextColor(colTextSecondary))
+						myui.Text("打开 Plume").Style(
+							s.FontSize(12.5),
 							s.FontWeight(s.Medium),
 							s.TextColor(colTextPrimary),
 						)
-						myui.Text(func() string {
-							if !hasAccounts.Get() {
-								return "打开 Plume 添加邮箱账号"
-							}
-							if syncing.Get() {
-								return "正在同步最新邮件…"
-							}
-							return "收件箱保持清爽"
-						}).Style(
-							s.FontSize(11.5),
-							s.TextColor(colTextMuted),
+					})
+
+					myui.Row().Style(
+						s.Height(30),
+						s.Padding(0, 10, 0, 10),
+						s.Radius(8),
+						centerBoth,
+						s.Cursor(s.CursorPointer),
+						s.Background(s.Transparent),
+						s.Hover(s.Background(colTrayPopQuitHoverBg)),
+						s.Pressed(s.Scale(0.96)),
+						myui.Animate(trTactile),
+					).OnClick(func() {
+						if actions.OnQuit != nil {
+							actions.OnQuit()
+						}
+					}).Children(func() {
+						myui.Text("退出").Style(
+							s.FontSize(12),
+							s.FontWeight(s.Medium),
+							s.TextColor(colTextSecondary),
+							s.Hover(s.TextColor(colTrayPopQuitHoverFg)),
 						)
 					})
-				})
-			})
-
-			// 底部分隔线
-			myui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(colTrayPopDivider))
-
-			// 3. 底部快捷栏：打开 Plume + 退出
-			myui.Row().Style(
-				s.Width(s.Fill),
-				s.Padding(7, 8, 8, 8),
-				s.Align(s.Center),
-				s.Justify(s.SpaceBetween),
-				s.Gap(8),
-			).Children(func() {
-				myui.Row().Style(
-					s.Height(30),
-					s.Padding(0, 10, 0, 9),
-					s.Radius(8),
-					s.Align(s.Center),
-					s.Gap(6),
-					s.Cursor(s.CursorPointer),
-					s.Background(s.Transparent),
-					s.Hover(s.Background(colTrayPopRowHover)),
-					s.Pressed(s.Scale(0.97)),
-					myui.Animate(trTactile),
-				).OnClick(func() {
-					if actions.OnShowWindow != nil {
-						actions.OnShowWindow()
-					}
-				}).Children(func() {
-					myui.Icon(icoInbox).Style(s.Width(13.5), s.Height(13.5), s.TextColor(colTextSecondary))
-					myui.Text("打开 Plume").Style(
-						s.FontSize(12.5),
-						s.FontWeight(s.Medium),
-						s.TextColor(colTextPrimary),
-					)
-				})
-
-				myui.Row().Style(
-					s.Height(30),
-					s.Padding(0, 10, 0, 10),
-					s.Radius(8),
-					centerBoth,
-					s.Cursor(s.CursorPointer),
-					s.Background(s.Transparent),
-					s.Hover(s.Background(colTrayPopQuitHoverBg)),
-					s.Pressed(s.Scale(0.96)),
-					myui.Animate(trTactile),
-				).OnClick(func() {
-					if actions.OnQuit != nil {
-						actions.OnQuit()
-					}
-				}).Children(func() {
-					myui.Text("退出").Style(
-						s.FontSize(12),
-						s.FontWeight(s.Medium),
-						s.TextColor(colTextSecondary),
-						s.Hover(s.TextColor(colTrayPopQuitHoverFg)),
-					)
 				})
 			})
 		})
@@ -596,9 +867,19 @@ func buildTrayPopoverView(state *myui.Signal[trayPopoverSnapshot], actions trayP
 }
 
 // renderTrayPreviewRow 渲染单条未读预览卡片：左侧点击直达阅读，右侧独立勾选按钮一键标已读。
-func renderTrayPreviewRow(item trayUnreadPreview, actions trayPopoverActions) {
+func renderTrayPreviewRow(item trayUnreadPreview, actions trayPopoverActions, smartisan bool) {
 	avBg, avFg, avBorder := avatarColorsFor(item.AvatarSeed)
 	msgID := item.ID
+	rowHoverBg := colTrayPopRowHover
+	primaryCol := colTextPrimary
+	secCol := colTextSecondary
+	mutedCol := colTextMuted
+	if smartisan {
+		rowHoverBg = smCardHover
+		primaryCol = smText
+		secCol = smTextSec
+		mutedCol = smTextMuted
+	}
 
 	myui.Row().Style(
 		s.Width(s.Fill),
@@ -607,7 +888,7 @@ func renderTrayPreviewRow(item trayUnreadPreview, actions trayPopoverActions) {
 		s.Align(s.Center),
 		s.Gap(6),
 		s.Background(s.Transparent),
-		s.Hover(s.Background(colTrayPopRowHover)),
+		s.Hover(s.Background(rowHoverBg)),
 		myui.Animate(trTactile),
 	).Children(func() {
 		// 主体区：点击直达该封邮件
@@ -647,18 +928,23 @@ func renderTrayPreviewRow(item trayUnreadPreview, actions trayPopoverActions) {
 					s.Justify(s.SpaceBetween),
 					s.Gap(6),
 				).Children(func() {
-					myui.Text(item.Sender).Style(
-						s.Grow(1),
-						s.MinWidth(0),
-						s.FontSize(12.5),
-						s.FontWeight(s.Semibold),
-						s.TextColor(colTextPrimary),
-						s.SingleLine(true),
-					)
+					myui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(5)).Children(func() {
+						if smartisan {
+							renderStatusLed(smAccent, 5, true)
+						}
+						myui.Text(item.Sender).Style(
+							s.Grow(1),
+							s.MinWidth(0),
+							s.FontSize(12.5),
+							s.FontWeight(s.Semibold),
+							s.TextColor(primaryCol),
+							s.SingleLine(true),
+						)
+					})
 					myui.Text(item.TimeText).Style(
 						s.NoShrink(true),
 						s.FontSize(11),
-						s.TextColor(colTextMuted),
+						s.TextColor(mutedCol),
 						s.SingleLine(true),
 					)
 				})
@@ -667,7 +953,7 @@ func renderTrayPreviewRow(item trayUnreadPreview, actions trayPopoverActions) {
 					s.Width(s.Fill),
 					s.FontSize(12),
 					s.FontWeight(s.Medium),
-					s.TextColor(colTextSecondary),
+					s.TextColor(secCol),
 					s.SingleLine(true),
 				)
 
@@ -675,14 +961,32 @@ func renderTrayPreviewRow(item trayUnreadPreview, actions trayPopoverActions) {
 					myui.Text(item.Snippet).Style(
 						s.Width(s.Fill),
 						s.FontSize(11),
-						s.TextColor(colTextMuted),
+						s.TextColor(mutedCol),
 						s.SingleLine(true),
 					)
 				}
 			})
 		})
 
-		// 右侧独立一键标已读可展开胶囊按钮，与主体互为兄弟节点避免点击冒泡
+		// 右侧独立一键标已读按钮，与主体互为兄弟节点避免点击冒泡
+		if smartisan {
+			myui.Row().Label("已读").Style(
+				s.Width(26),
+				s.Height(24),
+				s.NoShrink(true),
+				centerBoth,
+				s.Cursor(s.CursorPointer),
+				smButtonAttr(true, 6.5, true),
+			).OnClick(func() {
+				if actions.OnMarkRead != nil {
+					actions.OnMarkRead(msgID)
+				}
+			}).Children(func() {
+				myui.Icon(icoCheck).Style(s.Width(12), s.Height(12), s.TextColor(smTextSec))
+			})
+			return
+		}
+
 		renderArcStandaloneExpandingPill(ArcExpandingAction{
 			ID:    "tray-read-" + msgID,
 			Icon:  icoCheck,

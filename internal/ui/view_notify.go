@@ -131,16 +131,37 @@ func renderNewMailBannerCard(
 		})
 	}
 
+	smartisan := isSmartisanUI()
+	textPriCol := uiTextPrimaryCol()
+	textSecCol := uiTextSecondaryCol()
+	textMutedCol := uiTextMutedCol()
+	subtleBg := uiSubtleBg()
+	rowHoverBg := uiRowHoverBg()
+
+	acctColorHex := strings.TrimSpace(ev.Account.ColorHex)
+	if acctColorHex == "" {
+		acctColorHex = strings.TrimSpace(msg.AccountColorHex)
+	}
+
+	var cardSurface s.Attr
+	if smartisan {
+		cardSurface = smModalPanelAttr(true, 12)
+	} else {
+		cardSurface = s.Of(
+			s.Radius(14),
+			s.Background(colCardBg),
+			s.BorderWidth(1),
+			s.BorderColor(colBorder),
+			s.Shadow(s.BoxShadow{X: 0, Y: 14, Blur: 36, Color: colModalShadow}),
+		)
+	}
+
 	myui.Column().Style(
 		s.Position(s.Absolute),
 		anchorStyle,
 		s.Right(18),
 		s.Width(364),
-		s.Radius(14),
-		s.Background(colCardBg),
-		s.BorderWidth(1),
-		s.BorderColor(colBorder),
-		s.Shadow(s.BoxShadow{X: 0, Y: 14, Blur: 36, Color: colModalShadow}),
+		cardSurface,
 		s.Overflow(s.Clip),
 		s.Enter(s.Opacity(0), s.X(28), s.Scale(0.97)),
 		s.Exit(s.Opacity(0), s.X(20), s.Scale(0.97)),
@@ -163,22 +184,51 @@ func renderNewMailBannerCard(
 		).Children(func() {
 			myui.Row().Style(s.Align(s.Center), s.Gap(7), s.MinWidth(0), s.Grow(1)).Children(func() {
 				renderProviderBadge(provider, 15)
-				headerText := "新邮件"
-				if acctLabel != "" {
-					headerText = "新邮件 · " + acctLabel
+				if smartisan {
+					myui.Text("新邮件").Style(
+						s.FontSize(11.5),
+						s.FontWeight(s.Semibold),
+						s.TextColor(textSecCol),
+						s.NoWrap(true),
+					)
+					if acctLabel != "" {
+						tagBg, tagFg := smAccentSoft, smAccent
+						if acctColorHex != "" {
+							tagBg, tagFg = tagColorsForHex(acctColorHex)
+						}
+						myui.Row().Style(
+							s.Height(18),
+							s.Padding(0, 6.5),
+							s.NoShrink(true),
+							centerBoth,
+							smMiniTagAttr(true, tagFg, tagBg, 5.5),
+						).Children(func() {
+							myui.Text(acctLabel).Style(
+								s.FontSize(10.5),
+								s.FontWeight(s.Semibold),
+								s.TextColor(tagFg),
+								s.SingleLine(true),
+							)
+						})
+					}
+				} else {
+					headerText := "新邮件"
+					if acctLabel != "" {
+						headerText = "新邮件 · " + acctLabel
+					}
+					myui.Text(headerText).Style(
+						s.FontSize(11.5),
+						s.FontWeight(s.Medium),
+						s.TextColor(colTextSecondary),
+						s.SingleLine(true),
+					)
 				}
-				myui.Text(headerText).Style(
-					s.FontSize(11.5),
-					s.FontWeight(s.Medium),
-					s.TextColor(colTextSecondary),
-					s.SingleLine(true),
-				)
 			})
 
 			myui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
 				myui.Text(arrivedAt).Style(
 					s.FontSize(11),
-					s.TextColor(colTextMuted),
+					s.TextColor(textMutedCol),
 				)
 				myui.Row().Style(
 					s.Width(22),
@@ -186,7 +236,7 @@ func renderNewMailBannerCard(
 					s.Radius(6),
 					centerBoth,
 					s.Cursor(s.CursorPointer),
-					s.Hover(s.Background(colSubtleBg)),
+					s.Hover(s.Background(subtleBg)),
 					s.Pressed(s.Scale(0.92)),
 					myui.Animate(trTactile),
 				).Tooltip("关闭通知").OnClick(func() {
@@ -194,7 +244,7 @@ func renderNewMailBannerCard(
 						onDismiss()
 					}
 				}).Children(func() {
-					myui.Icon(icoClose).Style(s.Width(12.5), s.Height(12.5), s.TextColor(colTextMuted))
+					myui.Icon(icoClose).Style(s.Width(12.5), s.Height(12.5), s.TextColor(textMutedCol))
 				})
 			})
 		})
@@ -206,7 +256,7 @@ func renderNewMailBannerCard(
 			s.Gap(11),
 			s.Align(s.Start),
 			s.Cursor(s.CursorPointer),
-			s.Hover(s.Background(colRowHover)),
+			s.Hover(s.Background(rowHoverBg)),
 			myui.Animate(trTactile),
 		).OnClick(func() {
 			if onOpen != nil {
@@ -238,7 +288,7 @@ func renderNewMailBannerCard(
 					myui.Text(sender).Style(
 						s.FontSize(13),
 						s.FontWeight(s.Bold),
-						s.TextColor(colTextPrimary),
+						s.TextColor(textPriCol),
 						s.SingleLine(true),
 					)
 					if msg.HasAttach {
@@ -246,7 +296,7 @@ func renderNewMailBannerCard(
 							s.Width(11.5),
 							s.Height(11.5),
 							s.NoShrink(true),
-							s.TextColor(colTextMuted),
+							s.TextColor(textMutedCol),
 						)
 					}
 				})
@@ -256,7 +306,7 @@ func renderNewMailBannerCard(
 					s.Width(s.Fill),
 					s.FontSize(12.5),
 					s.FontWeight(s.Medium),
-					s.TextColor(colTextPrimary),
+					s.TextColor(textPriCol),
 					s.SingleLine(true),
 				)
 
@@ -268,72 +318,136 @@ func renderNewMailBannerCard(
 						s.LineHeight(1.45),
 						s.MaxHeight(36),
 						s.Overflow(s.Clip),
-						s.TextColor(colTextSecondary),
+						s.TextColor(textSecCol),
 					)
 				}
 			})
 		})
 
-		// 底部快捷操作条：剩余新邮件计数 + 「标为已读」次按钮 + 「查看」品牌蓝主按钮
+		// 底部快捷操作条：剩余新邮件计数 + 「标为已读」次按钮 + 「查看」主按钮
+		var footerSurface s.Attr
+		if smartisan {
+			footerSurface = smChromeBottomAttr(true)
+		} else {
+			footerSurface = s.Of(
+				s.Background(colMetaCardBg),
+				s.BorderWidth(1, 0, 0, 0),
+				s.BorderColor(colBorderSubtle),
+			)
+		}
 		myui.Row().Style(
 			s.Width(s.Fill),
 			s.Padding(8, 12, 9, 14),
-			s.Background(colMetaCardBg),
-			s.BorderWidth(1, 0, 0, 0),
-			s.BorderColor(colBorderSubtle),
+			footerSurface,
 			s.Align(s.Center),
 			s.Justify(s.SpaceBetween),
 			s.Gap(8),
 		).Children(func() {
 			if ev.ExtraCount > 0 {
-				myui.Row().Style(
-					s.Padding(2, 8),
-					s.Radius(999),
-					s.Background(colAccentSoft),
-					s.Align(s.Center),
-				).Children(func() {
-					myui.Text(fmt.Sprintf("还有 %d 封新邮件", ev.ExtraCount)).Style(
+				if smartisan {
+					myui.Row().Style(
+						s.Height(20),
+						s.Padding(0, 7.5),
+						s.Align(s.Center),
+						s.Gap(5),
+						smMiniTagAttr(true, smAccent, smAccentSoft, 6),
+					).Children(func() {
+						renderStatusLed(smAccent, 5, true)
+						myui.Text(fmt.Sprintf("还有 %d 封新邮件", ev.ExtraCount)).Style(
+							s.FontSize(11),
+							s.FontWeight(s.Semibold),
+							s.TextColor(smAccent),
+						)
+					})
+				} else {
+					myui.Row().Style(
+						s.Padding(2, 8),
+						s.Radius(999),
+						s.Background(colAccentSoft),
+						s.Align(s.Center),
+					).Children(func() {
+						myui.Text(fmt.Sprintf("还有 %d 封新邮件", ev.ExtraCount)).Style(
+							s.FontSize(11),
+							s.FontWeight(s.Medium),
+							s.TextColor(colAccentBlue),
+						)
+					})
+				}
+			} else {
+				myui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+					if smartisan {
+						renderStatusLed(colAccentGreen, 5.5, true)
+					}
+					myui.Text("实时推送已送达").Style(
 						s.FontSize(11),
-						s.FontWeight(s.Medium),
-						s.TextColor(colAccentBlue),
+						s.TextColor(textMutedCol),
 					)
 				})
-			} else {
-				myui.Text("实时推送已送达").Style(
-					s.FontSize(11),
-					s.TextColor(colTextMuted),
-				)
 			}
 
 			myui.Row().Style(s.Align(s.Center), s.Gap(7), s.NoShrink(true)).Children(func() {
-				// 「标为已读」与「查看」统一 Arc 单色圆角胶囊按钮
-				renderArcActionButton(ArcActionButtonSpec{
-					Variant:   ArcBtnSecondary,
-					Height:    27,
-					PaddingX:  11,
-					FontSize:  11.5,
-					IconSize:  12,
-					IdleIcon:  icoCheck,
-					IdleLabel: "标为已读",
-					OnClick: func() {
+				if smartisan {
+					// 锤子 OS 轻拟物：7.5px 精工键帽次按钮与工业蓝立体主按键
+					myui.Row().Style(
+						secondaryBtnAttr(),
+						s.Height(27),
+						s.Padding(0, 10),
+						centerBoth,
+						s.Gap(5),
+						s.NoShrink(true),
+					).OnClick(func() {
 						if onMarkRead != nil {
 							onMarkRead(msg)
 						}
-					},
-				})
+					}).Children(func() {
+						myui.Icon(icoCheck).Style(s.Width(12), s.Height(12), s.TextColor(textSecCol))
+						myui.Text("标为已读").Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(textPriCol))
+					})
 
-				renderArcActionButton(ArcActionButtonSpec{
-					Variant:   ArcBtnPrimary,
-					Height:    27,
-					PaddingX:  13,
-					FontSize:  11.5,
-					IdleLabel: "查看",
-					OnClick: func() {
+					myui.Row().Style(
+						smPrimaryButtonAttr(true, "accent", 7.5, true),
+						s.Height(27),
+						s.Padding(0, 12),
+						centerBoth,
+						s.NoShrink(true),
+						s.Cursor(s.CursorPointer),
+					).OnClick(func() {
 						if onOpen != nil {
 							onOpen(msg)
 						}
-					},
-				})
+					}).Children(func() {
+						myui.Text("查看").Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(primaryBtnTextColor(true)))
+					})
+				} else {
+					// 「标为已读」与「查看」统一 Arc 单色圆角胶囊按钮
+					renderArcActionButton(ArcActionButtonSpec{
+						Variant:   ArcBtnSecondary,
+						Height:    27,
+						PaddingX:  11,
+						FontSize:  11.5,
+						IconSize:  12,
+						IdleIcon:  icoCheck,
+						IdleLabel: "标为已读",
+						OnClick: func() {
+							if onMarkRead != nil {
+								onMarkRead(msg)
+							}
+						},
+					})
+
+					renderArcActionButton(ArcActionButtonSpec{
+						Variant:   ArcBtnPrimary,
+						Height:    27,
+						PaddingX:  13,
+						FontSize:  11.5,
+						IdleLabel: "查看",
+						OnClick: func() {
+							if onOpen != nil {
+								onOpen(msg)
+							}
+						},
+					})
+				}
 			})
 		})
 	})

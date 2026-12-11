@@ -81,10 +81,11 @@ func BuildAppView(m *MailModel) func() {
 			m.handleAutoRestartBusyChange(busy)
 		})
 
-		// HTML 邮件内容按需刷新至单例原生 WebView（仅在选中邮件、外观、远程图片策略或纯文本偏好变化时触发一次）
+		// HTML 邮件内容按需刷新至单例原生 WebView（仅在选中邮件、外观、界面风格、远程图片策略或纯文本偏好变化时触发一次）
 		type htmlRenderKey struct {
 			id         string
 			dark       bool
+			smartisan  bool
 			plain      bool
 			blockImg   bool
 			hasHTML    bool
@@ -97,14 +98,16 @@ func BuildAppView(m *MailModel) func() {
 			cur := m.selectedMessage.Get()
 			if cur == nil {
 				return htmlRenderKey{
-					dark:     m.darkMode.Get(),
-					plain:    m.preferPlainText.Get(),
-					blockImg: m.blockRemoteImages.Get(),
+					dark:      m.darkMode.Get(),
+					smartisan: m.IsSmartisan(),
+					plain:     m.preferPlainText.Get(),
+					blockImg:  m.blockRemoteImages.Get(),
 				}
 			}
 			return htmlRenderKey{
 				id:         cur.ID,
 				dark:       m.darkMode.Get(),
+				smartisan:  m.IsSmartisan(),
 				plain:      m.preferPlainText.Get(),
 				blockImg:   m.blockRemoteImages.Get(),
 				hasHTML:    cur.HasHTML(),
@@ -136,12 +139,13 @@ func BuildAppView(m *MailModel) func() {
 
 		// 撰写/回复弹窗内附带 HTML 原文时按需加载至独立原生 WebView，完整保留表格与富文本排版
 		type composeQuoteKey struct {
-			open     bool
-			include  bool
-			dark     bool
-			blockImg bool
-			htmlLen  int
-			htmlHead string
+			open      bool
+			include   bool
+			dark      bool
+			smartisan bool
+			blockImg  bool
+			htmlLen   int
+			htmlHead  string
 		}
 		myui.Watch(func() composeQuoteKey {
 			raw := m.composeQuotedHTML.Get()
@@ -150,12 +154,13 @@ func BuildAppView(m *MailModel) func() {
 				head = head[:128]
 			}
 			return composeQuoteKey{
-				open:     m.composeOpen.Get(),
-				include:  m.composeIncludeQuote.Get(),
-				dark:     m.darkMode.Get(),
-				blockImg: m.blockRemoteImages.Get(),
-				htmlLen:  len(raw),
-				htmlHead: head,
+				open:      m.composeOpen.Get(),
+				include:   m.composeIncludeQuote.Get(),
+				dark:      m.darkMode.Get(),
+				smartisan: m.IsSmartisan(),
+				blockImg:  m.blockRemoteImages.Get(),
+				htmlLen:   len(raw),
+				htmlHead:  head,
 			}
 		}, func(next, prev composeQuoteKey) {
 			if next == prev {
@@ -213,36 +218,43 @@ func BuildAppView(m *MailModel) func() {
 			}
 		})
 
-		myui.Themed(func() *myui.Theme {
-			return arcTheme(m.darkMode.Get())
-		}).Style(
-			s.Width(s.Fill),
-			s.Height(s.Fill),
-			s.Background(colSidebarBg),
-		).Children(func() {
-			myui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-				// 三栏可拖拽主工作区（左侧融合画布 + 中/右独立悬浮圆角卡片，默认 236px | 364px | 自适应，双击间隙复位）
-				myui.Split(m.sidebarWidth, func() {
-					renderSidebar(m)
-				}, func() {
-					myui.Split(m.listWidth, func() {
-						renderEmailListPane(m)
+		// 仅在拟物/简约界面风格切换时重建布局子树；浅/深色切换由 s.LightDark + 响应式 myui.Themed 零重建无缝换肤
+		myui.OnCleanup(func() {
+			unbindContextUIStyle(c)
+		})
+		myui.DynamicOn(m.IsSmartisan, func(smartisan bool) {
+			bindContextUIStyle(c, smartisan)
+			myui.Themed(func() *myui.Theme {
+				return buildAppTheme(m.darkMode.Get(), smartisan)
+			}).Style(
+				s.Width(s.Fill),
+				s.Height(s.Fill),
+				smCanvasAttr(smartisan),
+			).Children(func() {
+				myui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+					// 三栏可拖拽主工作区（左侧融合画布 + 中/右独立悬浮圆角卡片，默认 236px | 364px | 自适应，双击间隙复位）
+					myui.Split(m.sidebarWidth, func() {
+						renderSidebar(m)
 					}, func() {
-						renderReaderPane(m)
+						myui.Split(m.listWidth, func() {
+							renderEmailListPane(m)
+						}, func() {
+							renderReaderPane(m)
+						}).
+							Gap(0).
+							Reset(364).
+							Limits(myui.SplitLimits{FirstMin: 300, FirstMax: 480, SecondMin: 460}).
+							Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(4, 4, 3, 0))
 					}).
 						Gap(0).
-						Reset(364).
-						Limits(myui.SplitLimits{FirstMin: 300, FirstMax: 480, SecondMin: 460}).
-						Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(4, 4, 3, 0))
-				}).
-					Gap(0).
-					Reset(236).
-					Limits(myui.SplitLimits{FirstMin: 196, FirstMax: 310, SecondMin: 780}).
-					Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0))
-			})
+						Reset(236).
+						Limits(myui.SplitLimits{FirstMin: 196, FirstMax: 310, SecondMin: 780}).
+						Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0))
+				})
 
-			// 弹窗、命令面板与定制 Arc Toast
-			renderOverlays(m)
+				// 弹窗、命令面板与定制 Toast
+				renderOverlays(m)
+			})
 		})
 	}
 }

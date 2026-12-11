@@ -74,6 +74,50 @@ var (
 	)
 )
 
+// mailContextMenuPanelAttr 返回自适应当前风格的右键菜单浮层容器样式。
+func mailContextMenuPanelAttr(smartisan bool) s.Attr {
+	if !smartisan {
+		return styleMailContextMenuPanel
+	}
+	return s.Of(
+		s.Position(s.Absolute),
+		s.Width(mailContextMenuWidth),
+		s.Padding(6),
+		smPopoverPanelAttr(true, 11),
+		s.Gap(1),
+		s.Enter(s.Opacity(0), s.Scale(0.94), s.Y(-6)),
+		s.Exit(s.Opacity(0), s.Scale(0.96), s.Y(-3)),
+		myui.Animate(trPopup),
+	)
+}
+
+// mailContextMenuItemAttr 返回自适应当前风格的右键菜单项样式。
+func mailContextMenuItemAttr(smartisan, danger bool) s.Attr {
+	if !smartisan {
+		if danger {
+			return styleMailContextMenuDangerItem
+		}
+		return styleMailContextMenuItem
+	}
+	hoverBg := smCardHover
+	if danger {
+		hoverBg = colDangerSoft
+	}
+	return s.Of(
+		s.Width(s.Fill),
+		s.Height(30),
+		s.Padding(0, 9),
+		s.Radius(6.5),
+		s.Align(s.Center),
+		s.Gap(9),
+		s.Cursor(s.CursorPointer),
+		s.Background(s.Transparent),
+		s.Hover(s.Background(hoverBg)),
+		s.Pressed(s.Scale(0.98)),
+		myui.Animate(trTactile),
+	)
+}
+
 // MailContextMenuState 描述邮件列表右键菜单的开关状态、窗口坐标、目标邮件快照与多选数量。
 type MailContextMenuState struct {
 	Open        bool
@@ -191,11 +235,20 @@ func clampContextMenuPos(x, y, winW, winH, menuW, menuH float32) (float32, float
 	return posX, posY
 }
 
-// renderMailContextMenuOverlay 渲染纯正 Arc UI 风格、带阻尼弹簧进出动画的邮件右键菜单浮层。
+// renderMailContextMenuOverlay 渲染邮件右键菜单浮层（支持简约与锤子 OS 轻拟物双风格）。
 func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], actions MailContextMenuActions) {
 	if state == nil {
 		return
 	}
+	smartisan := isSmartisanUI()
+	itemHoverBg := colNavHover
+	if smartisan {
+		itemHoverBg = uiRowHoverBg()
+	}
+	iconSecCol := uiTextSecondaryCol()
+	textPriCol := uiTextPrimaryCol()
+	textMutedCol := uiTextMutedCol()
+	accentCol := uiAccentCol()
 
 	winSize := myui.Current().Size()
 	isOpen := myui.NewMemo(func() bool {
@@ -357,11 +410,11 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 				}
 			})
 
-			// Arc UI 悬浮菜单面板（支持 Escape 立即关闭与阻尼弹簧进出动效）。
+			// 悬浮菜单面板（支持 Escape 立即关闭与阻尼弹簧进出动效）。
 			myui.Column().
 				Role(myui.RoleMenu).
 				Style(
-					styleMailContextMenuPanel,
+					mailContextMenuPanelAttr(smartisan),
 					s.Left(func() float32 { return menuPos.Get().X }),
 					s.Top(func() float32 { return menuPos.Get().Y }),
 				).
@@ -374,22 +427,37 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 							s.Padding(4, 9, 5, 9),
 							s.Align(s.Center),
 							s.Justify(s.SpaceBetween),
+							s.Gap(6),
 						).Children(func() {
-							myui.Text(func() string {
-								return "已选 " + strconv.Itoa(targetCount.Get()) + " 封邮件"
-							}).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(colTextSecondary))
+							if smartisan {
+								myui.Text("批量操作").Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(textMutedCol))
+								myui.Row().Style(
+									s.Height(19),
+									s.Padding(0, 7),
+									centerBoth,
+									smMiniTagAttr(true, smAccent, smAccentSoft, 5.5),
+								).Children(func() {
+									myui.Text(func() string {
+										return "已选 " + strconv.Itoa(targetCount.Get()) + " 封"
+									}).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(smAccent))
+								})
+							} else {
+								myui.Text(func() string {
+									return "已选 " + strconv.Itoa(targetCount.Get()) + " 封邮件"
+								}).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(colTextSecondary))
+							}
 						})
 						renderMailContextMenuDivider()
 					})
 
 					// 组 1：回复、回复全部、转发
-					renderMailContextMenuItem(icoReply, colTextSecondary, "回复", false, closeSubmenu, func() {
+					renderMailContextMenuItem(icoReply, iconSecCol, "回复", false, closeSubmenu, func() {
 						invoke(actions.OnReply)
 					})
-					renderMailContextMenuItem(icoReplyAll, colTextSecondary, "回复全部", false, closeSubmenu, func() {
+					renderMailContextMenuItem(icoReplyAll, iconSecCol, "回复全部", false, closeSubmenu, func() {
 						invoke(actions.OnReplyAll)
 					})
-					renderMailContextMenuItem(icoForward, colTextSecondary, "转发", false, closeSubmenu, func() {
+					renderMailContextMenuItem(icoForward, iconSecCol, "转发", false, closeSubmenu, func() {
 						invoke(actions.OnForward)
 					})
 
@@ -434,14 +502,14 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 							invoke(actions.OnToggleStar)
 						},
 					)
-					renderMailContextMenuItem(icoSparkles, colTextSecondary, "AI 智能摘要", false, closeSubmenu, func() {
+					renderMailContextMenuItem(icoSparkles, iconSecCol, "AI 智能摘要", false, closeSubmenu, func() {
 						invoke(actions.OnAISummary)
 					})
 
 					renderMailContextMenuDivider()
 
 					// 组 3：往来邮件、按发件人聚合、复制主题、复制发件人邮箱
-					renderMailContextMenuItem(icoLayers, colTextSecondary, "查看往来邮件", false, closeSubmenu, func() {
+					renderMailContextMenuItem(icoLayers, iconSecCol, "查看往来邮件", false, closeSubmenu, func() {
 						invoke(actions.OnContactHistory)
 					})
 					renderMailContextMenuDynamicItem(
@@ -458,10 +526,10 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 							invoke(actions.OnToggleAggregateSender)
 						},
 					)
-					renderMailContextMenuItem(icoCtxCopy, colTextSecondary, "复制邮件主题", false, closeSubmenu, func() {
+					renderMailContextMenuItem(icoCtxCopy, iconSecCol, "复制邮件主题", false, closeSubmenu, func() {
 						invoke(actions.OnCopySubject)
 					})
-					renderMailContextMenuItem(icoCtxAtSign, colTextSecondary, "复制发件人邮箱", false, closeSubmenu, func() {
+					renderMailContextMenuItem(icoCtxAtSign, iconSecCol, "复制发件人邮箱", false, closeSubmenu, func() {
 						invoke(actions.OnCopySender)
 					})
 
@@ -472,11 +540,11 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 						Role(myui.RoleMenuItem).
 						Label("移动").
 						Style(
-							styleMailContextMenuItem,
+							mailContextMenuItemAttr(smartisan, false),
 							s.Justify(s.SpaceBetween),
 							s.Background(func() s.Color {
 								if moveSubOpen.Get() {
-									return colNavHover
+									return itemHoverBg
 								}
 								return s.Transparent
 							}),
@@ -495,12 +563,12 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 									s.Width(13.5),
 									s.Height(13.5),
 									s.NoShrink(true),
-									s.TextColor(colTextSecondary),
+									s.TextColor(iconSecCol),
 								)
 								myui.Text("移动").Style(
 									s.FontSize(12.5),
 									s.FontWeight(s.Regular),
-									s.TextColor(colTextPrimary),
+									s.TextColor(textPriCol),
 									s.SingleLine(true),
 								)
 							})
@@ -508,22 +576,22 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 								s.Width(12.5),
 								s.Height(12.5),
 								s.NoShrink(true),
-								s.TextColor(colTextMuted),
+								s.TextColor(textMutedCol),
 							)
 						})
 
-					renderMailContextMenuItem(icoArchive, colTextSecondary, "归档", false, closeSubmenu, func() {
+					renderMailContextMenuItem(icoArchive, iconSecCol, "归档", false, closeSubmenu, func() {
 						invoke(actions.OnArchive)
 					})
 					myui.Row().
 						Role(myui.RoleMenuItem).
 						Label("标为不重要").
 						Style(
-							styleMailContextMenuItem,
+							mailContextMenuItemAttr(smartisan, false),
 							s.Justify(s.SpaceBetween),
 							s.Background(func() s.Color {
 								if unimportantSubOpen.Get() {
-									return colNavHover
+									return itemHoverBg
 								}
 								return s.Transparent
 							}),
@@ -542,12 +610,12 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 									s.Width(13.5),
 									s.Height(13.5),
 									s.NoShrink(true),
-									s.TextColor(colTextSecondary),
+									s.TextColor(iconSecCol),
 								)
 								myui.Text("标为不重要").Style(
 									s.FontSize(12.5),
 									s.FontWeight(s.Regular),
-									s.TextColor(colTextPrimary),
+									s.TextColor(textPriCol),
 									s.SingleLine(true),
 								)
 							})
@@ -555,7 +623,7 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 								s.Width(12.5),
 								s.Height(12.5),
 								s.NoShrink(true),
-								s.TextColor(colTextMuted),
+								s.TextColor(textMutedCol),
 							)
 						})
 					myui.Show(isInTrash, func() {
@@ -584,7 +652,7 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 				myui.Column().
 					Role(myui.RoleMenu).
 					Style(
-						styleMailContextMenuPanel,
+						mailContextMenuPanelAttr(smartisan),
 						s.Width(mailMoveSubmenuWidth),
 						s.Left(func() float32 { return moveSubmenuPos.Get().X }),
 						s.Top(func() float32 { return moveSubmenuPos.Get().Y }),
@@ -599,7 +667,7 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 								invoke(actions.OnAutoMoveSender)
 							},
 						)
-						renderMailContextMenuItem(icoSliders, colTextSecondary, "自动移动特定主题关键词的邮件", false, nil, func() {
+						renderMailContextMenuItem(icoSliders, iconSecCol, "自动移动特定主题关键词的邮件", false, nil, func() {
 							invoke(actions.OnAutoMoveSubject)
 						})
 
@@ -619,7 +687,7 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 										Role(myui.RoleMenuItem).
 										Label(folderSnap.Name).
 										Style(
-											styleMailContextMenuItem,
+											mailContextMenuItemAttr(smartisan, false),
 											s.Justify(s.SpaceBetween),
 										).
 										OnClick(func() {
@@ -635,16 +703,16 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 													s.Width(13.5),
 													s.Height(13.5),
 													s.NoShrink(true),
-													s.TextColor(colTextSecondary),
+													s.TextColor(iconSecCol),
 												)
 												myui.Text(folderSnap.Name).Style(
 													s.FontSize(12.5),
 													s.FontWeight(s.Regular),
 													s.TextColor(func() s.Color {
 														if inCur.Get() {
-															return colTextMuted
+															return textMutedCol
 														}
-														return colTextPrimary
+														return textPriCol
 													}),
 													s.SingleLine(true),
 												)
@@ -654,7 +722,7 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 													s.Width(12.5),
 													s.Height(12.5),
 													s.NoShrink(true),
-													s.TextColor(colTextMuted),
+													s.TextColor(textMutedCol),
 												)
 											})
 										})
@@ -664,7 +732,7 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 
 						renderMailContextMenuDivider()
 
-						renderMailContextMenuItem(icoFolderPlus, colAccentBlue, "新建文件夹", false, nil, func() {
+						renderMailContextMenuItem(icoFolderPlus, accentCol, "新建文件夹", false, nil, func() {
 							acctID := state.Peek().Msg.AccountID
 							closeMenu()
 							if actions.OnCreateFolder != nil {
@@ -679,16 +747,16 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 				myui.Column().
 					Role(myui.RoleMenu).
 					Style(
-						styleMailContextMenuPanel,
+						mailContextMenuPanelAttr(smartisan),
 						s.Width(mailContextSubmenuWidth),
 						s.Left(func() float32 { return submenuPos.Get().X }),
 						s.Top(func() float32 { return submenuPos.Get().Y }),
 					).
 					Children(func() {
-						renderMailContextMenuItem(icoTag, colTextSecondary, "推广邮件", false, nil, func() {
+						renderMailContextMenuItem(icoTag, iconSecCol, "推广邮件", false, nil, func() {
 							invoke(actions.OnMarkPromotion)
 						})
-						renderMailContextMenuItem(icoBug, colTextSecondary, "垃圾邮件", false, nil, func() {
+						renderMailContextMenuItem(icoBug, iconSecCol, "垃圾邮件", false, nil, func() {
 							invoke(actions.OnMarkSpam)
 						})
 					})
@@ -698,10 +766,10 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 }
 
 func renderMailContextMenuItem(icon *myui.SVG, iconColor s.Color, label string, danger bool, onHoverIn func(), onClick func()) {
-	itemStyle := styleMailContextMenuItem
-	textColor := colTextPrimary
+	smartisan := isSmartisanUI()
+	itemStyle := mailContextMenuItemAttr(smartisan, danger)
+	textColor := uiTextPrimaryCol()
 	if danger {
-		itemStyle = styleMailContextMenuDangerItem
 		textColor = colAccentRed
 	}
 	row := myui.Row().
@@ -739,14 +807,15 @@ func renderMailContextMenuDynamicItem(
 	onHoverIn func(),
 	onClick func(),
 ) {
-	colorAttr := s.TextColor(colTextSecondary)
+	smartisan := isSmartisanUI()
+	colorAttr := s.TextColor(uiTextSecondaryCol())
 	if iconColor != nil {
 		colorAttr = s.TextColor(iconColor)
 	}
 	row := myui.Row().
 		Role(myui.RoleMenuItem).
 		Label(label).
-		Style(styleMailContextMenuItem).
+		Style(mailContextMenuItemAttr(smartisan, false)).
 		OnClick(onClick)
 	if onHoverIn != nil {
 		row.OnHover(func(in bool) {
@@ -765,7 +834,7 @@ func renderMailContextMenuDynamicItem(
 		myui.Text(label).Style(
 			s.FontSize(12.5),
 			s.FontWeight(s.Regular),
-			s.TextColor(colTextPrimary),
+			s.TextColor(uiTextPrimaryCol()),
 			s.SingleLine(true),
 		)
 	})
@@ -778,7 +847,7 @@ func renderMailContextMenuDivider() {
 			s.Width(s.Fill),
 			s.Height(1),
 			s.Margin(4, 6),
-			s.Background(colBorderSubtle),
+			s.Background(uiBorderSubtleCol()),
 		)
 }
 
@@ -834,6 +903,8 @@ func renderAttachmentContextMenuOverlay(state *myui.Signal[AttachmentContextMenu
 	if state == nil {
 		return
 	}
+	smartisan := isSmartisanUI()
+	iconSecCol := uiTextSecondaryCol()
 
 	winSize := myui.Current().Size()
 	isOpen := myui.NewMemo(func() bool {
@@ -883,29 +954,29 @@ func renderAttachmentContextMenuOverlay(state *myui.Signal[AttachmentContextMenu
 				Role(myui.RoleMenu).
 				Label("附件操作菜单").
 				Style(
-					styleMailContextMenuPanel,
+					mailContextMenuPanelAttr(smartisan),
 					s.Width(attachContextMenuWidth),
 					s.Left(func() float32 { return menuPos.Get().X }),
 					s.Top(func() float32 { return menuPos.Get().Y }),
 				).
 				OverlayShortcut(0, myui.KeyEscape, closeMenu).
 				Children(func() {
-					renderMailContextMenuItem(icoExternalLink, colTextSecondary, "打开", false, nil, func() {
+					renderMailContextMenuItem(icoExternalLink, iconSecCol, "打开", false, nil, func() {
 						invoke(actions.OnOpen)
 					})
-					renderMailContextMenuItem(icoFolderOpen, colTextSecondary, "打开所在目录", false, nil, func() {
+					renderMailContextMenuItem(icoFolderOpen, iconSecCol, "打开所在目录", false, nil, func() {
 						invoke(actions.OnRevealInFolder)
 					})
-					renderMailContextMenuItem(icoCopy, colTextSecondary, "复制", false, nil, func() {
+					renderMailContextMenuItem(icoCopy, iconSecCol, "复制", false, nil, func() {
 						invoke(actions.OnCopy)
 					})
 
 					renderMailContextMenuDivider()
 
-					renderMailContextMenuItem(icoDownload, colTextSecondary, "保存…", false, nil, func() {
+					renderMailContextMenuItem(icoDownload, iconSecCol, "保存…", false, nil, func() {
 						invoke(actions.OnSaveAs)
 					})
-					renderMailContextMenuItem(icoFolder, colTextSecondary, "保存至「下载」", false, nil, func() {
+					renderMailContextMenuItem(icoFolder, iconSecCol, "保存至「下载」", false, nil, func() {
 						invoke(actions.OnSaveToDownloads)
 					})
 				})

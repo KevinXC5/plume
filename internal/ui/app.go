@@ -253,8 +253,12 @@ func (mw *managedAutoHeightWebView) createWebViewOnMain() (*mygo.WebView, error)
 	}
 	// 每次新建均使用独立无盘内存会话（EphemeralSession）与 Untrusted 沙箱：
 	// 杜绝 WebKit 磁盘缓存膨胀、隔离第三方邮件内容并确保 Destroy 时整进程内存被彻底回收。
+	bgExpr := "light-dark(#FFFFFF, #1A1B1E)"
+	if mw.model != nil && mw.model.IsSmartisanPeek() {
+		bgExpr = "light-dark(#FFFFFF, #25262A)"
+	}
 	wv, err := mw.win.NewWebView(mygo.WebViewOptions{
-		BackgroundColor:   "light-dark(#FFFFFF, #1A1B1E)",
+		BackgroundColor:   bgExpr,
 		Transparent:       false,
 		ScrollToContainer: true,
 		Page: mygo.PageOptions{
@@ -396,6 +400,9 @@ func (mw *managedAutoHeightWebView) LoadHTML(rawHTML string, dark bool) {
 			return
 		}
 		wrapped := mail.WrapEmailHTMLWithOptions(rawHTML, dark, seq, blockRemote)
+		if dark && mw.model != nil && mw.model.IsSmartisanPeek() {
+			wrapped = strings.ReplaceAll(wrapped, "#1A1B1E", "#25262A")
+		}
 		mw.loadWrappedHTML(seq, wrapped)
 	}()
 }
@@ -421,6 +428,9 @@ func (mw *managedAutoHeightWebView) LoadMessageHTML(msg mail.Message, dark bool)
 			return
 		}
 		wrapped := mail.WrapEmailHTMLWithOptions(rawHTML, dark, seq, blockRemote)
+		if dark && mw.model != nil && mw.model.IsSmartisanPeek() {
+			wrapped = strings.ReplaceAll(wrapped, "#1A1B1E", "#25262A")
+		}
 		mw.loadWrappedHTML(seq, wrapped)
 	}()
 }

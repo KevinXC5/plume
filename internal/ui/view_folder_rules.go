@@ -128,14 +128,31 @@ func renderSidebarContextMenuOverlay(m *MailModel) {
 				}
 			})
 
-			myui.Column().
-				Role(myui.RoleMenu).
-				Style(
-					styleMailContextMenuPanel,
+			smartisan := isSmartisanUI()
+			menuPanelSt := s.Of(
+				styleMailContextMenuPanel,
+				s.Width(sidebarContextMenuWidth),
+				s.Left(func() float32 { return menuPos.Get().X }),
+				s.Top(func() float32 { return menuPos.Get().Y }),
+			)
+			if smartisan {
+				menuPanelSt = s.Of(
+					s.Position(s.Absolute),
 					s.Width(sidebarContextMenuWidth),
+					s.Padding(6),
+					smPopoverPanelAttr(true, 11),
+					s.Gap(1),
 					s.Left(func() float32 { return menuPos.Get().X }),
 					s.Top(func() float32 { return menuPos.Get().Y }),
-				).
+					s.Enter(s.Opacity(0), s.Scale(0.94), s.Y(-6)),
+					s.Exit(s.Opacity(0), s.Scale(0.96), s.Y(-3)),
+					myui.Animate(trPopup),
+				)
+			}
+
+			myui.Column().
+				Role(myui.RoleMenu).
+				Style(menuPanelSt).
 				OverlayShortcut(0, myui.KeyEscape, closeMenu).
 				Children(func() {
 					myui.Show(isAccountMenu, func() {
@@ -204,24 +221,34 @@ func renderFolderDialog(m *MailModel) {
 	hasErr := myui.NewMemo(func() bool { return strings.TrimSpace(m.folderDialogErr.Get()) != "" })
 
 	myui.DialogBase(m.folderDialogOpen, func(backdrop, panel myui.Element) {
+		smartisan := isSmartisanUI()
 		backdrop.Style(
 			s.Padding(24),
 			s.Background(s.RGBA(0, 0, 0, 0.42)),
 			centerBoth,
 		)
-		panel.Style(
-			s.Width(408),
-			s.Background(colCardBg),
-			s.Radius(14),
-			s.BorderWidth(1),
-			s.BorderColor(colBorder),
-			s.Shadow(
-				s.BoxShadow{X: 0, Y: 18, Blur: 48, Color: colPopShadow},
-				s.BoxShadow{X: 0, Y: 2, Blur: 8, Color: colSecBtnShadow},
-			),
-			s.Padding(20, 22),
-			s.Gap(14),
-		)
+		if smartisan {
+			panel.Style(
+				s.Width(408),
+				smModalPanelAttr(true, 13),
+				s.Padding(20, 22),
+				s.Gap(14),
+			)
+		} else {
+			panel.Style(
+				s.Width(408),
+				s.Background(colCardBg),
+				s.Radius(14),
+				s.BorderWidth(1),
+				s.BorderColor(colBorder),
+				s.Shadow(
+					s.BoxShadow{X: 0, Y: 18, Blur: 48, Color: colPopShadow},
+					s.BoxShadow{X: 0, Y: 2, Blur: 8, Color: colSecBtnShadow},
+				),
+				s.Padding(20, 22),
+				s.Gap(14),
+			)
+		}
 		myui.Column().Style(s.Width(s.Fill), s.Gap(14)).Children(func() {
 						// 顶部标题与关闭按钮
 						myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
@@ -235,10 +262,10 @@ func renderFolderDialog(m *MailModel) {
 									default:
 										return "新建文件夹"
 									}
-								}).Style(s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
+								}).Style(s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(uiTextPrimaryCol()))
 								myui.Text(func() string {
 									return m.AccountLabelByID(m.folderDialogAcctID.Get())
-								}).Style(s.FontSize(12), s.TextColor(colTextMuted))
+								}).Style(s.FontSize(12), s.TextColor(uiTextMutedCol()))
 							})
 							renderDialogCloseBtn(func() { m.CloseFolderDialog() })
 						})
@@ -246,34 +273,46 @@ func renderFolderDialog(m *MailModel) {
 						// 新建 / 重命名输入框
 						myui.Show(notDelete, func() {
 							myui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-								myui.Text("文件夹名称").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
-								myui.TextInputBase(m.folderDialogName).
+								myui.Text("文件夹名称").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(uiTextSecondaryCol()))
+								nameInput := myui.TextInputBase(m.folderDialogName).
 									Placeholder("输入文件夹名称").
-									OnSubmit(func() { m.SubmitFolderDialog() }).
-									Style(
+									OnSubmit(func() { m.SubmitFolderDialog() })
+								if smartisan {
+									nameInput.Style(
+										s.Width(s.Fill), s.Height(36), s.Padding(0, 11),
+										smInputAttr(true, 8),
+										s.FontSize(13), s.TextColor(smText),
+									)
+								} else {
+									nameInput.Style(
 										s.Width(s.Fill), s.Height(36), s.Padding(0, 11), s.Radius(8),
 										s.Background(colMetaCardBg), s.BorderWidth(1), s.BorderColor(colBorder),
 										s.FontSize(13), s.TextColor(colTextPrimary),
 									)
-								myui.Text("更改将同步到邮箱服务端").Style(s.FontSize(11.5), s.TextColor(colTextMuted))
+								}
+								myui.Text("更改将同步到邮箱服务端").Style(s.FontSize(11.5), s.TextColor(uiTextMutedCol()))
 							})
 						})
 
 						// 删除确认文案
 						myui.Show(isDelete, func() {
+							delCardBdr := colBorderSubtle
+							if smartisan {
+								delCardBdr = colArcErrorBorder
+							}
 							myui.Column().Style(
 								s.Width(s.Fill),
 								s.Padding(12, 14),
 								s.Radius(10),
 								s.Background(colDangerSoft),
 								s.BorderWidth(1),
-								s.BorderColor(colBorderSubtle),
+								s.BorderColor(delCardBdr),
 								s.Gap(4),
 							).Children(func() {
 								myui.Text(func() string {
 									return "确定删除文件夹「" + m.folderDialogOldName.Get() + "」吗？"
 								}).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colAccentRed))
-								myui.Text("该操作会同步删除云端目录及其中邮件，且无法撤销。").Style(s.FontSize(12), s.TextColor(colTextSecondary))
+								myui.Text("该操作会同步删除云端目录及其中邮件，且无法撤销。").Style(s.FontSize(12), s.TextColor(uiTextSecondaryCol()))
 							})
 						})
 
@@ -284,39 +323,71 @@ func renderFolderDialog(m *MailModel) {
 
 						// 底部操作栏
 						myui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Align(s.Center), s.Gap(8)).Children(func() {
-							myui.Row().Style(
-								s.Height(32), s.Padding(0, 14), s.Radius(999), centerBoth,
-								s.Cursor(s.CursorPointer),
-								s.Background(colSecBtnBg),
-								s.BorderWidth(1), s.BorderColor(colBorder),
-								s.Hover(s.Background(colNavHover)),
-								s.Pressed(s.Scale(0.97)),
-								myui.Animate(trTactile),
-							).OnClick(func() {
+							var cancelBtnSt s.Attr
+							if smartisan {
+								cancelBtnSt = s.Of(
+									secondaryBtnAttr(),
+									s.Height(32), s.Padding(0, 14), centerBoth,
+								)
+							} else {
+								cancelBtnSt = s.Of(
+									s.Height(32), s.Padding(0, 14), s.Radius(999), centerBoth,
+									s.Cursor(s.CursorPointer),
+									s.Background(colSecBtnBg),
+									s.BorderWidth(1), s.BorderColor(colBorder),
+									s.Hover(s.Background(colNavHover)),
+									s.Pressed(s.Scale(0.97)),
+									myui.Animate(trTactile),
+								)
+							}
+							myui.Row().Style(cancelBtnSt).OnClick(func() {
 								m.CloseFolderDialog()
 							}).Children(func() {
-								myui.Text("取消").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+								myui.Text("取消").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(uiTextPrimaryCol()))
 							})
 
-							myui.Row().Style(
-								s.Height(32), s.Padding(0, 16), s.Radius(999), centerBoth,
-								s.Cursor(s.CursorPointer),
-								s.Background(func() s.Color {
-									if isDelete.Get() {
-										return colAccentRed
-									}
-									return colArcPrimaryBg
-								}),
-								s.Opacity(func() float32 {
-									if m.folderDialogBusy.Get() {
-										return 0.65
-									}
-									return 1
-								}),
-								s.Hover(s.Y(-0.5)),
-								s.Pressed(s.Scale(0.97)),
-								myui.Animate(trTactile),
-							).OnClick(func() {
+							var confirmBtnSt s.Attr
+							if smartisan {
+								accentBtn := smPrimaryButtonAttr(true, "accent", 8, true)
+								dangerBtn := smPrimaryButtonAttr(true, "danger", 8, true)
+								confirmBtnSt = s.Of(
+									s.Height(32), s.Padding(0, 16), centerBoth,
+									s.Cursor(s.CursorPointer),
+									s.Dynamic(func() s.Attr {
+										if isDelete.Get() {
+											return dangerBtn
+										}
+										return accentBtn
+									}),
+									s.Opacity(func() float32 {
+										if m.folderDialogBusy.Get() {
+											return 0.65
+										}
+										return 1
+									}),
+								)
+							} else {
+								confirmBtnSt = s.Of(
+									s.Height(32), s.Padding(0, 16), s.Radius(999), centerBoth,
+									s.Cursor(s.CursorPointer),
+									s.Background(func() s.Color {
+										if isDelete.Get() {
+											return colAccentRed
+										}
+										return colArcPrimaryBg
+									}),
+									s.Opacity(func() float32 {
+										if m.folderDialogBusy.Get() {
+											return 0.65
+										}
+										return 1
+									}),
+									s.Hover(s.Y(-0.5)),
+									s.Pressed(s.Scale(0.97)),
+									myui.Animate(trTactile),
+								)
+							}
+							myui.Row().Style(confirmBtnSt).OnClick(func() {
 								m.SubmitFolderDialog()
 							}).Children(func() {
 								myui.Text(func() string {
@@ -342,7 +413,7 @@ func renderFolderDialog(m *MailModel) {
 									s.FontSize(12.5),
 									s.FontWeight(s.Semibold),
 									s.TextColor(func() s.Color {
-										if isDelete.Get() {
+										if smartisan || isDelete.Get() {
 											return s.Hex("#FFFFFF")
 										}
 										return colArcPrimaryFg
@@ -375,32 +446,42 @@ func renderAutoRuleDialog(m *MailModel) {
 	noTargetFolders := myui.NewMemo(func() bool { return len(targetFolders.Get()) == 0 })
 
 	myui.DialogBase(m.ruleDialogOpen, func(backdrop, panel myui.Element) {
+		smartisan := isSmartisanUI()
 		backdrop.Style(
 			s.Padding(24),
 			s.Background(s.RGBA(0, 0, 0, 0.42)),
 			centerBoth,
 		)
-		panel.Style(
-			s.Width(476),
-			s.Background(colCardBg),
-			s.Radius(14),
-			s.BorderWidth(1),
-			s.BorderColor(colBorder),
-			s.Shadow(
-				s.BoxShadow{X: 0, Y: 18, Blur: 48, Color: colPopShadow},
-				s.BoxShadow{X: 0, Y: 2, Blur: 8, Color: colSecBtnShadow},
-			),
-			s.Padding(20, 22),
-			s.Gap(14),
-		)
+		if smartisan {
+			panel.Style(
+				s.Width(476),
+				smModalPanelAttr(true, 13),
+				s.Padding(20, 22),
+				s.Gap(14),
+			)
+		} else {
+			panel.Style(
+				s.Width(476),
+				s.Background(colCardBg),
+				s.Radius(14),
+				s.BorderWidth(1),
+				s.BorderColor(colBorder),
+				s.Shadow(
+					s.BoxShadow{X: 0, Y: 18, Blur: 48, Color: colPopShadow},
+					s.BoxShadow{X: 0, Y: 2, Blur: 8, Color: colSecBtnShadow},
+				),
+				s.Padding(20, 22),
+				s.Gap(14),
+			)
+		}
 		myui.Column().Style(s.Width(s.Fill), s.Gap(14)).Children(func() {
 						// 标题栏
 						myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 							myui.Column().Style(s.Gap(2)).Children(func() {
-								myui.Text("自动移动邮件规则").Style(s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
+								myui.Text("自动移动邮件规则").Style(s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(uiTextPrimaryCol()))
 								myui.Text(func() string {
 									return m.AccountLabelByID(m.ruleDialogAcctID.Get())
-								}).Style(s.FontSize(12), s.TextColor(colTextMuted))
+								}).Style(s.FontSize(12), s.TextColor(uiTextMutedCol()))
 							})
 							renderDialogCloseBtn(func() { m.CloseRuleDialog() })
 						})
@@ -419,38 +500,66 @@ func renderAutoRuleDialog(m *MailModel) {
 								}
 								return out
 							}, slices.Equal)
+							smChipSel := smPressedAttr(true, 7.5, smBorderStrong, true)
+							smChipIdle := smButtonAttr(true, 7.5, true)
 							myui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
 								myui.For(acctItems, func(it sidebarAccountItem) string { return it.id }, func(it sidebarAccountItem) {
 									aid := it.id
 									active := myui.NewMemo(func() bool { return m.ruleDialogAcctID.Get() == aid })
-									myui.Row().Style(
-										s.Height(28), s.Padding(0, 10), s.Radius(999), s.Align(s.Center), s.Gap(6),
-										s.Cursor(s.CursorPointer),
-										s.Background(func() s.Color {
-											if active.Get() {
-												return colArcPrimaryBg
-											}
-											return colSubtleBg
-										}),
-										s.BorderWidth(1),
-										s.BorderColor(func() s.Color {
-											if active.Get() {
-												return colArcPrimaryBorder
-											}
-											return colBorder
-										}),
-										myui.Animate(trTactile),
-									).OnClick(func() {
+									var chipSt s.Attr
+									if smartisan {
+										chipSt = s.Of(
+											s.Height(28), s.Padding(0, 10), s.Align(s.Center), s.Gap(6),
+											s.Cursor(s.CursorPointer),
+											s.Dynamic(func() s.Attr {
+												if active.Get() {
+													return smChipSel
+												}
+												return smChipIdle
+											}),
+										)
+									} else {
+										chipSt = s.Of(
+											s.Height(28), s.Padding(0, 10), s.Radius(999), s.Align(s.Center), s.Gap(6),
+											s.Cursor(s.CursorPointer),
+											s.Background(func() s.Color {
+												if active.Get() {
+													return colArcPrimaryBg
+												}
+												return colSubtleBg
+											}),
+											s.BorderWidth(1),
+											s.BorderColor(func() s.Color {
+												if active.Get() {
+													return colArcPrimaryBorder
+												}
+												return colBorder
+											}),
+											myui.Animate(trTactile),
+										)
+									}
+									myui.Row().Style(chipSt).OnClick(func() {
 										m.ruleDialogAcctID.Set(aid)
 										m.ruleDialogTargetID.Set(m.suggestTargetFolderID(aid, "", ""))
 									}).Children(func() {
 										renderProviderBadge(it.provider, 13)
 										myui.Text(it.title).Style(
 											s.FontSize(12),
-											s.FontWeight(s.Medium),
+											s.FontWeight(func() s.Weight {
+												if smartisan && active.Get() {
+													return s.Semibold
+												}
+												return s.Medium
+											}),
 											s.TextColor(func() s.Color {
 												if active.Get() {
+													if smartisan {
+														return smAccent
+													}
 													return colArcPrimaryFg
+												}
+												if smartisan {
+													return smText
 												}
 												return colTextPrimary
 											}),
@@ -462,28 +571,50 @@ func renderAutoRuleDialog(m *MailModel) {
 
 						// 匹配维度切换（按发件人 / 按主题关键词）
 						myui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-							myui.Row().Style(
-								s.Padding(3), s.Radius(10), s.Background(colSubtleBg),
-								s.BorderWidth(1), s.BorderColor(colBorderSubtle), s.Gap(4),
-							).Children(func() {
+							var trackSt s.Attr
+							if smartisan {
+								trackSt = s.Of(s.Padding(3), smWellAttr(true, 8.5), s.Gap(4))
+							} else {
+								trackSt = s.Of(
+									s.Padding(3), s.Radius(10), s.Background(colSubtleBg),
+									s.BorderWidth(1), s.BorderColor(colBorderSubtle), s.Gap(4),
+								)
+							}
+							smSegActive := smButtonAttr(true, 6.5, false)
+							smSegIdle := s.Of(s.Radius(6.5), s.Background(s.Transparent), s.BorderWidth(1), s.BorderColor(s.Transparent))
+							myui.Row().Style(trackSt).Children(func() {
 								renderRuleTypeTab := func(rt mail.AutoMoveRuleType, label string) {
 									active := myui.NewMemo(func() bool { return m.ruleDialogMatchType.Get() == rt })
-									myui.Row().Style(
-										s.Grow(1), s.Height(28), s.Radius(7), centerBoth, s.Cursor(s.CursorPointer),
-										s.Background(func() s.Color {
-											if active.Get() {
-												return colCardBg
-											}
-											return s.Transparent
-										}),
-										s.Shadow(func() s.BoxShadow {
-											if active.Get() {
-												return s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}
-											}
-											return s.BoxShadow{}
-										}),
-										myui.Animate(trTactile),
-									).OnClick(func() {
+									var tabSt s.Attr
+									if smartisan {
+										tabSt = s.Of(
+											s.Grow(1), s.Height(28), centerBoth, s.Cursor(s.CursorPointer),
+											s.Dynamic(func() s.Attr {
+												if active.Get() {
+													return smSegActive
+												}
+												return smSegIdle
+											}),
+										)
+									} else {
+										tabSt = s.Of(
+											s.Grow(1), s.Height(28), s.Radius(7), centerBoth, s.Cursor(s.CursorPointer),
+											s.Background(func() s.Color {
+												if active.Get() {
+													return colCardBg
+												}
+												return s.Transparent
+											}),
+											s.Shadow(func() s.BoxShadow {
+												if active.Get() {
+													return s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}
+												}
+												return s.BoxShadow{}
+											}),
+											myui.Animate(trTactile),
+										)
+									}
+									myui.Row().Style(tabSt).OnClick(func() {
 										m.ruleDialogMatchType.Set(rt)
 									}).Children(func() {
 										myui.Text(label).Style(
@@ -496,7 +627,13 @@ func renderAutoRuleDialog(m *MailModel) {
 											}),
 											s.TextColor(func() s.Color {
 												if active.Get() {
+													if smartisan {
+														return smText
+													}
 													return colTextPrimary
+												}
+												if smartisan {
+													return smTextSec
 												}
 												return colTextSecondary
 											}),
@@ -512,33 +649,51 @@ func renderAutoRuleDialog(m *MailModel) {
 									return "主题包含关键词"
 								}
 								return "发件人邮箱"
-							}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
+							}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(uiTextSecondaryCol()))
 
-							myui.TextInputBase(m.ruleDialogValue).
+							valInput := myui.TextInputBase(m.ruleDialogValue).
 								Placeholder(func() string {
 									if m.ruleDialogMatchType.Get() == mail.RuleMatchSubject {
 										return "输入主题关键词"
 									}
 									return "输入发件人邮箱地址"
 								}).
-								OnSubmit(func() { m.SubmitRuleDialog() }).
-								Style(
+								OnSubmit(func() { m.SubmitRuleDialog() })
+							if smartisan {
+								valInput.Style(
+									s.Width(s.Fill), s.Height(36), s.Padding(0, 11),
+									smInputAttr(true, 8),
+									s.FontSize(13), s.TextColor(smText),
+								)
+							} else {
+								valInput.Style(
 									s.Width(s.Fill), s.Height(36), s.Padding(0, 11), s.Radius(8),
 									s.Background(colMetaCardBg), s.BorderWidth(1), s.BorderColor(colBorder),
 									s.FontSize(13), s.TextColor(colTextPrimary),
 								)
+							}
 						})
 
 						// 目标文件夹选择（内置快捷新建文件夹按钮）
 						myui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 							myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-								myui.Text("移动至文件夹").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colTextSecondary))
-								myui.Row().Style(
-									s.Height(24), s.Padding(0, 8), s.Radius(6), s.Align(s.Center), s.Gap(4),
-									s.Cursor(s.CursorPointer),
-									s.Hover(s.Background(colNavHover)),
-									myui.Animate(trTactile),
-								).OnClick(func() {
+								myui.Text("移动至文件夹").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(uiTextSecondaryCol()))
+								var newFolderBtnSt s.Attr
+								if smartisan {
+									newFolderBtnSt = s.Of(
+										s.Height(25), s.Padding(0, 9), s.Align(s.Center), s.Gap(4),
+										s.Cursor(s.CursorPointer),
+										smButtonAttr(true, 6.5, true),
+									)
+								} else {
+									newFolderBtnSt = s.Of(
+										s.Height(24), s.Padding(0, 8), s.Radius(6), s.Align(s.Center), s.Gap(4),
+										s.Cursor(s.CursorPointer),
+										s.Hover(s.Background(colNavHover)),
+										myui.Animate(trTactile),
+									)
+								}
+								myui.Row().Style(newFolderBtnSt).OnClick(func() {
 									acctID := m.ruleDialogAcctID.Peek()
 									m.OpenCreateFolderDialog(acctID, func(created mail.Folder) {
 										if created.ID != "" {
@@ -546,24 +701,35 @@ func renderAutoRuleDialog(m *MailModel) {
 										}
 									})
 								}).Children(func() {
-									myui.Icon(icoFolderPlus).Style(s.Width(12.5), s.Height(12.5), s.TextColor(colAccentBlue))
-									myui.Text("新建文件夹").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(colAccentBlue))
+									myui.Icon(icoFolderPlus).Style(s.Width(12.5), s.Height(12.5), s.TextColor(uiAccentCol()))
+									myui.Text("新建文件夹").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(uiAccentCol()))
 								})
 							})
 
-							myui.Box().Style(
-								s.Width(s.Fill),
-								s.Height(156),
-								s.Radius(10),
-								s.Background(colMetaCardBg),
-								s.BorderWidth(1),
-								s.BorderColor(colBorder),
-								s.Overflow(s.Clip),
-							).Children(func() {
+							var listBoxSt s.Attr
+							if smartisan {
+								listBoxSt = s.Of(
+									s.Width(s.Fill),
+									s.Height(156),
+									smInputAttr(true, 9),
+									s.Overflow(s.Clip),
+								)
+							} else {
+								listBoxSt = s.Of(
+									s.Width(s.Fill),
+									s.Height(156),
+									s.Radius(10),
+									s.Background(colMetaCardBg),
+									s.BorderWidth(1),
+									s.BorderColor(colBorder),
+									s.Overflow(s.Clip),
+								)
+							}
+							myui.Box().Style(listBoxSt).Children(func() {
 								myui.Show(noTargetFolders, func() {
 									myui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), centerBoth, s.Gap(4)).Children(func() {
-										myui.Text("暂无可用目标文件夹").Style(s.FontSize(12.5), s.TextColor(colTextMuted))
-										myui.Text("点击右上角新建文件夹").Style(s.FontSize(11.5), s.TextColor(colTextMuted))
+										myui.Text("暂无可用目标文件夹").Style(s.FontSize(12.5), s.TextColor(uiTextMutedCol()))
+										myui.Text("点击右上角新建文件夹").Style(s.FontSize(11.5), s.TextColor(uiTextMutedCol()))
 									})
 								})
 								myui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(5)).Children(func() {
@@ -571,23 +737,52 @@ func renderAutoRuleDialog(m *MailModel) {
 										myui.For(targetFolders, func(f sidebarFolderItem) string { return f.accountID + ":" + f.id }, func(f sidebarFolderItem) {
 											fid := f.id
 											selected := myui.NewMemo(func() bool { return m.ruleDialogTargetID.Get() == fid })
-											myui.Row().Style(
-												s.Width(s.Fill),
-												s.Height(30),
-												s.Padding(0, 9),
-												s.Radius(7),
-												s.Align(s.Center),
-												s.Justify(s.SpaceBetween),
-												s.Cursor(s.CursorPointer),
-												s.Background(func() s.Color {
-													if selected.Get() {
-														return colNavSelected
-													}
-													return s.Transparent
-												}),
-												s.Hover(s.Background(colNavHover)),
-												myui.Animate(trTactile),
-											).OnClick(func() {
+											var rowSt s.Attr
+											if smartisan {
+												rowSt = s.Of(
+													s.Width(s.Fill),
+													s.Height(30),
+													s.Padding(0, 9),
+													s.Radius(6.5),
+													s.Align(s.Center),
+													s.Justify(s.SpaceBetween),
+													s.Cursor(s.CursorPointer),
+													s.Background(func() s.Color {
+														if selected.Get() {
+															return smCardSelected
+														}
+														return s.Transparent
+													}),
+													s.BorderWidth(1),
+													s.BorderColor(func() s.Color {
+														if selected.Get() {
+															return smBorderStrong
+														}
+														return s.Transparent
+													}),
+													s.Hover(s.Background(smCardHover)),
+													myui.Animate(trTactile),
+												)
+											} else {
+												rowSt = s.Of(
+													s.Width(s.Fill),
+													s.Height(30),
+													s.Padding(0, 9),
+													s.Radius(7),
+													s.Align(s.Center),
+													s.Justify(s.SpaceBetween),
+													s.Cursor(s.CursorPointer),
+													s.Background(func() s.Color {
+														if selected.Get() {
+															return colNavSelected
+														}
+														return s.Transparent
+													}),
+													s.Hover(s.Background(colNavHover)),
+													myui.Animate(trTactile),
+												)
+											}
+											myui.Row().Style(rowSt).OnClick(func() {
 												m.ruleDialogTargetID.Set(fid)
 											}).Children(func() {
 												myui.Row().Style(s.Align(s.Center), s.Gap(8), s.MinWidth(0), s.Grow(1)).Children(func() {
@@ -595,7 +790,13 @@ func renderAutoRuleDialog(m *MailModel) {
 														s.Width(13.5), s.Height(13.5), s.NoShrink(true),
 														s.TextColor(func() s.Color {
 															if selected.Get() {
+																if smartisan {
+																	return smAccent
+																}
 																return colTextPrimary
+															}
+															if smartisan {
+																return smTextMuted
 															}
 															return colTextMuted
 														}),
@@ -608,12 +809,20 @@ func renderAutoRuleDialog(m *MailModel) {
 															}
 															return s.Regular
 														}),
-														s.TextColor(colTextPrimary),
+														s.TextColor(func() s.Color {
+															if smartisan {
+																if selected.Get() {
+																	return smAccent
+																}
+																return smText
+															}
+															return colTextPrimary
+														}),
 														s.SingleLine(true),
 													)
 												})
 												myui.Show(selected, func() {
-													myui.Icon(icoCheck).Style(s.Width(13.5), s.Height(13.5), s.NoShrink(true), s.TextColor(colAccentBlue))
+													myui.Icon(icoCheck).Style(s.Width(13.5), s.Height(13.5), s.NoShrink(true), s.TextColor(uiAccentCol()))
 												})
 											})
 										})
@@ -623,14 +832,24 @@ func renderAutoRuleDialog(m *MailModel) {
 						})
 
 						// 同时清理收件箱历史存量开关
-						myui.Row().Style(
-							s.Width(s.Fill), s.Padding(10, 12), s.Radius(10),
-							s.Background(colMetaCardBg), s.BorderWidth(1), s.BorderColor(colBorderSubtle),
-							s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12),
-						).Children(func() {
+						var applyRowSt s.Attr
+						if smartisan {
+							applyRowSt = s.Of(
+								s.Width(s.Fill), s.Padding(10, 12),
+								smWellAttr(true, 9.5),
+								s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12),
+							)
+						} else {
+							applyRowSt = s.Of(
+								s.Width(s.Fill), s.Padding(10, 12), s.Radius(10),
+								s.Background(colMetaCardBg), s.BorderWidth(1), s.BorderColor(colBorderSubtle),
+								s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12),
+							)
+						}
+						myui.Row().Style(applyRowSt).Children(func() {
 							myui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
-								myui.Text("立即移动收件箱已有邮件").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
-								myui.Text("通过云端检索批量移入目标文件夹并同步服务端").Style(s.FontSize(11.5), s.TextColor(colTextMuted))
+								myui.Text("立即移动收件箱已有邮件").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(uiTextPrimaryCol()))
+								myui.Text("通过云端检索批量移入目标文件夹并同步服务端").Style(s.FontSize(11.5), s.TextColor(uiTextMutedCol()))
 							})
 							renderArcSwitch(m.ruleDialogApplyNow, func(v bool) {
 								m.ruleDialogApplyNow.Set(v)
@@ -643,34 +862,56 @@ func renderAutoRuleDialog(m *MailModel) {
 
 						// 底部按钮
 						myui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Align(s.Center), s.Gap(8)).Children(func() {
-							myui.Row().Style(
-								s.Height(32), s.Padding(0, 14), s.Radius(999), centerBoth,
-								s.Cursor(s.CursorPointer),
-								s.Background(colSecBtnBg),
-								s.BorderWidth(1), s.BorderColor(colBorder),
-								s.Hover(s.Background(colNavHover)),
-								s.Pressed(s.Scale(0.97)),
-								myui.Animate(trTactile),
-							).OnClick(func() {
+							var cancelSt s.Attr
+							if smartisan {
+								cancelSt = s.Of(secondaryBtnAttr(), s.Height(32), s.Padding(0, 14), centerBoth)
+							} else {
+								cancelSt = s.Of(
+									s.Height(32), s.Padding(0, 14), s.Radius(999), centerBoth,
+									s.Cursor(s.CursorPointer),
+									s.Background(colSecBtnBg),
+									s.BorderWidth(1), s.BorderColor(colBorder),
+									s.Hover(s.Background(colNavHover)),
+									s.Pressed(s.Scale(0.97)),
+									myui.Animate(trTactile),
+								)
+							}
+							myui.Row().Style(cancelSt).OnClick(func() {
 								m.CloseRuleDialog()
 							}).Children(func() {
-								myui.Text("取消").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+								myui.Text("取消").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(uiTextPrimaryCol()))
 							})
 
-							myui.Row().Style(
-								s.Height(32), s.Padding(0, 16), s.Radius(999), centerBoth,
-								s.Cursor(s.CursorPointer),
-								s.Background(colArcPrimaryBg),
-								s.Opacity(func() float32 {
-									if m.ruleDialogBusy.Get() {
-										return 0.65
-									}
-									return 1
-								}),
-								s.Hover(s.Background(colArcPrimaryHover)),
-								s.Pressed(s.Scale(0.97)),
-								myui.Animate(trTactile),
-							).OnClick(func() {
+							var saveSt s.Attr
+							if smartisan {
+								saveSt = s.Of(
+									s.Height(32), s.Padding(0, 16), centerBoth,
+									s.Cursor(s.CursorPointer),
+									smPrimaryButtonAttr(true, "accent", 8, true),
+									s.Opacity(func() float32 {
+										if m.ruleDialogBusy.Get() {
+											return 0.65
+										}
+										return 1
+									}),
+								)
+							} else {
+								saveSt = s.Of(
+									s.Height(32), s.Padding(0, 16), s.Radius(999), centerBoth,
+									s.Cursor(s.CursorPointer),
+									s.Background(colArcPrimaryBg),
+									s.Opacity(func() float32 {
+										if m.ruleDialogBusy.Get() {
+											return 0.65
+										}
+										return 1
+									}),
+									s.Hover(s.Background(colArcPrimaryHover)),
+									s.Pressed(s.Scale(0.97)),
+									myui.Animate(trTactile),
+								)
+							}
+							myui.Row().Style(saveSt).OnClick(func() {
 								m.SubmitRuleDialog()
 							}).Children(func() {
 								myui.Text(func() string {
@@ -681,7 +922,7 @@ func renderAutoRuleDialog(m *MailModel) {
 										return "保存并移动"
 									}
 									return "保存规则"
-								}).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(colArcPrimaryFg))
+								}).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(primaryBtnTextColor(smartisan)))
 							})
 						})
 		})
@@ -720,56 +961,97 @@ func renderSettingsRulesTab(m *MailModel) {
 		return out
 	}, slices.Equal)
 
+	smartisan := isSmartisanUI()
+	smFilterSel := smPressedAttr(true, 7.5, smBorderStrong, true)
+	smFilterIdle := smButtonAttr(true, 7.5, true)
+
 	myui.Column().Style(s.Width(s.Fill), s.Padding(22, 24), s.Gap(16)).Children(func() {
 		// 顶部说明与新建按钮
 		myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
 			myui.Column().Style(s.Gap(3), s.Grow(1), s.MinWidth(0)).Children(func() {
-				myui.Text("收件箱自动分类规则").Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary))
-				myui.Text("新邮件到达时自动在云端移至指定文件夹，所有设备同步生效").Style(s.FontSize(12), s.TextColor(colTextMuted))
+				myui.Text("收件箱自动分类规则").Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(uiTextPrimaryCol()))
+				myui.Text("新邮件到达时自动在云端移至指定文件夹，所有设备同步生效").Style(s.FontSize(12), s.TextColor(uiTextMutedCol()))
 			})
-			myui.Row().Style(
-				s.Height(32), s.Padding(0, 14), s.Radius(999), centerBoth, s.Gap(6), s.NoShrink(true),
-				s.Cursor(s.CursorPointer),
-				s.Background(colArcPrimaryBg),
-				s.Hover(s.Background(colArcPrimaryHover)),
-				s.Pressed(s.Scale(0.97)),
-				myui.Animate(trTactile),
-			).OnClick(func() {
+			var newRuleBtnSt s.Attr
+			if smartisan {
+				newRuleBtnSt = s.Of(
+					s.Height(32), s.Padding(0, 14), centerBoth, s.Gap(6), s.NoShrink(true),
+					s.Cursor(s.CursorPointer),
+					smPrimaryButtonAttr(true, "accent", 8, true),
+				)
+			} else {
+				newRuleBtnSt = s.Of(
+					s.Height(32), s.Padding(0, 14), s.Radius(999), centerBoth, s.Gap(6), s.NoShrink(true),
+					s.Cursor(s.CursorPointer),
+					s.Background(colArcPrimaryBg),
+					s.Hover(s.Background(colArcPrimaryHover)),
+					s.Pressed(s.Scale(0.97)),
+					myui.Animate(trTactile),
+				)
+			}
+			myui.Row().Style(newRuleBtnSt).OnClick(func() {
 				m.OpenCreateAutoRuleBlank(m.rulesFilterAcctID.Peek())
 			}).Children(func() {
-				myui.Icon(icoWandRule).Style(s.Width(13), s.Height(13), s.TextColor(colArcPrimaryFg))
-				myui.Text("新建规则").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(colArcPrimaryFg))
+				myui.Icon(icoWandRule).Style(s.Width(13), s.Height(13), s.TextColor(primaryBtnTextColor(smartisan)))
+				myui.Text("新建规则").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(primaryBtnTextColor(smartisan)))
 			})
 		})
 
 		// 账号筛选栏
 		myui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
 			allActive := myui.NewMemo(func() bool { return m.rulesFilterAcctID.Get() == "" })
-			myui.Row().Style(
-				s.Height(28), s.Padding(0, 11), s.Radius(999), centerBoth,
-				s.Cursor(s.CursorPointer),
-				s.Background(func() s.Color {
-					if allActive.Get() {
-						return colArcPrimaryBg
-					}
-					return colSubtleBg
-				}),
-				s.BorderWidth(1),
-				s.BorderColor(func() s.Color {
-					if allActive.Get() {
-						return colArcPrimaryBorder
-					}
-					return colBorder
-				}),
-				myui.Animate(trTactile),
-			).OnClick(func() {
+			var allChipSt s.Attr
+			if smartisan {
+				allChipSt = s.Of(
+					s.Height(28), s.Padding(0, 11), centerBoth,
+					s.Cursor(s.CursorPointer),
+					s.Dynamic(func() s.Attr {
+						if allActive.Get() {
+							return smFilterSel
+						}
+						return smFilterIdle
+					}),
+				)
+			} else {
+				allChipSt = s.Of(
+					s.Height(28), s.Padding(0, 11), s.Radius(999), centerBoth,
+					s.Cursor(s.CursorPointer),
+					s.Background(func() s.Color {
+						if allActive.Get() {
+							return colArcPrimaryBg
+						}
+						return colSubtleBg
+					}),
+					s.BorderWidth(1),
+					s.BorderColor(func() s.Color {
+						if allActive.Get() {
+							return colArcPrimaryBorder
+						}
+						return colBorder
+					}),
+					myui.Animate(trTactile),
+				)
+			}
+			myui.Row().Style(allChipSt).OnClick(func() {
 				m.rulesFilterAcctID.Set("")
 			}).Children(func() {
 				myui.Text("全部账号").Style(
-					s.FontSize(12), s.FontWeight(s.Medium),
+					s.FontSize(12),
+					s.FontWeight(func() s.Weight {
+						if smartisan && allActive.Get() {
+							return s.Semibold
+						}
+						return s.Medium
+					}),
 					s.TextColor(func() s.Color {
 						if allActive.Get() {
+							if smartisan {
+								return smAccent
+							}
 							return colArcPrimaryFg
+						}
+						if smartisan {
+							return smText
 						}
 						return colTextPrimary
 					}),
@@ -779,32 +1061,59 @@ func renderSettingsRulesTab(m *MailModel) {
 			myui.For(acctItems, func(it sidebarAccountItem) string { return it.id }, func(it sidebarAccountItem) {
 				aid := it.id
 				active := myui.NewMemo(func() bool { return m.rulesFilterAcctID.Get() == aid })
-				myui.Row().Style(
-					s.Height(28), s.Padding(0, 10), s.Radius(999), s.Align(s.Center), s.Gap(6),
-					s.Cursor(s.CursorPointer),
-					s.Background(func() s.Color {
-						if active.Get() {
-							return colArcPrimaryBg
-						}
-						return colSubtleBg
-					}),
-					s.BorderWidth(1),
-					s.BorderColor(func() s.Color {
-						if active.Get() {
-							return colArcPrimaryBorder
-						}
-						return colBorder
-					}),
-					myui.Animate(trTactile),
-				).OnClick(func() {
+				var acctChipSt s.Attr
+				if smartisan {
+					acctChipSt = s.Of(
+						s.Height(28), s.Padding(0, 10), s.Align(s.Center), s.Gap(6),
+						s.Cursor(s.CursorPointer),
+						s.Dynamic(func() s.Attr {
+							if active.Get() {
+								return smFilterSel
+							}
+							return smFilterIdle
+						}),
+					)
+				} else {
+					acctChipSt = s.Of(
+						s.Height(28), s.Padding(0, 10), s.Radius(999), s.Align(s.Center), s.Gap(6),
+						s.Cursor(s.CursorPointer),
+						s.Background(func() s.Color {
+							if active.Get() {
+								return colArcPrimaryBg
+							}
+							return colSubtleBg
+						}),
+						s.BorderWidth(1),
+						s.BorderColor(func() s.Color {
+							if active.Get() {
+								return colArcPrimaryBorder
+							}
+							return colBorder
+						}),
+						myui.Animate(trTactile),
+					)
+				}
+				myui.Row().Style(acctChipSt).OnClick(func() {
 					m.rulesFilterAcctID.Set(aid)
 				}).Children(func() {
 					renderProviderBadge(it.provider, 13)
 					myui.Text(it.title).Style(
-						s.FontSize(12), s.FontWeight(s.Medium),
+						s.FontSize(12),
+						s.FontWeight(func() s.Weight {
+							if smartisan && active.Get() {
+								return s.Semibold
+							}
+							return s.Medium
+						}),
 						s.TextColor(func() s.Color {
 							if active.Get() {
+								if smartisan {
+									return smAccent
+								}
 								return colArcPrimaryFg
+							}
+							if smartisan {
+								return smText
 							}
 							return colTextPrimary
 						}),
@@ -817,9 +1126,9 @@ func renderSettingsRulesTab(m *MailModel) {
 		myui.Show(noRules, func() {
 			renderSettingsCard(func() {
 				myui.Column().Style(s.Width(s.Fill), s.Padding(24, 16), centerBoth, s.Gap(6)).Children(func() {
-					myui.Icon(icoWandRule).Style(s.Width(22), s.Height(22), s.TextColor(colTextMuted))
-					myui.Text("暂无自动移动规则").Style(s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
-					myui.Text("在邮件列表右键「移动」或点击上方「新建规则」即可快速配置").Style(s.FontSize(12), s.TextColor(colTextMuted))
+					myui.Icon(icoWandRule).Style(s.Width(22), s.Height(22), s.TextColor(uiTextMutedCol()))
+					myui.Text("暂无自动移动规则").Style(s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(uiTextPrimaryCol()))
+					myui.Text("在邮件列表右键「移动」或点击上方「新建规则」即可快速配置").Style(s.FontSize(12), s.TextColor(uiTextMutedCol()))
 				})
 			})
 		})
@@ -846,51 +1155,82 @@ func renderSettingsRulesTab(m *MailModel) {
 							myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(5)).Children(func() {
 								myui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 									myui.Text(ruleSnap.Name).Style(
-										s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(colTextPrimary), s.SingleLine(true),
+										s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(uiTextPrimaryCol()), s.SingleLine(true),
 									)
 									if acctName != "" {
-										myui.Row().Style(
-											s.Height(19), s.Padding(0, 7), s.Radius(999), centerBoth, s.Background(colSubtleBg), s.NoShrink(true),
-										).Children(func() {
-											myui.Text(acctName).Style(s.FontSize(11), s.TextColor(colTextSecondary))
+										var acctTagSt s.Attr
+										if smartisan {
+											acctTagSt = s.Of(
+												s.Height(20), s.Padding(0, 7), centerBoth, s.NoShrink(true),
+												smMiniTagAttr(true, smTextSec, smCardElevated, 5.5),
+											)
+										} else {
+											acctTagSt = s.Of(
+												s.Height(19), s.Padding(0, 7), s.Radius(999), centerBoth, s.Background(colSubtleBg), s.NoShrink(true),
+											)
+										}
+										myui.Row().Style(acctTagSt).Children(func() {
+											myui.Text(acctName).Style(s.FontSize(11), s.TextColor(uiTextSecondaryCol()))
 										})
 									}
 								})
 
 								myui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
-									myui.Text(matchTag + "：" + ruleSnap.MatchValue).Style(s.FontSize(12), s.TextColor(colTextSecondary))
-									myui.Icon(icoArrowRight).Style(s.Width(12), s.Height(12), s.TextColor(colTextMuted))
-									myui.Row().Style(
-										s.Height(20), s.Padding(0, 7), s.Radius(6), s.Align(s.Center), s.Gap(4), s.Background(colNavHover),
-									).Children(func() {
-										myui.Icon(icoFolder).Style(s.Width(11.5), s.Height(11.5), s.TextColor(colTextSecondary))
-										myui.Text(ruleSnap.TargetFolderName).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+									myui.Text(matchTag + "：" + ruleSnap.MatchValue).Style(s.FontSize(12), s.TextColor(uiTextSecondaryCol()))
+									myui.Icon(icoArrowRight).Style(s.Width(12), s.Height(12), s.TextColor(uiTextMutedCol()))
+									var folderTagSt s.Attr
+									folderIcoCol := colTextSecondary
+									folderTxtCol := colTextPrimary
+									if smartisan {
+										folderTagSt = s.Of(
+											s.Height(21), s.Padding(0, 7), s.Align(s.Center), s.Gap(4),
+											smMiniTagAttr(true, smAccent, smAccentSoft, 5.5),
+										)
+										folderIcoCol = smAccent
+										folderTxtCol = smAccent
+									} else {
+										folderTagSt = s.Of(
+											s.Height(20), s.Padding(0, 7), s.Radius(6), s.Align(s.Center), s.Gap(4), s.Background(colNavHover),
+										)
+									}
+									myui.Row().Style(folderTagSt).Children(func() {
+										myui.Icon(icoFolder).Style(s.Width(11.5), s.Height(11.5), s.TextColor(folderIcoCol))
+										myui.Text(ruleSnap.TargetFolderName).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(folderTxtCol))
 									})
 									if ruleSnap.MatchedCount > 0 {
-										myui.Text("已移动 " + strconv.Itoa(ruleSnap.MatchedCount) + " 封").Style(s.FontSize(11.5), s.TextColor(colTextMuted))
+										myui.Text("已移动 " + strconv.Itoa(ruleSnap.MatchedCount) + " 封").Style(s.FontSize(11.5), s.TextColor(uiTextMutedCol()))
 									}
 								})
 							})
 
 							myui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-								myui.Row().Style(
-									s.Height(28), s.Padding(0, 10), s.Radius(999), s.Align(s.Center), s.Gap(5),
-									s.Cursor(s.CursorPointer),
-									s.Background(colSecBtnBg),
-									s.BorderWidth(1), s.BorderColor(colBorder),
-									s.Hover(s.Background(colNavHover)),
-									s.Pressed(s.Scale(0.96)),
-									myui.Animate(trTactile),
-								).OnClick(func() {
+								var runBtnSt s.Attr
+								if smartisan {
+									runBtnSt = s.Of(
+										secondaryBtnAttr(),
+										s.Height(28), s.Padding(0, 10), s.Align(s.Center), s.Gap(5),
+									)
+								} else {
+									runBtnSt = s.Of(
+										s.Height(28), s.Padding(0, 10), s.Radius(999), s.Align(s.Center), s.Gap(5),
+										s.Cursor(s.CursorPointer),
+										s.Background(colSecBtnBg),
+										s.BorderWidth(1), s.BorderColor(colBorder),
+										s.Hover(s.Background(colNavHover)),
+										s.Pressed(s.Scale(0.96)),
+										myui.Animate(trTactile),
+									)
+								}
+								myui.Row().Style(runBtnSt).OnClick(func() {
 									m.RunAutoRuleNow(ruleSnap)
 								}).Children(func() {
-									myui.Icon(icoPlayCircle).Style(s.Width(11), s.Height(11), s.TextColor(colTextSecondary))
+									myui.Icon(icoPlayCircle).Style(s.Width(11), s.Height(11), s.TextColor(uiTextSecondaryCol()))
 									myui.Text(func() string {
 										if isRunning.Get() {
 											return "执行中…"
 										}
 										return "立即执行"
-									}).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(colTextPrimary))
+									}).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(uiTextPrimaryCol()))
 								})
 
 								renderArcSwitch(enabledSig, func(v bool) {
@@ -898,13 +1238,23 @@ func renderSettingsRulesTab(m *MailModel) {
 									m.ToggleAutoRule(ruleSnap.ID, v)
 								})
 
-								myui.Row().Label("删除规则").Style(
-									s.Width(28), s.Height(28), s.Radius(7), centerBoth,
-									s.Cursor(s.CursorPointer),
-									s.Hover(s.Background(colDangerSoft)),
-									s.Pressed(s.Scale(0.95)),
-									myui.Animate(trTactile),
-								).OnClick(func() {
+								var delBtnSt s.Attr
+								if smartisan {
+									delBtnSt = s.Of(
+										s.Width(28), s.Height(28), centerBoth,
+										s.Cursor(s.CursorPointer),
+										smButtonAttr(true, 7, true),
+									)
+								} else {
+									delBtnSt = s.Of(
+										s.Width(28), s.Height(28), s.Radius(7), centerBoth,
+										s.Cursor(s.CursorPointer),
+										s.Hover(s.Background(colDangerSoft)),
+										s.Pressed(s.Scale(0.95)),
+										myui.Animate(trTactile),
+									)
+								}
+								myui.Row().Label("删除规则").Style(delBtnSt).OnClick(func() {
 									m.DeleteAutoRule(ruleSnap.ID)
 								}).Children(func() {
 									myui.Icon(icoTrash).Style(s.Width(13.5), s.Height(13.5), s.TextColor(colAccentRed))

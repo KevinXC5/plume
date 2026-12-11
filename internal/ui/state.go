@@ -132,8 +132,9 @@ type MailModel struct {
 	listWidth    *myui.Signal[float32]
 	expandedAcct *myui.Signal[map[string]bool]
 
-	// 外观、阅读与邮箱偏好（themeMode: "system" | "light" | "dark"，默认跟随系统）
+	// 外观、阅读与邮箱偏好（themeMode: "system" | "light" | "dark"，uiStyle: "smartisan" | "classic"）
 	themeMode           *myui.Signal[string]
+	uiStyle             *myui.Signal[string]
 	darkMode            *myui.Signal[bool]
 	listDensity         *myui.Signal[string] // "comfortable" | "compact"
 	autoSyncMinutes     *myui.Signal[int]    // 0 / 1 / 3 / 5 / 15
@@ -350,6 +351,7 @@ type MailModel struct {
 
 	// 外部钩子（真机运行时注入）
 	onThemeModeChange func(mode string)
+	onUIStyleChange   func(style string)
 	onThemeChange     func(dark bool)
 	onUnreadChange    func(unread int)
 	onTrayStateChange func()
@@ -478,6 +480,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 	} else {
 		prefs = store.Prefs{
 			ThemeMode:           "system",
+			UIStyle:             store.UIStyleClassic,
 			SidebarWidth:        236,
 			ListWidth:           364,
 			AggregatedSenders:   map[string]bool{},
@@ -503,6 +506,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 	if initThemeMode != "light" && initThemeMode != "dark" && initThemeMode != "system" {
 		initThemeMode = "system"
 	}
+	initUIStyle := store.NormalizeUIStyle(prefs.UIStyle)
 	initDark := initThemeMode == "dark"
 
 	initDensity := prefs.ListDensity
@@ -661,6 +665,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		listWidth:              myui.NewSignal(prefs.ListWidth),
 		expandedAcct:           myui.NewSignalFunc(initExpanded, nil),
 		themeMode:              myui.NewSignal(initThemeMode),
+		uiStyle:                myui.NewSignal(initUIStyle),
 		darkMode:               myui.NewSignal(initDark),
 		listDensity:            myui.NewSignal(initDensity),
 		autoSyncMinutes:        myui.NewSignal(initAutoSync),
@@ -1581,6 +1586,7 @@ func (m *MailModel) SavePrefs() {
 
 	_ = m.engine.Store().SavePrefs(store.Prefs{
 		ThemeMode:           mode,
+		UIStyle:             store.NormalizeUIStyle(m.uiStyle.Peek()),
 		SidebarWidth:        m.sidebarWidth.Peek(),
 		ListWidth:           m.listWidth.Peek(),
 		AggregatedSenders:   m.aggregatedSenders.Peek(),
@@ -1972,6 +1978,50 @@ func (m *MailModel) ToggleDarkMode() {
 		m.SetThemeMode("light")
 	} else {
 		m.SetThemeMode("dark")
+	}
+}
+
+// IsSmartisan 响应式返回当前是否处于锤子 OS 轻拟物风格。
+func (m *MailModel) IsSmartisan() bool {
+	if m == nil || m.uiStyle == nil {
+		return false
+	}
+	return store.NormalizeUIStyle(m.uiStyle.Get()) == store.UIStyleSmartisan
+}
+
+// IsSmartisanPeek 非响应式读取当前是否处于锤子 OS 轻拟物风格。
+func (m *MailModel) IsSmartisanPeek() bool {
+	if m == nil || m.uiStyle == nil {
+		return false
+	}
+	return store.NormalizeUIStyle(m.uiStyle.Peek()) == store.UIStyleSmartisan
+}
+
+// SetUIStyle 切换界面风格（"smartisan" 拟物 / "classic" 简约）并立即持久化。
+func (m *MailModel) SetUIStyle(style string) {
+	next := store.NormalizeUIStyle(style)
+	if m.uiStyle.Peek() == next {
+		return
+	}
+	m.uiStyle.Set(next)
+	if m.onUIStyleChange != nil {
+		m.onUIStyleChange(next)
+	}
+	m.SavePrefs()
+	m.syncMenu()
+	if next == store.UIStyleSmartisan {
+		m.Notify("已切换为锤子 OS 拟物风格")
+	} else {
+		m.Notify("已切换为经典简约风格")
+	}
+}
+
+// ToggleUIStyle 在拟物与简约界面风格之间一键切换。
+func (m *MailModel) ToggleUIStyle() {
+	if m.IsSmartisanPeek() {
+		m.SetUIStyle(store.UIStyleClassic)
+	} else {
+		m.SetUIStyle(store.UIStyleSmartisan)
 	}
 }
 

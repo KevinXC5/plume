@@ -5,6 +5,7 @@ import (
 
 	"github.com/egoist/mygo"
 
+	"github.com/KevinXC5/plume/internal/store"
 	"github.com/KevinXC5/plume/internal/version"
 )
 
@@ -31,19 +32,21 @@ const (
 	menuIDMailDelete     = "plume-mail-delete"
 	menuIDMailAISummary  = "plume-mail-ai-summary"
 
-	menuIDViewPalette      = "plume-view-palette"
-	menuIDViewGoInbox      = "plume-view-go-inbox"
-	menuIDViewGoUnread     = "plume-view-go-unread"
-	menuIDViewGoFlagged    = "plume-view-go-flagged"
-	menuIDViewGoSent       = "plume-view-go-sent"
-	menuIDViewGoDrafts     = "plume-view-go-drafts"
-	menuIDViewGoArchive    = "plume-view-go-archive"
-	menuIDViewGoTrash      = "plume-view-go-trash"
-	menuIDViewThemeSystem  = "plume-view-theme-system"
-	menuIDViewThemeLight   = "plume-view-theme-light"
-	menuIDViewThemeDark    = "plume-view-theme-dark"
-	menuIDViewToggleTheme  = "plume-view-toggle-theme"
-	menuIDViewResetFilters = "plume-view-reset-filters"
+	menuIDViewPalette        = "plume-view-palette"
+	menuIDViewGoInbox        = "plume-view-go-inbox"
+	menuIDViewGoUnread       = "plume-view-go-unread"
+	menuIDViewGoFlagged      = "plume-view-go-flagged"
+	menuIDViewGoSent         = "plume-view-go-sent"
+	menuIDViewGoDrafts       = "plume-view-go-drafts"
+	menuIDViewGoArchive      = "plume-view-go-archive"
+	menuIDViewGoTrash        = "plume-view-go-trash"
+	menuIDViewThemeSystem    = "plume-view-theme-system"
+	menuIDViewThemeLight     = "plume-view-theme-light"
+	menuIDViewThemeDark      = "plume-view-theme-dark"
+	menuIDViewStyleSmartisan = "view.style.smartisan"
+	menuIDViewStyleClassic   = "view.style.classic"
+	menuIDViewToggleTheme    = "plume-view-toggle-theme"
+	menuIDViewResetFilters   = "plume-view-reset-filters"
 
 	menuIDWindowShowMain = "plume-window-show-main"
 
@@ -382,6 +385,27 @@ func (c *appMenuController) buildAppMenu() *mygo.Menu {
 					},
 				},
 				{
+					Label: "界面风格",
+					Submenu: []*mygo.MenuItem{
+						{
+							ID:    menuIDViewStyleSmartisan,
+							Label: "锤子 OS 拟物",
+							Type:  mygo.MenuItemRadio,
+							Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+								c.runUIAction(false, func() { c.model.SetUIStyle(store.UIStyleSmartisan) })
+							},
+						},
+						{
+							ID:    menuIDViewStyleClassic,
+							Label: "经典简约",
+							Type:  mygo.MenuItemRadio,
+							Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+								c.runUIAction(false, func() { c.model.SetUIStyle(store.UIStyleClassic) })
+							},
+						},
+					},
+				},
+				{
 					ID:          menuIDViewToggleTheme,
 					Label:       "切换深浅外观",
 					Accelerator: "Shift+CmdOrCtrl+D",
@@ -514,6 +538,18 @@ func (c *appMenuController) Sync() {
 			}
 		default:
 			if it := c.appMenu.ItemByID(menuIDViewThemeSystem); it != nil {
+				it.SetChecked(true)
+			}
+		}
+
+		style := store.NormalizeUIStyle(c.model.uiStyle.Peek())
+		switch style {
+		case store.UIStyleClassic:
+			if it := c.appMenu.ItemByID(menuIDViewStyleClassic); it != nil {
+				it.SetChecked(true)
+			}
+		default:
+			if it := c.appMenu.ItemByID(menuIDViewStyleSmartisan); it != nil {
 				it.SetChecked(true)
 			}
 		}
