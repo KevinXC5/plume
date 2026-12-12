@@ -1533,22 +1533,142 @@ var (
 
 const maxAttachmentDownloadBytes = 25 << 20
 
-// expungeUIDLocked 仅通过 UIDPLUS / IMAP4rev2 的 UID EXPUNGE 精准清除指定 UID；
-// 严禁在不支持或失败时回退为整夹 EXPUNGE，避免误删其他客户端已标记 \Deleted 的邮件。
-func (p *IMAPProvider) expungeUIDLocked(c *imapclient.Client, uidSet imap.UIDSet) error {
-	caps := c.Caps()
-	if caps == nil || (!caps.Has(imap.CapIMAP4rev2) && !caps.Has(imap.CapUIDPlus)) {
-		return ErrUIDExpungeUnsupported
+// storeDeletedFlagBatched 分批为指定 UID 列表添加或移除 \Deleted 标记，避免单条 IMAP 命令过长；
+// 返回已成功处理的 UID 切片，便于中途失败时精确回滚。
+func storeDeletedFlagBatched(c *imapclient.Client, uids []imap.UID, add bool) ([]imap.UID, error) {
+	if len(uids) == 0 {
+		return nil, nil
 	}
-	if err := c.UIDExpunge(uidSet).Close(); err != nil {
+	op := imap.StoreFlagsDel
+	if add {
+		op = imap.StoreFlagsAdd
+	}
+	done := make([]imap.UID, 0, len(uids))
+	for start := 0; start < len(uids); start += imapMoveBatchChunkSize {
+		end := min(start+imapMoveBatchChunkSize, len(uids))
+		chunk := uids[start:end]
+		var set imap.UIDSet
+		set.AddNum(chunk...)
+		if err := c.Store(set, &imap.StoreFlags{
+			Op:     op,
+			Silent: true,
+			Flags:  []imap.Flag{imap.FlagDeleted},
+		}, nil).Close(); err != nil {
+			return done, err
+		}
+		done = append(done, chunk...)
+	}
+	return done, nil
+}
+
+// markAndExpungeUIDLocked 将指定 UID 标记为 \Deleted 并精准清除：
+// 1. 优先在服务器支持 UIDPLUS / IMAP4rev2 时使用 UID EXPUNGE；
+// 2. 对不支持 UIDPLUS 的传统 IMAP4rev1 服务器，先通过 UID SEARCH DELETED 定位并临时摘除同目录其他邮件的 \Deleted 标记，
+//    仅对本次目标执行 EXPUNGE 后再恢复其他邮件的 \Deleted 标记，兼顾兼容性与防误删底线。
+func (p *IMAPProvider) markAndExpungeUIDLocked(c *imapclient.Client, uidSet imap.UIDSet) error {
+	caps := c.Caps()
+	if caps != nil && (caps.Has(imap.CapIMAP4rev2) || caps.Has(imap.CapUIDPlus)) {
+		if err := c.Store(uidSet, &imap.StoreFlags{
+			Op:     imap.StoreFlagsAdd,
+			Silent: true,
+			Flags:  []imap.Flag{imap.FlagDeleted},
+		}, nil).Close(); err != nil {
+			return fmt.Errorf("标记源邮件删除失败: %w", err)
+		}
+		err := c.UIDExpunge(uidSet).Close()
+		if err == nil {
+			return nil
+		}
+		var imapErr *imap.Error
+		if errors.As(err, &imapErr) {
+			log.Printf("[mail] IMAP UID EXPUNGE 返回协议错误，回退安全隔离 EXPUNGE: uid=%s err=%v", uidSet.String(), err)
+			return p.expungeUIDIsolatedLocked(c, uidSet, true)
+		}
+		_ = c.Store(uidSet, &imap.StoreFlags{
+			Op:     imap.StoreFlagsDel,
+			Silent: true,
+			Flags:  []imap.Flag{imap.FlagDeleted},
+		}, nil).Close()
 		return fmt.Errorf("按 UID 定向清除失败: %w", err)
+	}
+	return p.expungeUIDIsolatedLocked(c, uidSet, false)
+}
+
+// expungeUIDIsolatedLocked 在不支持 UIDPLUS 的 IMAP4rev1 服务器上执行安全隔离 EXPUNGE：
+// 通过 UID SEARCH DELETED 保护同目录其他客户端提前标记 \Deleted 的邮件不被顺带清除；
+// 若无法检索已标删邮件或保护失败，拒绝裸调 EXPUNGE 以守住防误删红线。
+func (p *IMAPProvider) expungeUIDIsolatedLocked(c *imapclient.Client, uidSet imap.UIDSet, alreadyMarked bool) error {
+	undoTarget := func() {
+		_ = c.Store(uidSet, &imap.StoreFlags{
+			Op:     imap.StoreFlagsDel,
+			Silent: true,
+			Flags:  []imap.Flag{imap.FlagDeleted},
+		}, nil).Close()
+	}
+
+	sdata, err := c.UIDSearch(&imap.SearchCriteria{
+		Flag: []imap.Flag{imap.FlagDeleted},
+	}, nil).Wait()
+	if err != nil {
+		if alreadyMarked {
+			undoTarget()
+		}
+		return fmt.Errorf("%w: 检索同目录待删邮件失败: %v", ErrUIDExpungeUnsupported, err)
+	}
+
+	var otherDeleted []imap.UID
+	for _, u := range sdata.AllUIDs() {
+		if !uidSet.Contains(u) {
+			otherDeleted = append(otherDeleted, u)
+		}
+	}
+
+	if len(otherDeleted) > 0 {
+		cleared, cerr := storeDeletedFlagBatched(c, otherDeleted, false)
+		if cerr != nil {
+			if len(cleared) > 0 {
+				_, _ = storeDeletedFlagBatched(c, cleared, true)
+			}
+			if alreadyMarked {
+				undoTarget()
+			}
+			return fmt.Errorf("保护同目录其他待删邮件失败，已中止清除: %w", cerr)
+		}
+		log.Printf("[mail] 无 UIDPLUS 服务器安全隔离 EXPUNGE: 临时保护同目录其他 %d 封已标记删除邮件", len(otherDeleted))
+	}
+
+	restoreOther := func() {
+		if len(otherDeleted) == 0 {
+			return
+		}
+		if _, rerr := storeDeletedFlagBatched(c, otherDeleted, true); rerr != nil {
+			log.Printf("[mail] 恢复同目录其他邮件 \\Deleted 标记失败 (count=%d): %v", len(otherDeleted), rerr)
+		}
+	}
+
+	if !alreadyMarked {
+		if err := c.Store(uidSet, &imap.StoreFlags{
+			Op:     imap.StoreFlagsAdd,
+			Silent: true,
+			Flags:  []imap.Flag{imap.FlagDeleted},
+		}, nil).Close(); err != nil {
+			restoreOther()
+			return fmt.Errorf("标记源邮件删除失败: %w", err)
+		}
+	}
+
+	expErr := c.Expunge().Close()
+	restoreOther()
+	if expErr != nil {
+		undoTarget()
+		return fmt.Errorf("清除邮件失败: %w", expErr)
 	}
 	return nil
 }
 
 // moveUIDLocked 将指定 UID 移动到目标文件夹：
 // 优先在服务器声明支持 MOVE / IMAP4rev2 时调用 UID MOVE；
-// 若不支持或 MOVE 失败，自动回退为标准 UID COPY + STORE(\Deleted) + EXPUNGE，确保 100% 在云端真正迁出。
+// 若不支持或 MOVE 失败，自动回退为标准 UID COPY + 安全定向清除（UID EXPUNGE 或隔离保护后的 EXPUNGE）。
 func (p *IMAPProvider) moveUIDLocked(c *imapclient.Client, uidSet imap.UIDSet, destBox string) error {
 	caps := c.Caps()
 	hasMove := caps != nil && (caps.Has(imap.CapIMAP4rev2) || caps.Has(imap.CapMove))
@@ -1573,14 +1693,7 @@ func (p *IMAPProvider) moveUIDLocked(c *imapclient.Client, uidSet imap.UIDSet, d
 		dstUIDs = cd.DestUIDs
 	}
 	log.Printf("[mail] IMAP UID COPY 完成: dest=%q uid=%s dstUID=%v", destBox, uidSet.String(), dstUIDs)
-	if err := c.Store(uidSet, &imap.StoreFlags{
-		Op:     imap.StoreFlagsAdd,
-		Silent: true,
-		Flags:  []imap.Flag{imap.FlagDeleted},
-	}, nil).Close(); err != nil {
-		return fmt.Errorf("标记源邮件删除失败: %w", err)
-	}
-	if err := p.expungeUIDLocked(c, uidSet); err != nil {
+	if err := p.markAndExpungeUIDLocked(c, uidSet); err != nil {
 		return fmt.Errorf("清除源目录邮件失败: %w", err)
 	}
 	return nil
@@ -1683,14 +1796,7 @@ func (p *IMAPProvider) Archive(ctx context.Context, remoteID string) error {
 		// Gmail 归档语义：从当前标签（如 INBOX）删除并 Expunge，邮件自动保留在 [Gmail]/All Mail 中。
 		if acct.Provider == ProviderGmail {
 			if strings.EqualFold(box, "INBOX") || roleForIMAPName(box) != RoleArchive {
-				if err := c.Store(uidSet, &imap.StoreFlags{
-					Op:     imap.StoreFlagsAdd,
-					Silent: true,
-					Flags:  []imap.Flag{imap.FlagDeleted},
-				}, nil).Close(); err != nil {
-					return err
-				}
-				return p.expungeUIDLocked(c, uidSet)
+				return p.markAndExpungeUIDLocked(c, uidSet)
 			}
 			return nil
 		}
@@ -1742,16 +1848,9 @@ func (p *IMAPProvider) Trash(ctx context.Context, remoteID string) error {
 		var uidSet imap.UIDSet
 		uidSet.AddNum(uid)
 
-		// 若邮件已在废纸篓中再次删除，直接标记 \Deleted 并 Expunge 在云端彻底清除。
+		// 若邮件已在废纸篓中再次删除，直接标记 \Deleted 并安全清除。
 		if inTrash {
-			if err := c.Store(uidSet, &imap.StoreFlags{
-				Op:     imap.StoreFlagsAdd,
-				Silent: true,
-				Flags:  []imap.Flag{imap.FlagDeleted},
-			}, nil).Close(); err != nil {
-				return err
-			}
-			return p.expungeUIDLocked(c, uidSet)
+			return p.markAndExpungeUIDLocked(c, uidSet)
 		}
 
 		// 找到真实云端废纸篓名称时，优先 UID MOVE（不支持或失败则自动回退 UID COPY + STORE(\Deleted) + UID EXPUNGE）。
@@ -1838,14 +1937,7 @@ func (p *IMAPProvider) PermanentDeleteBatch(ctx context.Context, remoteIDs []str
 					doneIDs[i] = it.remoteID
 				}
 				applyConnDeadline(ctx, conn, 25*time.Second)
-				if err := c.Store(uidSet, &imap.StoreFlags{
-					Op:     imap.StoreFlagsAdd,
-					Silent: true,
-					Flags:  []imap.Flag{imap.FlagDeleted},
-				}, nil).Close(); err != nil {
-					return err
-				}
-				if err := p.expungeUIDLocked(c, uidSet); err != nil {
+				if err := p.markAndExpungeUIDLocked(c, uidSet); err != nil {
 					return err
 				}
 				if onChunkDone != nil {
@@ -1905,14 +1997,7 @@ func (p *IMAPProvider) TrashBatch(ctx context.Context, remoteIDs []string, onChu
 				}
 				applyConnDeadline(ctx, conn, 25*time.Second)
 				if inTrash {
-					if err := c.Store(uidSet, &imap.StoreFlags{
-						Op:     imap.StoreFlagsAdd,
-						Silent: true,
-						Flags:  []imap.Flag{imap.FlagDeleted},
-					}, nil).Close(); err != nil {
-						return err
-					}
-					if err := p.expungeUIDLocked(c, uidSet); err != nil {
+					if err := p.markAndExpungeUIDLocked(c, uidSet); err != nil {
 						return err
 					}
 				} else if trashBox == "" {
@@ -2078,14 +2163,7 @@ func (p *IMAPProvider) MarkPromotion(ctx context.Context, remoteID string) (stri
 		// 无专门推广目录时回退归档逻辑：Gmail 移出 INBOX，其他邮局移至归档目录
 		if p.accountConfig().Provider == ProviderGmail {
 			if strings.EqualFold(box, "INBOX") || roleForIMAPName(box) != RoleArchive {
-				if err := c.Store(uidSet, &imap.StoreFlags{
-					Op:     imap.StoreFlagsAdd,
-					Silent: true,
-					Flags:  []imap.Flag{imap.FlagDeleted},
-				}, nil).Close(); err != nil {
-					return err
-				}
-				return p.expungeUIDLocked(c, uidSet)
+				return p.markAndExpungeUIDLocked(c, uidSet)
 			}
 			return nil
 		}

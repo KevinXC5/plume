@@ -1,18 +1,25 @@
 package mail
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapclient"
 
 	"github.com/KevinXC5/plume/internal/store"
 )
@@ -309,5 +316,284 @@ func TestIMAPSendRespectsContextCancelAfterConnect(t *testing.T) {
 	}
 	if elapsed > 2*time.Second {
 		t.Fatalf("SMTP 发送未遵守上下文超时，耗时过长: %v", elapsed)
+	}
+}
+
+type mockIMAPExpungeServer struct {
+	mu             sync.Mutex
+	caps           string
+	searchDeleted  func() ([]uint32, error)
+	deletedFlags   map[uint32]bool
+	presentUIDs    map[uint32]bool
+	copiedTo       map[string][]uint32
+	commands       []string
+	failUIDExpunge bool
+}
+
+func newMockIMAPExpungeServer(t *testing.T, caps string, uids []uint32, preDeleted []uint32) (*imapclient.Client, *mockIMAPExpungeServer, func()) {
+	t.Helper()
+	srv := &mockIMAPExpungeServer{
+		caps:         caps,
+		deletedFlags: make(map[uint32]bool),
+		presentUIDs:  make(map[uint32]bool),
+		copiedTo:     make(map[string][]uint32),
+	}
+	for _, u := range uids {
+		srv.presentUIDs[u] = true
+	}
+	for _, u := range preDeleted {
+		srv.deletedFlags[u] = true
+	}
+
+	clientConn, serverConn := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer serverConn.Close()
+		w := bufio.NewWriter(serverConn)
+		_, _ = fmt.Fprintf(w, "* OK [CAPABILITY %s] Mock IMAP ready\r\n", srv.caps)
+		_ = w.Flush()
+
+		scanner := bufio.NewScanner(serverConn)
+		for scanner.Scan() {
+			line := scanner.Text()
+			parts := strings.SplitN(line, " ", 2)
+			if len(parts) < 2 {
+				continue
+			}
+			tag, rest := parts[0], parts[1]
+			upper := strings.ToUpper(rest)
+
+			srv.mu.Lock()
+			srv.commands = append(srv.commands, rest)
+			srv.mu.Unlock()
+
+			switch {
+			case strings.HasPrefix(upper, "CAPABILITY"):
+				_, _ = fmt.Fprintf(w, "* CAPABILITY %s\r\n%s OK CAPABILITY completed\r\n", srv.caps, tag)
+			case strings.HasPrefix(upper, "UID COPY "):
+				fields := strings.Fields(rest)
+				uidList := parseMockUIDList(fields[2])
+				dest := strings.Trim(fields[3], `"`)
+				srv.mu.Lock()
+				srv.copiedTo[dest] = append(srv.copiedTo[dest], uidList...)
+				srv.mu.Unlock()
+				_, _ = fmt.Fprintf(w, "%s OK COPY completed\r\n", tag)
+			case strings.HasPrefix(upper, "UID SEARCH "):
+				srv.mu.Lock()
+				custom := srv.searchDeleted
+				srv.mu.Unlock()
+				if custom != nil {
+					res, err := custom()
+					if err != nil {
+						_, _ = fmt.Fprintf(w, "%s NO %s\r\n", tag, err.Error())
+						_ = w.Flush()
+						continue
+					}
+					var nums []string
+					for _, u := range res {
+						nums = append(nums, strconv.FormatUint(uint64(u), 10))
+					}
+					if len(nums) > 0 {
+						_, _ = fmt.Fprintf(w, "* SEARCH %s\r\n", strings.Join(nums, " "))
+					} else {
+						_, _ = fmt.Fprintf(w, "* SEARCH\r\n")
+					}
+					_, _ = fmt.Fprintf(w, "%s OK SEARCH completed\r\n", tag)
+					_ = w.Flush()
+					continue
+				}
+				srv.mu.Lock()
+				var matched []uint32
+				for u := range srv.presentUIDs {
+					if srv.deletedFlags[u] {
+						matched = append(matched, u)
+					}
+				}
+				srv.mu.Unlock()
+				sort.Slice(matched, func(i, j int) bool { return matched[i] < matched[j] })
+				if len(matched) > 0 {
+					nums := make([]string, len(matched))
+					for i, u := range matched {
+						nums[i] = strconv.FormatUint(uint64(u), 10)
+					}
+					_, _ = fmt.Fprintf(w, "* SEARCH %s\r\n", strings.Join(nums, " "))
+				} else {
+					_, _ = fmt.Fprintf(w, "* SEARCH\r\n")
+				}
+				_, _ = fmt.Fprintf(w, "%s OK SEARCH completed\r\n", tag)
+			case strings.HasPrefix(upper, "UID STORE "):
+				fields := strings.Fields(rest)
+				uidList := parseMockUIDList(fields[2])
+				op := strings.ToUpper(fields[3])
+				srv.mu.Lock()
+				for _, u := range uidList {
+					if !srv.presentUIDs[u] {
+						continue
+					}
+					if strings.HasPrefix(op, "+FLAGS") {
+						srv.deletedFlags[u] = true
+					} else if strings.HasPrefix(op, "-FLAGS") {
+						delete(srv.deletedFlags, u)
+					}
+				}
+				srv.mu.Unlock()
+				_, _ = fmt.Fprintf(w, "%s OK STORE completed\r\n", tag)
+			case strings.HasPrefix(upper, "UID EXPUNGE "):
+				srv.mu.Lock()
+				fail := srv.failUIDExpunge
+				srv.mu.Unlock()
+				if fail {
+					_, _ = fmt.Fprintf(w, "%s NO UID EXPUNGE rejected\r\n", tag)
+					_ = w.Flush()
+					continue
+				}
+				fields := strings.Fields(rest)
+				uidList := parseMockUIDList(fields[2])
+				srv.mu.Lock()
+				for _, u := range uidList {
+					if srv.presentUIDs[u] && srv.deletedFlags[u] {
+						delete(srv.presentUIDs, u)
+						delete(srv.deletedFlags, u)
+					}
+				}
+				srv.mu.Unlock()
+				_, _ = fmt.Fprintf(w, "%s OK UID EXPUNGE completed\r\n", tag)
+			case upper == "EXPUNGE":
+				srv.mu.Lock()
+				for u := range srv.presentUIDs {
+					if srv.deletedFlags[u] {
+						delete(srv.presentUIDs, u)
+						delete(srv.deletedFlags, u)
+					}
+				}
+				srv.mu.Unlock()
+				_, _ = fmt.Fprintf(w, "%s OK EXPUNGE completed\r\n", tag)
+			case upper == "LOGOUT":
+				_, _ = fmt.Fprintf(w, "* BYE logout\r\n%s OK LOGOUT completed\r\n", tag)
+				_ = w.Flush()
+				return
+			default:
+				_, _ = fmt.Fprintf(w, "%s OK\r\n", tag)
+			}
+			_ = w.Flush()
+		}
+	}()
+
+	c := imapclient.New(clientConn, nil)
+	if err := c.WaitGreeting(); err != nil {
+		t.Fatalf("WaitGreeting failed: %v", err)
+	}
+	cleanup := func() {
+		_ = c.Close()
+		_ = clientConn.Close()
+		<-done
+	}
+	return c, srv, cleanup
+}
+
+func parseMockUIDList(expr string) []uint32 {
+	var out []uint32
+	for _, seg := range strings.Split(expr, ",") {
+		if a, b, ok := strings.Cut(seg, ":"); ok {
+			start, _ := strconv.ParseUint(a, 10, 32)
+			end, _ := strconv.ParseUint(b, 10, 32)
+			for u := start; u <= end; u++ {
+				out = append(out, uint32(u))
+			}
+			continue
+		}
+		if v, err := strconv.ParseUint(seg, 10, 32); err == nil {
+			out = append(out, uint32(v))
+		}
+	}
+	return out
+}
+
+func TestIMAPMoveAndExpungeWithoutUIDPlusProtectsOtherDeleted(t *testing.T) {
+	// 模拟中移企业邮箱等不支持 MOVE 和 UIDPLUS 的传统 IMAP4rev1 服务器，
+	// 且目录中预先存在其他客户端标记了 \Deleted 的 UID=100。
+	c, srv, cleanup := newMockIMAPExpungeServer(t, "IMAP4rev1", []uint32{100, 200, 300}, []uint32{100})
+	defer cleanup()
+
+	prov := NewIMAPProvider(AccountConfig{ID: "acct-legacy", Provider: ProviderIMAP}, AccountSecrets{Password: "pass"})
+	var uidSet imap.UIDSet
+	uidSet.AddNum(200)
+
+	if err := prov.moveUIDLocked(c, uidSet, "Trash"); err != nil {
+		t.Fatalf("无 MOVE/UIDPLUS 服务器移动邮件失败: %v", err)
+	}
+
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if len(srv.copiedTo["Trash"]) != 1 || srv.copiedTo["Trash"][0] != 200 {
+		t.Fatalf("期望 UID=200 已复制到 Trash，实际 %+v", srv.copiedTo)
+	}
+	if srv.presentUIDs[200] {
+		t.Fatal("目标邮件 UID=200 应已从源目录清除")
+	}
+	if !srv.presentUIDs[100] || !srv.deletedFlags[100] {
+		t.Fatalf("同目录其他客户端预先标记删除的 UID=100 必须完好保留且维持 \\Deleted 标记: present=%v deleted=%v", srv.presentUIDs[100], srv.deletedFlags[100])
+	}
+	if !srv.presentUIDs[300] || srv.deletedFlags[300] {
+		t.Fatalf("正常邮件 UID=300 不应受影响: present=%v deleted=%v", srv.presentUIDs[300], srv.deletedFlags[300])
+	}
+}
+
+func TestIMAPExpungeWithoutUIDPlusRefusesBlindExpungeWhenSearchFails(t *testing.T) {
+	c, srv, cleanup := newMockIMAPExpungeServer(t, "IMAP4rev1", []uint32{100, 200}, []uint32{100})
+	defer cleanup()
+
+	srv.mu.Lock()
+	srv.searchDeleted = func() ([]uint32, error) {
+		return nil, errors.New("search unsupported")
+	}
+	srv.mu.Unlock()
+
+	prov := NewIMAPProvider(AccountConfig{ID: "acct-nosearch", Provider: ProviderIMAP}, AccountSecrets{Password: "pass"})
+	var uidSet imap.UIDSet
+	uidSet.AddNum(200)
+
+	err := prov.markAndExpungeUIDLocked(c, uidSet)
+	if !errors.Is(err, ErrUIDExpungeUnsupported) {
+		t.Fatalf("无法检索同目录已标删邮件时必须返回 ErrUIDExpungeUnsupported，实际 err=%v", err)
+	}
+
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if !srv.presentUIDs[100] || !srv.presentUIDs[200] {
+		t.Fatalf("中止清除后两封邮件均必须完好保留: present=%+v", srv.presentUIDs)
+	}
+	if srv.deletedFlags[200] {
+		t.Fatal("前置检查失败时不应给目标 UID=200 残留 \\Deleted 标记")
+	}
+	for _, cmd := range srv.commands {
+		if strings.EqualFold(cmd, "EXPUNGE") {
+			t.Fatalf("检索失败时绝不允许盲目下发整夹 EXPUNGE，命令序列=%v", srv.commands)
+		}
+	}
+}
+
+func TestIMAPExpungeWithUIDPlusUsesFastPath(t *testing.T) {
+	c, srv, cleanup := newMockIMAPExpungeServer(t, "IMAP4rev1 UIDPLUS", []uint32{100, 200}, []uint32{100})
+	defer cleanup()
+
+	prov := NewIMAPProvider(AccountConfig{ID: "acct-uidplus", Provider: ProviderIMAP}, AccountSecrets{Password: "pass"})
+	var uidSet imap.UIDSet
+	uidSet.AddNum(200)
+
+	if err := prov.markAndExpungeUIDLocked(c, uidSet); err != nil {
+		t.Fatalf("支持 UIDPLUS 时定向清除失败: %v", err)
+	}
+
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if srv.presentUIDs[200] || !srv.presentUIDs[100] {
+		t.Fatalf("期望仅清除 UID=200 且保留 UID=100，实际 present=%+v", srv.presentUIDs)
+	}
+	for _, cmd := range srv.commands {
+		if strings.EqualFold(cmd, "EXPUNGE") || strings.HasPrefix(strings.ToUpper(cmd), "UID SEARCH") {
+			t.Fatalf("支持 UIDPLUS 时应直接走 UID EXPUNGE 快路径，不应发 %q，命令序列=%v", cmd, srv.commands)
+		}
 	}
 }
