@@ -1,0 +1,349 @@
+package mail
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/emersion/go-imap/v2"
+
+	"github.com/KevinXC5/plume/internal/store"
+)
+
+func TestIsRetryableIMAPErrRejectsProtocolAndBusinessErrors(t *testing.T) {
+	nonRetryable := []error{
+		context.Canceled,
+		context.DeadlineExceeded,
+		ErrUIDExpungeUnsupported,
+		ErrNoTrashFolder,
+		ErrAttachmentTooLarge,
+		&imap.Error{Type: imap.StatusResponseTypeNo, Text: "mailbox missing"},
+		&imap.Error{Type: imap.StatusResponseTypeBad, Text: "syntax error"},
+	}
+	for _, err := range nonRetryable {
+		if isRetryableIMAPErr(err) {
+			t.Fatalf("非传输类错误不应触发重连重放: %v", err)
+		}
+	}
+	if !isRetryableIMAPErr(io.EOF) {
+		t.Fatal("传输层 EOF 应判定为可安全重连的只读重试错误")
+	}
+}
+
+func TestMailDBInFlightPartsProtectedFromOrphanPrune(t *testing.T) {
+	db, err := OpenMailDB(filepath.Join(t.TempDir(), "mail.db"))
+	if err != nil {
+		t.Fatalf("OpenMailDB failed: %v", err)
+	}
+	defer db.Close()
+
+	hash := strings.Repeat("b2", 32)
+	if err := db.writePartFile(hash, []byte("png-bytes")); err != nil {
+		t.Fatalf("writePartFile failed: %v", err)
+	}
+	partPath := db.partFilePath(hash)
+
+	// 在途保护期间，即使数据库中尚无 message_images 引用，孤儿清理也不得删除该文件
+	db.pinInFlightPart(hash)
+	db.mu.Lock()
+	db.pruneOrphanPartsLocked([]string{hash})
+	db.mu.Unlock()
+	if _, err := os.Stat(partPath); err != nil {
+		t.Fatalf("受 inFlight 保护的内嵌图被并发孤儿清理误删: %v", err)
+	}
+
+	// 释放保护后再清理，无引用文件才被回收
+	db.unpinInFlightParts([]string{hash})
+	db.mu.Lock()
+	db.pruneOrphanPartsLocked([]string{hash})
+	db.mu.Unlock()
+	if _, err := os.Stat(partPath); !os.IsNotExist(err) {
+		t.Fatalf("释放保护后孤儿内嵌图应被回收，实际 stat err=%v", err)
+	}
+}
+
+type phase2StubProvider struct {
+	mu           sync.Mutex
+	syncFn       func(ctx context.Context, opts SyncOptions) (*SyncResult, error)
+	fetchBodyFn  func(ctx context.Context, remoteID string) (ParsedBody, error)
+	lastSyncOpts SyncOptions
+}
+
+func (p *phase2StubProvider) Type() ProviderType                                  { return ProviderIMAP }
+func (p *phase2StubProvider) TestConnection(context.Context) error                { return nil }
+func (p *phase2StubProvider) ListFolders(context.Context) ([]Folder, error)       { return nil, nil }
+func (p *phase2StubProvider) SetRead(context.Context, string, bool) error         { return nil }
+func (p *phase2StubProvider) SetStarred(context.Context, string, bool) error      { return nil }
+func (p *phase2StubProvider) Archive(context.Context, string) error               { return nil }
+func (p *phase2StubProvider) Unarchive(context.Context, string) error             { return nil }
+func (p *phase2StubProvider) Move(context.Context, string, string) error          { return nil }
+func (p *phase2StubProvider) Trash(context.Context, string) error                 { return nil }
+func (p *phase2StubProvider) Untrash(context.Context, string) error               { return nil }
+func (p *phase2StubProvider) PermanentDelete(context.Context, string) error       { return nil }
+func (p *phase2StubProvider) Send(context.Context, SendRequest) (*Message, error) { return nil, nil }
+func (p *phase2StubProvider) SaveDraft(context.Context, SendRequest) (*Message, error) {
+	return nil, nil
+}
+func (p *phase2StubProvider) DownloadAttachment(context.Context, string, string) ([]byte, error) {
+	return nil, errors.New("unsupported")
+}
+func (p *phase2StubProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult, error) {
+	p.mu.Lock()
+	p.lastSyncOpts = opts
+	fn := p.syncFn
+	p.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, opts)
+	}
+	return &SyncResult{SyncedAt: time.Now()}, nil
+}
+func (p *phase2StubProvider) FetchMessageBody(ctx context.Context, remoteID string) (ParsedBody, error) {
+	if p.fetchBodyFn != nil {
+		return p.fetchBodyFn(ctx, remoteID)
+	}
+	return ParsedBody{}, nil
+}
+
+func TestUIDValidityChangeDoesNotReuseOldBody(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New failed: %v", err)
+	}
+	eng, err := NewEngine(st)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	defer eng.Close()
+
+	acct := AccountConfig{ID: "acct-uidv", Provider: ProviderIMAP, Email: "uidv@example.com"}
+	prov := &phase2StubProvider{}
+	eng.mu.Lock()
+	eng.accounts = []AccountConfig{acct}
+	eng.providers[acct.ID] = prov
+	eng.folders[acct.ID] = []Folder{{ID: "INBOX", Name: "收件箱", Role: RoleInbox, UIDValidity: 100}}
+	eng.folderUIDValidity[acct.ID+"\x00INBOX"] = 100
+	eng.messages[acct.ID] = []Message{
+		{
+			ID:             acct.ID + ":INBOX\x001",
+			RemoteID:       "INBOX\x001",
+			AccountID:      acct.ID,
+			Subject:        "旧邮件主题",
+			BodyText:       "这是旧邮箱代际的私密正文",
+			BodyFullLoaded: true,
+			FolderIDs:      []string{"INBOX"},
+			FolderRole:     RoleInbox,
+			Date:           time.Now().Add(-time.Hour),
+		},
+	}
+	eng.mu.Unlock()
+
+	// 远端邮箱重建：UIDVALIDITY 从 100 变为 200，并复用了 UID=1
+	prov.syncFn = func(_ context.Context, opts SyncOptions) (*SyncResult, error) {
+		if opts.OnUIDValidityChanged != nil {
+			opts.OnUIDValidityChanged(200)
+		}
+		newMsg := Message{
+			ID:            acct.ID + ":INBOX\x001",
+			RemoteID:      "INBOX\x001",
+			AccountID:     acct.ID,
+			Subject:       "新邮件主题",
+			BodyText:      "全新邮箱代际的正文内容",
+			BodyTruncated: true,
+			FolderIDs:     []string{"INBOX"},
+			FolderRole:    RoleInbox,
+			Date:          time.Now(),
+		}
+		if opts.OnBatch != nil {
+			opts.OnBatch([]Message{newMsg})
+		}
+		return &SyncResult{
+			Messages:      []Message{newMsg},
+			TotalMessages: 1,
+			OldestSeq:     1,
+			OldestUID:     1,
+			UIDValidity:   200,
+			SyncedAt:      time.Now(),
+		}, nil
+	}
+
+	if _, err := eng.SyncAccount(context.Background(), acct.ID, SyncOptions{FolderID: "INBOX"}); err != nil {
+		t.Fatalf("SyncAccount failed: %v", err)
+	}
+	msgs := eng.AllMessages()
+	if len(msgs) != 1 {
+		t.Fatalf("期望 1 封邮件，实际 %d", len(msgs))
+	}
+	if strings.Contains(msgs[0].BodyText, "旧邮箱代际") || msgs[0].BodyText != "全新邮箱代际的正文内容" {
+		t.Fatalf("UIDVALIDITY 变更后绝不能复用旧正文，实际 BodyText=%q", msgs[0].BodyText)
+	}
+}
+
+func TestRemoveAccountPreventsInFlightSyncResurrection(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New failed: %v", err)
+	}
+	eng, err := NewEngine(st)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	defer eng.Close()
+
+	acct := AccountConfig{ID: "acct-rm", Provider: ProviderIMAP, Email: "rm@example.com"}
+	inSync := make(chan struct{})
+	proceed := make(chan struct{})
+	prov := &phase2StubProvider{
+		syncFn: func(_ context.Context, opts SyncOptions) (*SyncResult, error) {
+			close(inSync)
+			<-proceed
+			msg := Message{
+				ID:         acct.ID + ":INBOX\x009",
+				RemoteID:   "INBOX\x009",
+				AccountID:  acct.ID,
+				Subject:    "不应复活的邮件",
+				FolderIDs:  []string{"INBOX"},
+				FolderRole: RoleInbox,
+				Date:       time.Now(),
+			}
+			if opts.OnBatch != nil {
+				opts.OnBatch([]Message{msg})
+			}
+			return &SyncResult{Messages: []Message{msg}, SyncedAt: time.Now()}, nil
+		},
+	}
+	eng.mu.Lock()
+	eng.accounts = []AccountConfig{acct}
+	eng.providers[acct.ID] = prov
+	eng.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = eng.SyncAccount(context.Background(), acct.ID, SyncOptions{FolderID: "INBOX"})
+	}()
+
+	<-inSync
+	if err := eng.RemoveAccount(acct.ID); err != nil {
+		t.Fatalf("RemoveAccount failed: %v", err)
+	}
+	close(proceed)
+	<-done
+
+	for _, m := range eng.AllMessages() {
+		if m.AccountID == acct.ID {
+			t.Fatalf("已删除账号的邮件在途同步后被复活: %+v", m)
+		}
+	}
+}
+
+func TestLoadOlderMessagesUsesStableBeforeUID(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New failed: %v", err)
+	}
+	eng, err := NewEngine(st)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	defer eng.Close()
+
+	acct := AccountConfig{ID: "acct-uidpage", Provider: ProviderIMAP, Email: "page@example.com"}
+	prov := &phase2StubProvider{
+		syncFn: func(_ context.Context, opts SyncOptions) (*SyncResult, error) {
+			return &SyncResult{
+				Messages: []Message{{
+					ID:         acct.ID + ":INBOX\x0080",
+					RemoteID:   "INBOX\x0080",
+					AccountID:  acct.ID,
+					FolderIDs:  []string{"INBOX"},
+					FolderRole: RoleInbox,
+					Date:       time.Now().Add(-2 * time.Hour),
+				}},
+				TotalMessages: 200,
+				OldestSeq:     50,
+				OldestUID:     80,
+				HasMore:       true,
+				SyncedAt:      time.Now(),
+			}, nil
+		},
+	}
+	eng.mu.Lock()
+	eng.accounts = []AccountConfig{acct}
+	eng.providers[acct.ID] = prov
+	eng.folderPages[acct.ID+"\x00INBOX"] = FolderPageState{
+		TotalMessages: 200,
+		OldestSeq:     100,
+		OldestUID:     120,
+		HasMore:       true,
+	}
+	eng.mu.Unlock()
+
+	if _, _, err := eng.LoadOlderMessages(context.Background(), acct.ID, "INBOX", 30, nil); err != nil {
+		t.Fatalf("LoadOlderMessages failed: %v", err)
+	}
+	prov.mu.Lock()
+	gotBeforeUID := prov.lastSyncOpts.BeforeUID
+	gotBeforeSeq := prov.lastSyncOpts.BeforeSeq
+	prov.mu.Unlock()
+	if gotBeforeUID != 120 || gotBeforeSeq != 0 {
+		t.Fatalf("有稳定 OldestUID 时应使用 BeforeUID=120 分页而非序列号，实际 BeforeUID=%d BeforeSeq=%d", gotBeforeUID, gotBeforeSeq)
+	}
+	page := eng.FolderPage(acct.ID, "INBOX")
+	if page.OldestUID != 80 {
+		t.Fatalf("翻页后 OldestUID 应前移至 80，实际 %d", page.OldestUID)
+	}
+}
+
+func TestEnsureFullMessagePreservesConcurrentReadState(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New failed: %v", err)
+	}
+	eng, err := NewEngine(st)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	defer eng.Close()
+
+	acct := AccountConfig{ID: "acct-full", Provider: ProviderIMAP, Email: "full@example.com"}
+	msgID := acct.ID + ":INBOX\x005"
+	prov := &phase2StubProvider{
+		fetchBodyFn: func(_ context.Context, _ string) (ParsedBody, error) {
+			// 模拟拉取完整正文期间，用户已将该邮件标为已读并加星
+			eng.mu.Lock()
+			eng.messages[acct.ID][0].Unread = false
+			eng.messages[acct.ID][0].Starred = true
+			eng.mu.Unlock()
+			return ParsedBody{Text: "完整补拉正文内容", HTML: "<p>完整补拉正文内容</p>"}, nil
+		},
+	}
+	eng.mu.Lock()
+	eng.accounts = []AccountConfig{acct}
+	eng.providers[acct.ID] = prov
+	eng.messages[acct.ID] = []Message{{
+		ID:            msgID,
+		RemoteID:      "INBOX\x005",
+		AccountID:     acct.ID,
+		Unread:        true,
+		Starred:       false,
+		BodyTruncated: true,
+		FolderIDs:     []string{"INBOX"},
+		FolderRole:    RoleInbox,
+		Date:          time.Now(),
+	}}
+	eng.mu.Unlock()
+
+	updated, ok, err := eng.EnsureFullMessage(context.Background(), acct.ID, msgID)
+	if err != nil || !ok || updated == nil {
+		t.Fatalf("EnsureFullMessage failed: ok=%v err=%v", ok, err)
+	}
+	if updated.Unread || !updated.Starred || !updated.BodyFullLoaded {
+		t.Fatalf("EnsureFullMessage 回写不得覆盖并发已读/加星状态: Unread=%v Starred=%v Full=%v", updated.Unread, updated.Starred, updated.BodyFullLoaded)
+	}
+}

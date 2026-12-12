@@ -261,7 +261,7 @@ func TestIMAPProviderExpiredContextDoesNotResetHealthyConn(t *testing.T) {
 	defer cancel()
 
 	p.poolMu.Lock()
-	err := p.runInPoolLocked(expiredCtx, func(_ *imapclient.Client, _ deadlineCloser) error {
+	err := p.runInPoolLocked(expiredCtx, true, func(_ *imapclient.Client, _ deadlineCloser) error {
 		t.Fatal("expired context should not execute callback")
 		return nil
 	})

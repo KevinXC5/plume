@@ -393,14 +393,21 @@ func (mw *managedAutoHeightWebView) LoadHTML(rawHTML string, dark bool) {
 		return
 	}
 	seq := mw.loadSeq.Add(1)
-	mw.heightSig.Set(mw.initHeight)
+	if mw.model != nil {
+		mw.model.dispatch(func() {
+			mw.heightSig.Set(mw.initHeight)
+		})
+	} else {
+		mw.heightSig.Set(mw.initHeight)
+	}
 	blockRemote := mw.model.blockRemoteImages.Peek()
+	smartisan := mw.model != nil && mw.model.IsSmartisanPeek()
 	go func() {
 		if mw.loadSeq.Load() != seq {
 			return
 		}
 		wrapped := mail.WrapEmailHTMLWithOptions(rawHTML, dark, seq, blockRemote)
-		if dark && mw.model != nil && mw.model.IsSmartisanPeek() {
+		if dark && smartisan {
 			wrapped = strings.ReplaceAll(wrapped, "#1A1B1E", "#25262A")
 		}
 		mw.loadWrappedHTML(seq, wrapped)
@@ -413,8 +420,15 @@ func (mw *managedAutoHeightWebView) LoadMessageHTML(msg mail.Message, dark bool)
 	}
 	mw.CancelRelease()
 	seq := mw.loadSeq.Add(1)
-	mw.heightSig.Set(mw.initHeight)
+	if mw.model != nil {
+		mw.model.dispatch(func() {
+			mw.heightSig.Set(mw.initHeight)
+		})
+	} else {
+		mw.heightSig.Set(mw.initHeight)
+	}
 	blockRemote := mw.model.blockRemoteImages.Peek()
+	smartisan := mw.model != nil && mw.model.IsSmartisanPeek()
 	go func() {
 		if mw.loadSeq.Load() != seq {
 			return
@@ -428,7 +442,7 @@ func (mw *managedAutoHeightWebView) LoadMessageHTML(msg mail.Message, dark bool)
 			return
 		}
 		wrapped := mail.WrapEmailHTMLWithOptions(rawHTML, dark, seq, blockRemote)
-		if dark && mw.model != nil && mw.model.IsSmartisanPeek() {
+		if dark && smartisan {
 			wrapped = strings.ReplaceAll(wrapped, "#1A1B1E", "#25262A")
 		}
 		mw.loadWrappedHTML(seq, wrapped)
@@ -671,6 +685,7 @@ func Run(opts RunOptions) error {
 
 	mygo.App.OnReady(func() {
 		model.notifySysSupported.Set(mygo.NotificationsSupported())
+		model.refreshBgSnapshot()
 		applyThemeMode(model.themeMode.Peek())
 		// 跟随系统外观模式时，实时响应 macOS 深/浅色切换并同步 Dock 双图标
 		mygo.Theme.OnUpdated(func() {
@@ -714,7 +729,9 @@ func Run(opts RunOptions) error {
 				return
 			}
 			saveGeomTimer = time.AfterFunc(300*time.Millisecond, func() {
-				model.SavePrefs()
+				model.dispatch(func() {
+					model.SavePrefs()
+				})
 			})
 			saveGeomMu.Unlock()
 		}
@@ -885,97 +902,101 @@ func Run(opts RunOptions) error {
 			return win != nil && !win.IsDestroyed() && win.IsVisible() && !win.IsMinimized() && win.IsFocused()
 		}
 
-		// 绑定新邮件到达回调（由 IMAP IDLE 实时推送、后台定时同步与手动刷新统一去重触发）：
-		// 毫秒级刷新列表，并按窗口前后台状态智能分流应用内弹窗与系统桌面通知，避免双重提醒重叠
-		pushCtx, pushCancel := context.WithCancel(context.Background())
-		engine.SetOnNewMail(func(ev mail.NewMailEvent) {
-			model.reloadFromEngine()
-			if len(ev.Messages) == 0 {
-				return
-			}
-			notifyOn := model.notifyEnabled.Peek()
-			sysOn := model.notifySystem.Peek()
-			inAppOn := model.notifyInAppPopup.Peek()
-			sysSupported := model.notifySysSupported.Peek() || mygo.NotificationsSupported()
-			windowActive := isMainWindowActive()
-			showInApp, sendSystem := resolveNewMailNotifyChannels(notifyOn, sysOn, sysSupported, inAppOn, windowActive)
-			acctLabel := strings.TrimSpace(ev.Account.Label)
-			if acctLabel == "" {
-				acctLabel = string(ev.Account.Provider)
-			}
-			log.Printf("[notify] 收到 %d 封新未读邮件 (account=%s, enabled=%v, system=%v, supported=%v, inApp=%v, active=%v -> showInApp=%v, sendSystem=%v)",
-				len(ev.Messages), acctLabel, notifyOn, sysOn, sysSupported, inAppOn, windowActive, showInApp, sendSystem)
-			if !showInApp && !sendSystem {
-				return
-			}
-			previewOn := model.notifyPreview.Peek()
-			if showInApp {
-				popupEv := ev
-				if !previewOn {
-					msgsCopy := make([]mail.Message, len(ev.Messages))
-					copy(msgsCopy, ev.Messages)
-					for i := range msgsCopy {
-						msgsCopy[i].Snippet = "已隐藏正文预览"
+		// 演示模式（--demo）严禁接入真实邮箱的实时推送、新邮件通知与后台自动同步，彻底杜绝真实邮件泄漏到演示界面。
+		if !opts.ForceDemo {
+			// 绑定新邮件到达回调（由 IMAP IDLE 实时推送、后台定时同步与手动刷新统一去重触发）：
+			// 毫秒级刷新列表，并按窗口前后台状态智能分流应用内弹窗与系统桌面通知，避免双重提醒重叠
+			pushCtx, pushCancel := context.WithCancel(context.Background())
+			engine.SetOnNewMail(func(ev mail.NewMailEvent) {
+				model.reloadFromEngine()
+				if len(ev.Messages) == 0 {
+					return
+				}
+				snap := model.BackgroundSnapshot()
+				notifyOn := snap.NotifyEnabled
+				sysOn := snap.NotifySystem
+				inAppOn := snap.NotifyInAppPopup
+				sysSupported := snap.NotifySysSupported || mygo.NotificationsSupported()
+				windowActive := isMainWindowActive()
+				showInApp, sendSystem := resolveNewMailNotifyChannels(notifyOn, sysOn, sysSupported, inAppOn, windowActive)
+				acctLabel := strings.TrimSpace(ev.Account.Label)
+				if acctLabel == "" {
+					acctLabel = string(ev.Account.Provider)
+				}
+				log.Printf("[notify] 收到 %d 封新未读邮件 (account=%s, enabled=%v, system=%v, supported=%v, inApp=%v, active=%v -> showInApp=%v, sendSystem=%v)",
+					len(ev.Messages), acctLabel, notifyOn, sysOn, sysSupported, inAppOn, windowActive, showInApp, sendSystem)
+				if !showInApp && !sendSystem {
+					return
+				}
+				previewOn := snap.NotifyPreview
+				if showInApp {
+					popupEv := ev
+					if !previewOn {
+						msgsCopy := make([]mail.Message, len(ev.Messages))
+						copy(msgsCopy, ev.Messages)
+						for i := range msgsCopy {
+							msgsCopy[i].Snippet = "已隐藏正文预览"
+						}
+						popupEv.Messages = msgsCopy
 					}
-					popupEv.Messages = msgsCopy
+					model.ShowNewMailPopup(popupEv)
 				}
-				model.ShowNewMailPopup(popupEv)
-			}
-			first := ev.Messages[0]
-			if sendSystem {
-				sender := strings.TrimSpace(first.FromName)
-				if sender == "" {
-					sender = strings.TrimSpace(first.FromEmail)
-				}
-				if sender == "" {
-					sender = "新邮件"
-				}
-				title := sender
-				if acctLabel != "" {
-					title = sender + " · " + acctLabel
-				}
-				sub := strings.TrimSpace(first.Subject)
-				if sub == "" {
-					sub = "（无主题）"
-				}
-				body := first.Snippet
-				if !previewOn {
-					body = "您收到新邮件"
-				}
-				if len(ev.Messages) > 1 {
-					body = sender + " 等发来 " + strconv.Itoa(len(ev.Messages)) + " 封新邮件"
-				}
-				n := mygo.NewNotification(mygo.NotificationOptions{
-					ID:       mailNotifyIDPrefix + first.ID,
-					Title:    title,
-					Subtitle: sub,
-					Body:     body,
-					Silent:   !model.notifySound.Peek(),
-					Group:    "plume-new-mail",
-				})
-				// 跳转由全局 App.OnNotificationClick 统一承接，此处仅在点击后撤掉通知中心该条目
-				n.OnClick(func() {
-					n.Close()
-				})
-				go func(msgID, label string) {
-					ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-					defer cancel()
-					if err := n.ShowContext(ctx); err != nil {
-						log.Printf("[notify] 发送系统通知失败 (account=%s, id=%s): %v", label, msgID, err)
-						return
+				first := ev.Messages[0]
+				if sendSystem {
+					sender := strings.TrimSpace(first.FromName)
+					if sender == "" {
+						sender = strings.TrimSpace(first.FromEmail)
 					}
-					log.Printf("[notify] 系统通知已投递 (account=%s, id=%s)", label, msgID)
-				}(first.ID, acctLabel)
-			}
-		})
-		engine.StartRealtimePush(pushCtx)
-		go func() {
-			<-model.stopCh
-			pushCancel()
-		}()
+					if sender == "" {
+						sender = "新邮件"
+					}
+					title := sender
+					if acctLabel != "" {
+						title = sender + " · " + acctLabel
+					}
+					sub := strings.TrimSpace(first.Subject)
+					if sub == "" {
+						sub = "（无主题）"
+					}
+					body := first.Snippet
+					if !previewOn {
+						body = "您收到新邮件"
+					}
+					if len(ev.Messages) > 1 {
+						body = sender + " 等发来 " + strconv.Itoa(len(ev.Messages)) + " 封新邮件"
+					}
+					n := mygo.NewNotification(mygo.NotificationOptions{
+						ID:       mailNotifyIDPrefix + first.ID,
+						Title:    title,
+						Subtitle: sub,
+						Body:     body,
+						Silent:   !snap.NotifySound,
+						Group:    "plume-new-mail",
+					})
+					// 跳转由全局 App.OnNotificationClick 统一承接，此处仅在点击后撤掉通知中心该条目
+					n.OnClick(func() {
+						n.Close()
+					})
+					go func(msgID, label string) {
+						ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+						defer cancel()
+						if err := n.ShowContext(ctx); err != nil {
+							log.Printf("[notify] 发送系统通知失败 (account=%s, id=%s): %v", label, msgID, err)
+							return
+						}
+						log.Printf("[notify] 系统通知已投递 (account=%s, id=%s)", label, msgID)
+					}(first.ID, acctLabel)
+				}
+			})
+			engine.StartRealtimePush(pushCtx)
+			go func() {
+				<-model.stopCh
+				pushCancel()
+			}()
 
-		// 启动后延迟 1.5 秒静默增量同步已有真实账号，随后按用户设置的同步频率低频兜底同步（零高 CPU 负载）
-		go startAutoSyncLoop(model)
+			// 启动后延迟 1.5 秒静默增量同步已有真实账号，随后按用户设置的同步频率低频兜底同步（零高 CPU 负载）
+			go startAutoSyncLoop(model)
+		}
 		// 启动后台签名增量更新检查
 		upMgr.StartBackground(model.stopCh)
 	})
@@ -1056,14 +1077,15 @@ func startAutoSyncLoop(m *MailModel) {
 		case <-m.stopCh:
 			return
 		case <-ticker.C:
-			mins := m.autoSyncMinutes.Peek()
+			snap := m.BackgroundSnapshot()
+			mins := snap.AutoSyncMinutes
 			if mins <= 0 {
 				continue
 			}
 			if time.Since(lastSyncAt) < time.Duration(mins)*time.Minute-2*time.Second {
 				continue
 			}
-			if len(m.engine.Accounts()) > 0 && !m.syncing.Peek() {
+			if len(m.engine.Accounts()) > 0 && !snap.Syncing {
 				lastSyncAt = time.Now()
 				ctx, cancel := context.WithTimeout(loopCtx, 50*time.Second)
 				n, _ := m.engine.SyncAll(ctx)

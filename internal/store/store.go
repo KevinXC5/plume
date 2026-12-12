@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 )
@@ -21,8 +23,12 @@ const (
 	appDirName        = "Plume"
 	secretServiceName = "com.kevinxc.plume"
 	vaultFileName     = "vault.enc"
+	vaultKeyFileName  = "vault.key"
 	vaultKeySalt      = "com.kevinxc.plume.vault.v1"
 )
+
+// ErrVaultCorrupted 表示本地加密保险箱无法解密或数据已损坏，禁止自动清空覆写已有凭据。
+var ErrVaultCorrupted = errors.New("本地凭据保险箱无法解密或已损坏，已保留原文件未覆写")
 
 // AccountSignature 保存单个邮箱账号的独立邮件签名配置。
 type AccountSignature struct {
@@ -238,9 +244,13 @@ func (s *Store) saveJSONLocked(relPath string, src any) error {
 	return s.writeFileAtomicLocked(relPath, data)
 }
 
-// writeFileAtomicLocked 通过临时文件 + 0600 权限 + 原子重命名落盘，避免写入中断破坏数据。
+// writeFileAtomicLocked 通过临时文件 + 0600 权限 + fsync + 原子重命名落盘，避免写入中断破坏数据。
 func (s *Store) writeFileAtomicLocked(relPath string, data []byte) error {
-	full := filepath.Join(s.rootDir, relPath)
+	cleanRoot := filepath.Clean(s.rootDir)
+	full := filepath.Clean(filepath.Join(cleanRoot, relPath))
+	if full != cleanRoot && !strings.HasPrefix(full, cleanRoot+string(filepath.Separator)) {
+		return fmt.Errorf("非法存储路径: %q", relPath)
+	}
 	if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
 		return err
 	}
@@ -260,6 +270,9 @@ func (s *Store) writeFileAtomicLocked(relPath string, data []byte) error {
 		return err
 	}
 	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
 		return err
 	}
 	if err := tmp.Close(); err != nil {
@@ -363,16 +376,62 @@ func (s *Store) SavePrefs(p Prefs) error {
 	return s.SaveJSON("prefs.json", p)
 }
 
-// deriveVaultKey 结合用户主目录、主机名、数据目录与固定应用盐派生 32 字节 AES-256 密钥。
-func (s *Store) deriveVaultKey() []byte {
+// deriveLegacyVaultKey 仅用于向后兼容读取旧版基于主机名派生的 vault.enc，读取成功后立即迁移到独立随机主密钥。
+func (s *Store) deriveLegacyVaultKey() []byte {
 	home, _ := os.UserHomeDir()
 	host, _ := os.Hostname()
 	sum := sha256.Sum256([]byte(vaultKeySalt + "\x00" + home + "\x00" + host + "\x00" + s.rootDir))
 	return sum[:]
 }
 
+// deriveMasterVaultKey 结合 32 字节真随机主密钥与应用盐派生 AES-256 密钥，不再依赖易变的 os.Hostname()。
+func (s *Store) deriveMasterVaultKey(master []byte) []byte {
+	h := sha256.New()
+	h.Write([]byte(vaultKeySalt + ".v2\x00"))
+	h.Write(master)
+	return h.Sum(nil)
+}
+
+func (s *Store) readMasterKeyLocked() ([]byte, error) {
+	raw, err := os.ReadFile(filepath.Join(s.rootDir, vaultKeyFileName))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) != 32 {
+		return nil, fmt.Errorf("保险箱主密钥长度非法")
+	}
+	return raw, nil
+}
+
+func (s *Store) loadOrCreateMasterKeyLocked() ([]byte, error) {
+	if raw, err := s.readMasterKeyLocked(); err == nil {
+		return raw, nil
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	master := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, master); err != nil {
+		return nil, err
+	}
+	if err := s.writeFileAtomicLocked(vaultKeyFileName, master); err != nil {
+		return nil, err
+	}
+	return master, nil
+}
+
+// backupCorruptVaultLocked 在保险箱无法解密时留存一份 0600 备份，避免现场丢失。
+func (s *Store) backupCorruptVaultLocked() {
+	src := filepath.Join(s.rootDir, vaultFileName)
+	raw, err := os.ReadFile(src)
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	bakName := fmt.Sprintf("%s.corrupt.%d.bak", vaultFileName, time.Now().Unix())
+	_ = s.writeFileAtomicLocked(bakName, raw)
+}
+
 // SetSecret 保存敏感凭据至内存缓存与本地 AES-256-GCM 加密保险箱（vault.enc，0600 权限）。
-// 不再写入系统钥匙串，彻底避免 macOS ad-hoc 重编译后反复弹出钥匙串授权框。
+// 若现有保险箱损坏或解密失败，严禁静默清空覆写，而是保留原文件并显式返回错误。
 func (s *Store) SetSecret(key string, val []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -382,7 +441,8 @@ func (s *Store) SetSecret(key string, val []byte) error {
 	cp := append([]byte(nil), val...)
 	m, err := s.loadVaultMapLocked()
 	if err != nil {
-		m = map[string][]byte{}
+		s.backupCorruptVaultLocked()
+		return fmt.Errorf("%w: %v", ErrVaultCorrupted, err)
 	}
 	m[key] = cp
 	if err := s.saveVaultMapLocked(m); err != nil {
@@ -394,7 +454,7 @@ func (s *Store) SetSecret(key string, val []byte) error {
 
 // GetSecret 读取敏感凭据，依次检查：
 // 1. 内存缓存 memSecrets；
-// 2. 本地 AES-256-GCM 加密保险箱 vault.enc；
+// 2. 本地 AES-256-GCM 加密保险箱 vault.enc（支持旧主机名派生密钥平滑迁移）；
 // 3. 旧版明文回退文件 secrets.json（命中后自动迁移至 vault.enc）；
 // 4. 系统钥匙串一次性兼容迁移（成功后立刻写入 vault.enc，之后不再访问钥匙串）。
 func (s *Store) GetSecret(key string) ([]byte, error) {
@@ -420,21 +480,19 @@ func (s *Store) GetSecret(key string) ([]byte, error) {
 		}
 	}
 
-	// 兼容旧版明文 secrets.json，命中后迁移写入加密保险箱
+	// 兼容旧版明文 secrets.json，命中后迁移写入加密保险箱（若保险箱损坏绝不覆写原文件）
 	fallback := s.loadFallbackMapLocked()
 	if raw, ok := fallback[key]; ok {
 		cp := []byte(raw)
-		m, err := s.loadVaultMapLocked()
-		if err != nil {
-			m = map[string][]byte{}
-		}
-		m[key] = cp
-		if err := s.saveVaultMapLocked(m); err == nil {
-			delete(fallback, key)
-			if len(fallback) == 0 {
-				_ = os.Remove(filepath.Join(s.rootDir, "secrets.json"))
-			} else {
-				_ = s.saveJSONLocked("secrets.json", fallback)
+		if m, err := s.loadVaultMapLocked(); err == nil {
+			m[key] = cp
+			if err := s.saveVaultMapLocked(m); err == nil {
+				delete(fallback, key)
+				if len(fallback) == 0 {
+					_ = os.Remove(filepath.Join(s.rootDir, "secrets.json"))
+				} else {
+					_ = s.saveJSONLocked("secrets.json", fallback)
+				}
 			}
 		}
 		s.memSecrets[key] = cp
@@ -459,12 +517,10 @@ func (s *Store) GetSecret(key string) ([]byte, error) {
 		if s.memSecrets == nil {
 			s.memSecrets = map[string][]byte{}
 		}
-		m, loadErr := s.loadVaultMapLocked()
-		if loadErr != nil {
-			m = map[string][]byte{}
+		if m, loadErr := s.loadVaultMapLocked(); loadErr == nil {
+			m[key] = cp
+			_ = s.saveVaultMapLocked(m)
 		}
-		m[key] = cp
-		_ = s.saveVaultMapLocked(m)
 		s.memSecrets[key] = cp
 		s.mu.Unlock()
 		return append([]byte(nil), cp...), nil
@@ -511,19 +567,8 @@ func (s *Store) DeleteSecret(key string) error {
 	return firstErr
 }
 
-// loadVaultMapLocked 解密读取 vault.enc；文件不存在时返回空映射。
-func (s *Store) loadVaultMapLocked() (map[string][]byte, error) {
-	raw, err := os.ReadFile(filepath.Join(s.rootDir, vaultFileName))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return map[string][]byte{}, nil
-		}
-		return nil, err
-	}
-	if len(raw) == 0 {
-		return map[string][]byte{}, nil
-	}
-	block, err := aes.NewCipher(s.deriveVaultKey())
+func decryptVaultBytes(raw, key []byte) (map[string][]byte, error) {
+	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
 	}
@@ -547,13 +592,48 @@ func (s *Store) loadVaultMapLocked() (map[string][]byte, error) {
 	return m, nil
 }
 
-// saveVaultMapLocked 使用 AES-256-GCM 加密并原子写入 vault.enc（权限 0600）。
+// loadVaultMapLocked 解密读取 vault.enc；文件不存在时返回空映射；兼容旧版主机名派生密钥并平滑升级到独立随机主密钥。
+func (s *Store) loadVaultMapLocked() (map[string][]byte, error) {
+	raw, err := os.ReadFile(filepath.Join(s.rootDir, vaultFileName))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return map[string][]byte{}, nil
+		}
+		return nil, err
+	}
+	if len(raw) == 0 {
+		return map[string][]byte{}, nil
+	}
+	var primaryErr error
+	if master, merr := s.readMasterKeyLocked(); merr == nil {
+		m, derr := decryptVaultBytes(raw, s.deriveMasterVaultKey(master))
+		if derr == nil {
+			return m, nil
+		}
+		primaryErr = derr
+	}
+	// 兼容旧版基于主机名派生的 vault.enc，解密成功后自动无缝迁移至独立随机主密钥
+	if m, lerr := decryptVaultBytes(raw, s.deriveLegacyVaultKey()); lerr == nil {
+		_ = s.saveVaultMapLocked(m)
+		return m, nil
+	} else if primaryErr != nil {
+		return nil, primaryErr
+	} else {
+		return nil, lerr
+	}
+}
+
+// saveVaultMapLocked 使用独立随机主密钥（AES-256-GCM）加密并原子写入 vault.enc（权限 0600）。
 func (s *Store) saveVaultMapLocked(m map[string][]byte) error {
+	master, err := s.loadOrCreateMasterKeyLocked()
+	if err != nil {
+		return err
+	}
 	plaintext, err := json.Marshal(m)
 	if err != nil {
 		return err
 	}
-	block, err := aes.NewCipher(s.deriveVaultKey())
+	block, err := aes.NewCipher(s.deriveMasterVaultKey(master))
 	if err != nil {
 		return err
 	}

@@ -21,11 +21,14 @@ const (
 )
 
 var (
-	// 兜底脱敏规则：防止第三方库或错误堆栈意外带出 OAuth 令牌、授权码或密码。
-	reQuerySecret = regexp.MustCompile(`(?i)([?&](?:password|token|access_token|refresh_token|client_secret|code|secret)=)([^&\s"']+)`)
+	// 兜底脱敏规则：防止第三方库、HTTP 头、IMAP/SMTP 命令或错误堆栈意外带出 OAuth 令牌、API Key、授权码或密码。
+	reQuerySecret = regexp.MustCompile(`(?i)([?&](?:password|passwd|token|access_token|refresh_token|client_secret|code|secret|api_key|apikey)=)([^&\s"']+)`)
 	reURLAuth     = regexp.MustCompile(`(https?://|socks5h?://|imaps?://|smtps?://)([^:@\s/]+):([^@\s/]+)@`)
-	reBearerToken = regexp.MustCompile(`(?i)(Bearer\s+)([A-Za-z0-9._\-]{8,})`)
-	reJSONSecret  = regexp.MustCompile(`(?i)("(?:access_token|refresh_token|client_secret|password|authCode)"\s*:\s*")([^"]+)(")`)
+	reAuthHeader  = regexp.MustCompile(`(?i)((?:Proxy-)?Authorization\s*:\s*(?:Basic|Digest|Bearer)\s+)([A-Za-z0-9._\-+/=]+)`)
+	reBearerToken = regexp.MustCompile(`(?i)(Bearer\s+)([A-Za-z0-9._\-+/=]{8,})`)
+	reMailAuth    = regexp.MustCompile(`(?i)(\b(?:AUTH\s+PLAIN|AUTH\s+LOGIN|LOGIN|PASS)\s+)([^\r\n]+)`)
+	reJSONSecret  = regexp.MustCompile(`(?i)("(?:access_token|refresh_token|client_secret|password|passwd|authCode|api_key|apiKey|secret_key|secretKey|token)"\s*:\s*")([^"]+)(")`)
+	reAPIKeyToken = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_\-]{16,}|ghp_[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_\-]{20,})\b`)
 )
 
 // Options 配置日志初始化参数。
@@ -128,8 +131,11 @@ func Sanitize(s string) string {
 	}
 	s = reQuerySecret.ReplaceAllString(s, "${1}***")
 	s = reURLAuth.ReplaceAllString(s, "${1}${2}:***@")
+	s = reAuthHeader.ReplaceAllString(s, "${1}***")
 	s = reBearerToken.ReplaceAllString(s, "${1}***")
+	s = reMailAuth.ReplaceAllString(s, "${1}***")
 	s = reJSONSecret.ReplaceAllString(s, "${1}***${3}")
+	s = reAPIKeyToken.ReplaceAllString(s, "***")
 	return s
 }
 
@@ -209,7 +215,7 @@ func (l *Logger) Close() error {
 
 func (l *Logger) openFileLocked() error {
 	dir := filepath.Dir(l.path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("创建日志目录失败 (%s): %w", dir, err)
 	}
 	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)

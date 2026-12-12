@@ -155,6 +155,22 @@ func isLoopbackURL(rawURL string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// checkUpdateRedirect 校验更新下载跳转链，严禁从 HTTPS 降级至明文 HTTP 或跳转非法协议。
+func checkUpdateRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("更新下载重定向次数过多")
+	}
+	target := req.URL.String()
+	scheme := strings.ToLower(req.URL.Scheme)
+	if scheme != "https" && !(scheme == "http" && isLoopbackURL(target)) {
+		return fmt.Errorf("拒绝更新下载跳转至非安全协议: %q", target)
+	}
+	if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && scheme != "https" {
+		return fmt.Errorf("拒绝将 HTTPS 更新下载降级重定向至 HTTP: %q", target)
+	}
+	return nil
+}
+
 func openURLWithFallback(ctx context.Context, targetURL string, headerTimeout time.Duration) (io.ReadCloser, error) {
 	u, err := url.Parse(targetURL)
 	if err != nil || u.Host == "" {
@@ -173,7 +189,10 @@ func openURLWithFallback(ctx context.Context, targetURL string, headerTimeout ti
 			return nil, err
 		}
 		req.Header.Set("User-Agent", "mygo-updater")
-		client := &http.Client{Transport: rt.transport}
+		client := &http.Client{
+			Transport:     rt.transport,
+			CheckRedirect: checkUpdateRedirect,
+		}
 		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = fmt.Errorf("[%s] %w", rt.name, err)
@@ -299,6 +318,7 @@ func (u *UpdateManager) Check(ctx context.Context) (UpdateStatus, error) {
 	defer cancel()
 	up, err := mygo.Updater.Check(ctx)
 	if err != nil {
+		log.Printf("[updater] 检查更新失败: %v", err)
 		return UpdateStatus{}, errors.New("检查更新失败，请检查网络连接后重试")
 	}
 
@@ -350,10 +370,13 @@ func (u *UpdateManager) Install(ctx context.Context) (UpdateStatus, error) {
 	if err := u.installWithIdleTimeout(ctx, up, updateIdleTimeout); err != nil {
 		switch {
 		case errors.Is(err, context.Canceled):
+			log.Printf("[updater] 更新安装已取消 (version=%s)", up.Version)
 			return UpdateStatus{}, updateCanceledError{}
 		case errors.Is(err, context.DeadlineExceeded):
+			log.Printf("[updater] 更新下载超时 (version=%s): %v", up.Version, err)
 			return UpdateStatus{}, errors.New("更新下载超时，请稍后重试")
 		default:
+			log.Printf("[updater] 安装更新失败 (version=%s): %v", up.Version, err)
 			return UpdateStatus{}, errors.New("安装更新失败，当前版本仍可继续使用")
 		}
 	}

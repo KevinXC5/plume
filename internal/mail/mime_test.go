@@ -13,12 +13,15 @@ func TestParseAddressAndMIME(t *testing.T) {
 		t.Fatalf("unexpected parse result: %q <%s>", name, email)
 	}
 
-	raw := BuildRFC2822Message("Plume 测试", "sender@example.com", SendRequest{
+	raw, err := BuildRFC2822Message("Plume 测试", "sender@example.com", SendRequest{
 		To:       []string{"alice@example.com"},
 		Cc:       []string{"bob@example.com"},
 		Subject:  "中文主题测试",
 		BodyText: "你好，Plume 邮件正文。",
 	})
+	if err != nil {
+		t.Fatalf("BuildRFC2822Message 意外失败: %v", err)
+	}
 	if !strings.Contains(string(raw), "MIME-Version: 1.0") {
 		t.Fatalf("missing MIME header: %s", string(raw))
 	}
@@ -250,12 +253,15 @@ func TestBuildReplyQuoteHTMLAndMultipartAlternative(t *testing.T) {
 	}
 
 	// 1. 无附件：标准 multipart/alternative
-	rawAlt := BuildRFC2822Message("测试发件人", "me@example.com", SendRequest{
+	rawAlt, err := BuildRFC2822Message("测试发件人", "me@example.com", SendRequest{
 		To:       []string{"peer@example.com"},
 		Subject:  "Re: 周报",
 		BodyText: "收到，已核对指标。",
 		BodyHTML: quotedHTML,
 	})
+	if err != nil {
+		t.Fatalf("BuildRFC2822Message (alternative) 意外失败: %v", err)
+	}
 	if !strings.Contains(string(rawAlt), "multipart/alternative") {
 		t.Fatalf("带 BodyHTML 的邮件应封装 multipart/alternative，实际头=%s", string(rawAlt[:min(300, len(rawAlt))]))
 	}
@@ -272,13 +278,16 @@ func TestBuildReplyQuoteHTMLAndMultipartAlternative(t *testing.T) {
 	if err := os.WriteFile(tmpFile, []byte("attachment-data"), 0o600); err != nil {
 		t.Fatalf("write temp attachment failed: %v", err)
 	}
-	rawMixed := BuildRFC2822Message("测试发件人", "me@example.com", SendRequest{
+	rawMixed, err := BuildRFC2822Message("测试发件人", "me@example.com", SendRequest{
 		To:          []string{"peer@example.com"},
 		Subject:     "Fwd: 周报",
 		BodyText:    "请查收附件与原表格。",
 		BodyHTML:    quotedHTML,
 		Attachments: []OutgoingAttachment{{Path: tmpFile, Filename: "summary.txt", MIMEType: "text/plain"}},
 	})
+	if err != nil {
+		t.Fatalf("BuildRFC2822Message (mixed) 意外失败: %v", err)
+	}
 	if !strings.Contains(string(rawMixed), "multipart/mixed") || !strings.Contains(string(rawMixed), "multipart/alternative") {
 		t.Fatalf("带 BodyHTML 与附件的邮件应封装 multipart/mixed + multipart/alternative")
 	}
@@ -298,12 +307,15 @@ func TestBuildComposedEmailHTMLSignatureDivider(t *testing.T) {
 	if !strings.Contains(newHTML, "<hr ") || !strings.Contains(newHTML, "Alex Chen") || strings.Contains(newHTML, "--\n") {
 		t.Fatalf("新建带签名邮件应渲染标准 <hr> 水平细线且不含 --，实际=%q", newHTML)
 	}
-	raw := BuildRFC2822Message("Alex", "alex@example.com", SendRequest{
+	raw, err := BuildRFC2822Message("Alex", "alex@example.com", SendRequest{
 		To:       []string{"peer@example.com"},
 		Subject:  "方案确认",
 		BodyText: "你好，请查收方案。\n\n──────────\n" + sig,
 		BodyHTML: newHTML,
 	})
+	if err != nil {
+		t.Fatalf("BuildRFC2822Message (signature) 意外失败: %v", err)
+	}
 	if !strings.Contains(string(raw), "multipart/alternative") {
 		t.Fatalf("带签名的邮件应自动封装 multipart/alternative，确保收件端优先渲染 HTML 分割线")
 	}

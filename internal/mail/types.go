@@ -184,13 +184,15 @@ func (m Message) NeedsFullBody() bool {
 type SyncOptions struct {
 	FolderID          string                // 为空则默认同步主视图（INBOX + 最近重要邮件）
 	Query             string                // 可选远端搜索关键字
-	MaxResults        int                   // 单次最大拉取封数（默认 50）
-	PageToken         string                // 分页游标
-	BeforeSeq         uint32                // 分页拉取更早历史邮件时的上界序号：0 表示拉最新一批；>1 表示拉取序号 < BeforeSeq 的历史邮件
-	OnBatch           func(batch []Message) // 流式批次回调：每从 IMAP 拉回一小批并解析完成即刻触发
-	CachedUIDs        map[uint32]Message    // 目标文件夹本地已缓存邮件（按 IMAP UID 索引），用于轻量 UID+FLAGS 增量同步
-	CachedUIDValidity uint32                // 本地记录的目标文件夹 IMAP UIDVALIDITY（0 表示尚无记录）
-	Priority          bool                  // 为 true 时表示前台交互优先拉取：主连接繁忙时自动走独立优先短连接，不被后台预同步阻塞
+	MaxResults           int                   // 单次最大拉取封数（默认 50）
+	PageToken            string                // 分页游标
+	BeforeSeq            uint32                // 兼容字段：按序号翻页上界（优先使用 BeforeUID 避免 EXPUNGE 漂移）
+	BeforeUID            uint32                // 稳定 UID 历史分页游标：>1 时仅拉取 UID < BeforeUID 的更早历史邮件
+	OnBatch              func(batch []Message) // 流式批次回调：每从 IMAP 拉回一小批并解析完成即刻触发
+	OnUIDValidityChanged func(newVal uint32)   // 远端 UIDVALIDITY 变更回调，在首个 OnBatch 前通知上层失效旧代际正文缓存
+	CachedUIDs           map[uint32]Message    // 目标文件夹本地已缓存邮件（按 IMAP UID 索引），用于轻量 UID+FLAGS 增量同步
+	CachedUIDValidity    uint32                // 本地记录的目标文件夹 IMAP UIDVALIDITY（0 表示尚无记录）
+	Priority             bool                  // 为 true 时表示前台交互优先拉取：主连接繁忙时自动走独立优先短连接，不被后台预同步阻塞
 }
 
 // SyncResult 返回同步后的文件夹、邮件列表、分页信息与下一页游标。
@@ -200,8 +202,9 @@ type SyncResult struct {
 	NextPageToken string    `json:"nextPageToken,omitempty"`
 	SyncedAt      time.Time `json:"syncedAt"`
 	TotalMessages uint32    `json:"totalMessages,omitempty"` // 远端文件夹总邮件数
-	OldestSeq     uint32    `json:"oldestSeq,omitempty"`     // 本次拉取到达的最小序号，用于下一次继续向前翻页
-	HasMore       bool      `json:"hasMore,omitempty"`       // 是否还有更早的历史邮件（OldestSeq > 1）
+	OldestSeq     uint32    `json:"oldestSeq,omitempty"`     // 本次拉取到达的最小序号
+	OldestUID     uint32    `json:"oldestUid,omitempty"`     // 本次拉取到达的最小稳定 UID，供下次无漂移翻页
+	HasMore       bool      `json:"hasMore,omitempty"`       // 是否还有更早的历史邮件
 	UIDValidity   uint32    `json:"uidValidity,omitempty"`   // 本次 SELECT 返回的 IMAP UIDVALIDITY
 	ReusedCount   int       `json:"reusedCount,omitempty"`   // 本次增量同步直接复用的本地缓存邮件数
 	FetchedCount  int       `json:"fetchedCount,omitempty"`  // 本次从远端实际新拉取正文的邮件数

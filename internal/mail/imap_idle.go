@@ -78,7 +78,7 @@ func (p *IMAPProvider) WatchInbox(ctx context.Context, onChange func()) {
 			backoffIdx++
 		}
 		if err != nil {
-			log.Printf("[imap-idle] 账号 %s 推送连接中断，%v 后自动重连: %v", p.account.Email, delay, err)
+			log.Printf("[imap-idle] 账号 %s 推送连接中断，%v 后自动重连: %v", p.accountConfig().Email, delay, err)
 		}
 
 		timer := time.NewTimer(delay)
@@ -171,7 +171,8 @@ func (p *IMAPProvider) runIdleSession(ctx context.Context, reconnected bool, onC
 		closeClient()
 	}()
 
-	unreliableIdle := isUnreliableIdleServer(p.account)
+	acct := p.accountConfig()
+	unreliableIdle := isUnreliableIdleServer(acct)
 	var caps imap.CapSet
 	if !unreliableIdle {
 		// 部分 IMAP 服务器在 LOGIN 响应中不附带更新后的 CAPABILITY（未认证前不暴露 IDLE），
@@ -187,7 +188,7 @@ func (p *IMAPProvider) runIdleSession(ctx context.Context, reconnected bool, onC
 			}
 		}
 	}
-	useNoopPolling := shouldUseNoopPolling(p.account, caps)
+	useNoopPolling := shouldUseNoopPolling(acct, caps)
 	stable := false
 	firstSelect := true
 	needReconnectSync := reconnected
@@ -239,10 +240,10 @@ func (p *IMAPProvider) runIdleSession(ctx context.Context, reconnected bool, onC
 				stable = true
 				if unreliableIdle {
 					log.Printf("[imap-idle] 账号 %s 服务端 IDLE 不主动推送，启用 %v 轻量 NOOP 准实时探查 (messages=%d)",
-						p.account.Email, imapNoopFallbackPeriod, sel.NumMessages)
+						acct.Email, imapNoopFallbackPeriod, sel.NumMessages)
 				} else {
 					log.Printf("[imap-idle] 账号 %s 服务端未声明 IDLE 能力，启用 %v 轻量 NOOP 准实时探查 (messages=%d)",
-						p.account.Email, imapNoopFallbackPeriod, sel.NumMessages)
+						acct.Email, imapNoopFallbackPeriod, sel.NumMessages)
 				}
 			}
 			if !sleepWithContext(ctx, imapNoopFallbackPeriod) {
@@ -281,7 +282,7 @@ func (p *IMAPProvider) runIdleSession(ctx context.Context, reconnected bool, onC
 
 		if !stable {
 			stable = true
-			log.Printf("[imap-idle] 账号 %s 已建立 INBOX 实时推送通道 (messages=%d)", p.account.Email, sel.NumMessages)
+			log.Printf("[imap-idle] 账号 %s 已建立 INBOX 实时推送通道 (messages=%d)", acct.Email, sel.NumMessages)
 		}
 
 		waitErrCh := make(chan error, 1)

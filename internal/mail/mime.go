@@ -2,7 +2,9 @@ package mail
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	stdhtml "html"
 	"io"
@@ -466,11 +468,8 @@ func appendHTMLBeforeBodyClose(htmlStr, fragment string) string {
 }
 
 var (
-	reMultiBlank = regexp.MustCompile(`\n{3,}`)
+	reMultiBlank  = regexp.MustCompile(`\n{3,}`)
 	reMultiSpace  = regexp.MustCompile(`[ \t]{2,}`)
-	reScriptTag   = regexp.MustCompile(`(?is)<(script|iframe|object|embed|form)[^>]*>.*?</(script|iframe|object|embed|form)>`)
-	reSelfScript  = regexp.MustCompile(`(?is)<(script|iframe|object|embed|meta\s+http-equiv=["']?refresh)[^>]*/?>`)
-	reOnEvent     = regexp.MustCompile(`(?i)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)`)
 	reStyleBlock  = regexp.MustCompile(`(?is)<style[^>]*>.*?</style>`)
 	reBodyExtract = regexp.MustCompile(`(?is)<body[^>]*>(.*)</body>`)
 	reHeadBlock   = regexp.MustCompile(`(?is)<head[^>]*>.*?</head>`)
@@ -533,7 +532,7 @@ func maskLargeBitmapDataURIs(raw string) (string, []string) {
 				b.Grow(min(len(raw), 65536))
 			}
 			b.WriteString(raw[last:pos])
-			token := fmt.Sprintf("\x00PLUME_B64_%d\x00", len(spans))
+			token := fmt.Sprintf("__PLUME_B64_MASK_%d__", len(spans))
 			b.WriteString(token)
 			spans = append(spans, raw[pos:j])
 			last = j
@@ -559,7 +558,7 @@ func unmaskLargeBitmapDataURIs(skeleton string, spans []string) string {
 	b.Grow(len(skeleton) + extra)
 	rest := skeleton
 	for i, sp := range spans {
-		token := fmt.Sprintf("\x00PLUME_B64_%d\x00", i)
+		token := fmt.Sprintf("__PLUME_B64_MASK_%d__", i)
 		idx := strings.Index(rest, token)
 		if idx < 0 {
 			continue
@@ -609,12 +608,190 @@ func RewriteInlineImageRefs(rawHTML, prefix string) string {
 	return b.String()
 }
 
-// SanitizeHTML 清理潜在危险脚本、iframe 与事件属性，保留邮件原有美观排版。
+// dangerousEmailTags 邮件正文中必须整棵移除的高危标签（彻底封堵 XSS、元刷新、表单劫持与 base 劫持）。
+var dangerousEmailTags = map[string]struct{}{
+	"script":           {},
+	"iframe":           {},
+	"frame":            {},
+	"frameset":         {},
+	"object":           {},
+	"embed":            {},
+	"applet":           {},
+	"form":             {},
+	"base":             {},
+	"meta":             {},
+	"link":             {},
+	"title":            {},
+	"foreignobject":    {},
+	"animate":          {},
+	"animatemotion":    {},
+	"animatetransform": {},
+	"set":              {},
+}
+
+// isSafeEmailURL 校验邮件属性中的 URL 协议，阻断 javascript:/vbscript:/data:text/html/SVG 脚本等攻击向量。
+func isSafeEmailURL(raw string) bool {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c <= 0x20 || c == 0x7f {
+			continue
+		}
+		b.WriteByte(c)
+	}
+	norm := strings.ToLower(b.String())
+	if norm == "" || strings.HasPrefix(norm, "#") || strings.HasPrefix(norm, "/") || strings.HasPrefix(norm, "__plume_b64_mask_") {
+		return true
+	}
+	for _, allowed := range []string{
+		"http://",
+		"https://",
+		"mailto:",
+		"tel:",
+		"cid:",
+		"plume-img://",
+		"data:image/png;",
+		"data:image/jpeg;",
+		"data:image/jpg;",
+		"data:image/gif;",
+		"data:image/webp;",
+		"data:image/bmp;",
+		"data:image/avif;",
+		"data:image/x-icon;",
+		"data:image/vnd.microsoft.icon;",
+		"data:image/tiff;",
+	} {
+		if strings.HasPrefix(norm, allowed) {
+			return true
+		}
+	}
+	// 不含协议分隔符的相对路径放行；含未知/危险协议（如 javascript:、vbscript:、data:text/html）一律拒绝
+	return !strings.Contains(norm, ":")
+}
+
+func isSafeEmailSrcset(raw string) bool {
+	for _, entry := range strings.Split(raw, ",") {
+		fields := strings.Fields(strings.TrimSpace(entry))
+		if len(fields) == 0 {
+			continue
+		}
+		if !isSafeEmailURL(fields[0]) {
+			return false
+		}
+	}
+	return true
+}
+
+// isValidEmailTagName 仅允许标准 ASCII 字母、数字与连字符构成的 HTML 标签名，
+// 防止 HTML5 解析器将 `<scr<script>` 等畸形输入保留为含 `<` 的自定义元素。
+func isValidEmailTagName(tag string) bool {
+	if tag == "" {
+		return false
+	}
+	for i := 0; i < len(tag); i++ {
+		c := tag[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// sanitizeDOMNode 递归净化 HTML DOM 节点：剥除危险/畸形标签子树、事件处理器属性、nonce 与不安全协议 URL。
+func sanitizeDOMNode(n *html.Node) {
+	for c := n.FirstChild; c != nil; {
+		next := c.NextSibling
+		switch c.Type {
+		case html.ElementNode:
+			tag := strings.ToLower(c.Data)
+			if _, blocked := dangerousEmailTags[tag]; blocked || !isValidEmailTagName(tag) {
+				n.RemoveChild(c)
+				c = next
+				continue
+			}
+			if len(c.Attr) > 0 {
+				kept := c.Attr[:0]
+				for _, a := range c.Attr {
+					key := strings.ToLower(strings.TrimSpace(a.Key))
+					if strings.HasPrefix(key, "on") || key == "nonce" || key == "srcdoc" || key == "formaction" {
+						continue
+					}
+					switch key {
+					case "href", "src", "action", "background", "poster", "cite", "codebase", "data", "xlink:href":
+						if !isSafeEmailURL(a.Val) {
+							continue
+						}
+					case "srcset":
+						if !isSafeEmailSrcset(a.Val) {
+							continue
+						}
+					}
+					kept = append(kept, a)
+				}
+				c.Attr = kept
+			}
+			sanitizeDOMNode(c)
+		case html.CommentNode:
+			// 移除 HTML 注释，避免条件注释或解析差异被利用
+			n.RemoveChild(c)
+		default:
+			sanitizeDOMNode(c)
+		}
+		c = next
+	}
+}
+
+func findHTMLNode(n *html.Node, tag string) *html.Node {
+	if n.Type == html.ElementNode && strings.EqualFold(n.Data, tag) {
+		return n
+	}
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if found := findHTMLNode(c, tag); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+// sanitizeHTMLDOM 基于标准 HTML5 DOM 解析器清洗恶意标签与属性，彻底杜绝正则拼合绕过。
+func sanitizeHTMLDOM(skeleton string) string {
+	doc, err := html.Parse(strings.NewReader(skeleton))
+	if err != nil {
+		return stdhtml.EscapeString(skeleton)
+	}
+	sanitizeDOMNode(doc)
+
+	var buf bytes.Buffer
+	buf.Grow(len(skeleton))
+	if head := findHTMLNode(doc, "head"); head != nil {
+		for c := head.FirstChild; c != nil; c = c.NextSibling {
+			if c.Type == html.ElementNode && strings.EqualFold(c.Data, "style") {
+				_ = html.Render(&buf, c)
+			}
+		}
+	}
+	if body := findHTMLNode(doc, "body"); body != nil {
+		for c := body.FirstChild; c != nil; c = c.NextSibling {
+			_ = html.Render(&buf, c)
+		}
+	}
+	return buf.String()
+}
+
+// generateCSPNonce 为每次邮件阅读器文档渲染生成 128-bit 随机密码学 Nonce，防止静态 Nonce 被恶意脚本命中。
+func generateCSPNonce() string {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return fmt.Sprintf("plume-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(buf[:])
+}
+
+// SanitizeHTML 基于 DOM 解析清理潜在危险脚本、iframe、事件属性与危险协议 URL，保留邮件原有美观排版。
 func SanitizeHTML(raw string) string {
 	skeleton, spans := maskLargeBitmapDataURIs(raw)
-	s := reScriptTag.ReplaceAllString(skeleton, "")
-	s = reSelfScript.ReplaceAllString(s, "")
-	s = reOnEvent.ReplaceAllString(s, "")
+	s := sanitizeHTMLDOM(skeleton)
 	return unmaskLargeBitmapDataURIs(s, spans)
 }
 
@@ -644,14 +821,19 @@ func WrapEmailHTMLWithSeq(rawHTML string, dark bool, seq uint64) string {
 func WrapEmailHTMLWithOptions(rawHTML string, dark bool, seq uint64, blockRemoteImages bool) string {
 	rewritten := RewriteInlineImageRefs(rawHTML, InlineImageURLPathPrefix)
 	skeleton, spans := maskLargeBitmapDataURIs(rewritten)
-	s := reScriptTag.ReplaceAllString(skeleton, "")
-	s = reSelfScript.ReplaceAllString(s, "")
-	s = reOnEvent.ReplaceAllString(s, "")
+	s := sanitizeHTMLDOM(skeleton)
 	rich := hasRichHTMLStyling(s)
 	clean := unmaskLargeBitmapDataURIs(s, spans)
-	imgSrcPolicy := "img-src 'self' data: https: http:;"
+	nonce := generateCSPNonce()
+	cspPolicy := fmt.Sprintf(
+		"default-src 'self' data: https: http:; img-src 'self' data: https: http:; style-src 'unsafe-inline' https: http:; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; script-src 'nonce-%s';",
+		nonce,
+	)
 	if blockRemoteImages {
-		imgSrcPolicy = "img-src 'self' data:;"
+		cspPolicy = fmt.Sprintf(
+			"default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; font-src 'self' data:; media-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; script-src 'nonce-%s';",
+			nonce,
+		)
 	}
 
 	outerBg := "#FFFFFF"
@@ -702,7 +884,7 @@ func WrapEmailHTMLWithOptions(rawHTML string, dark bool, seq uint64, blockRemote
 <head>
 <meta charset="utf-8">
 <meta name="color-scheme" content="%s">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self' data: https: http:; %s script-src 'nonce-plume-layout'; object-src 'none'; frame-src 'none'; style-src 'unsafe-inline' https: http:;">
+<meta http-equiv="Content-Security-Policy" content="%s">
 <base target="_blank">
 <style>
   html, body {
@@ -803,7 +985,7 @@ func WrapEmailHTMLWithOptions(rawHTML string, dark bool, seq uint64, blockRemote
 </head>
 <body>
 <div id="plume-mail-root">%s</div>
-<script nonce="plume-layout">
+<script nonce="%s">
 (() => {
   const seq = %d;
   let lastH = -1;
@@ -999,7 +1181,7 @@ func WrapEmailHTMLWithOptions(rawHTML string, dark bool, seq uint64, blockRemote
 })();
 </script>
 </body>
-</html>`, colorScheme, imgSrcPolicy, outerBg, fg, cardBg, rootExtraCSS, scrollThumb, scrollHover, link, border, quoteBg, muted, border, darkOverrideCSS, clean, seq, dark)
+</html>`, colorScheme, cspPolicy, outerBg, fg, cardBg, rootExtraCSS, scrollThumb, scrollHover, link, border, quoteBg, muted, border, darkOverrideCSS, clean, nonce, seq, dark)
 }
 
 // HTMLToPlainText 将 HTML 邮件转为干净易读的纯文本（用于列表预览、搜索索引与纯文本阅读模式）。
@@ -1273,11 +1455,34 @@ func BuildComposedEmailHTML(replyPlain, signatureText, quoteHeader, forwardMeta,
 	return b.String()
 }
 
+// hasHeaderControlChar 检查邮件头字段是否包含回车/换行或 NUL 控制字符，防止 CRLF 邮件头注入。
+func hasHeaderControlChar(s string) bool {
+	return strings.ContainsAny(s, "\r\n\x00")
+}
+
 // BuildRFC2822Message 构造符合标准 RFC 2822 的 UTF-8 邮件原始字节：
 // - 仅纯文本且无附件时走单段 text/plain；
 // - 含 BodyHTML 时自动封装 multipart/alternative（text/plain + text/html）；
 // - 含附件时自动外层封装 multipart/mixed（有 HTML 时内嵌 multipart/alternative）。
-func BuildRFC2822Message(fromName, fromEmail string, req SendRequest) []byte {
+// 任意邮件头非法控制字符或附件读取失败均返回明确错误，绝不静默丢弃附件发信。
+func BuildRFC2822Message(fromName, fromEmail string, req SendRequest) ([]byte, error) {
+	if hasHeaderControlChar(fromName) || hasHeaderControlChar(fromEmail) {
+		return nil, fmt.Errorf("发件人头包含非法控制字符")
+	}
+	for _, addr := range req.To {
+		if hasHeaderControlChar(addr) {
+			return nil, fmt.Errorf("收件人地址包含非法换行符")
+		}
+	}
+	for _, addr := range req.Cc {
+		if hasHeaderControlChar(addr) {
+			return nil, fmt.Errorf("抄送地址包含非法换行符")
+		}
+	}
+	if hasHeaderControlChar(req.InReplyTo) || hasHeaderControlChar(req.References) {
+		return nil, fmt.Errorf("引用邮件头包含非法控制字符")
+	}
+
 	var b bytes.Buffer
 	fromHeader := fromEmail
 	if strings.TrimSpace(fromName) != "" {
@@ -1322,7 +1527,7 @@ func BuildRFC2822Message(fromName, fromEmail string, req SendRequest) []byte {
 
 	hasHTML := strings.TrimSpace(req.BodyHTML) != ""
 
-	// 读取有效本地附件
+	// 读取全部本地附件，任何读取失败立即中止发信防止静默漏发附件
 	type loadedAttach struct {
 		filename string
 		mimeType string
@@ -1330,13 +1535,13 @@ func BuildRFC2822Message(fromName, fromEmail string, req SendRequest) []byte {
 	}
 	var loaded []loadedAttach
 	for _, att := range req.Attachments {
-		raw, err := os.ReadFile(att.Path)
-		if err != nil {
-			continue
-		}
 		fname := strings.TrimSpace(att.Filename)
 		if fname == "" {
 			fname = filepath.Base(att.Path)
+		}
+		raw, err := os.ReadFile(att.Path)
+		if err != nil {
+			return nil, fmt.Errorf("读取附件 %q 失败: %w", fname, err)
 		}
 		mt := strings.TrimSpace(att.MIMEType)
 		if mt == "" {
@@ -1354,14 +1559,14 @@ func BuildRFC2822Message(fromName, fromEmail string, req SendRequest) []byte {
 		fmt.Fprintf(&b, "Content-Transfer-Encoding: base64\r\n")
 		fmt.Fprintf(&b, "\r\n")
 		writeBase64Lines(&b, []byte(req.BodyText))
-		return b.Bytes()
+		return b.Bytes(), nil
 	}
 
 	if len(loaded) == 0 && hasHTML {
 		altBoundary := multipart.NewWriter(&bytes.Buffer{}).Boundary()
 		fmt.Fprintf(&b, "Content-Type: multipart/alternative; boundary=%q\r\n\r\n", altBoundary)
 		writeAlternativeBody(&b, altBoundary, req.BodyText, req.BodyHTML)
-		return b.Bytes()
+		return b.Bytes(), nil
 	}
 
 	mw := multipart.NewWriter(&b)
@@ -1390,7 +1595,7 @@ func BuildRFC2822Message(fromName, fromEmail string, req SendRequest) []byte {
 		writeBase64Lines(&b, att.data)
 	}
 	fmt.Fprintf(&b, "\r\n--%s--\r\n", boundary)
-	return b.Bytes()
+	return b.Bytes(), nil
 }
 
 // FormatMessageTimes 生成列表短时间、阅读区完整时间与中文详情时间。

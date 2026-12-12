@@ -55,11 +55,13 @@ type preparedHTMLBody struct {
 // MailDB 基于纯 Go SQLite（modernc.org/sqlite，WAL 模式）持久化各账号的文件夹、邮件元数据、
 // zlib 压缩 HTML 正文、256 桶去重原始二进制内嵌图与 FTS5 本地全文检索索引。
 type MailDB struct {
-	mu       sync.RWMutex
-	path     string
-	partsDir string
-	db       *sql.DB
-	closed   bool
+	mu            sync.RWMutex
+	path          string
+	partsDir      string
+	db            *sql.DB
+	closed        bool
+	partsMu       sync.Mutex
+	inFlightParts map[string]int
 }
 
 // OpenMailDB 打开并初始化指定路径的 SQLite 邮件缓存数据库。
@@ -82,9 +84,10 @@ func OpenMailDB(dbPath string) (*MailDB, error) {
 	db.SetConnMaxLifetime(0)
 
 	m := &MailDB{
-		path:     cleanPath,
-		partsDir: filepath.Join(filepath.Dir(cleanPath), "parts"),
-		db:       db,
+		path:          cleanPath,
+		partsDir:      filepath.Join(filepath.Dir(cleanPath), "parts"),
+		db:            db,
+		inFlightParts: map[string]int{},
 	}
 	if err := m.initSchema(); err != nil {
 		_ = db.Close()
@@ -465,9 +468,56 @@ func decompressHTMLPayload(payload []byte, compressType int) (string, error) {
 	return string(out), nil
 }
 
-// prepareHTMLBodies 在开启 SQLite 事务前完成图片拆解、磁盘分桶落盘与 HTML zlib 压缩，最小化写事务持锁时长。
-func (m *MailDB) prepareHTMLBodies(msgs []Message) ([]preparedHTMLBody, error) {
+func (m *MailDB) pinInFlightPart(hash string) {
+	if hash == "" {
+		return
+	}
+	m.partsMu.Lock()
+	if m.inFlightParts == nil {
+		m.inFlightParts = map[string]int{}
+	}
+	m.inFlightParts[hash]++
+	m.partsMu.Unlock()
+}
+
+func (m *MailDB) unpinInFlightParts(hashes []string) {
+	if len(hashes) == 0 {
+		return
+	}
+	m.partsMu.Lock()
+	for _, h := range hashes {
+		if n := m.inFlightParts[h]; n <= 1 {
+			delete(m.inFlightParts, h)
+		} else {
+			m.inFlightParts[h] = n - 1
+		}
+	}
+	m.partsMu.Unlock()
+}
+
+func (m *MailDB) isPartInFlight(hash string) bool {
+	if hash == "" {
+		return false
+	}
+	m.partsMu.Lock()
+	n := m.inFlightParts[hash]
+	m.partsMu.Unlock()
+	return n > 0
+}
+
+// prepareHTMLBodies 在开启 SQLite 事务前完成图片拆解、磁盘分桶落盘与 HTML zlib 压缩，最小化写事务持锁时长；
+// 同时通过 inFlightParts 引用计数保护刚写盘的图片不被并发孤儿清理误删，调用方必须在事务结束后执行返回的 release。
+func (m *MailDB) prepareHTMLBodies(msgs []Message) ([]preparedHTMLBody, []string, func(), error) {
 	prepared := make([]preparedHTMLBody, len(msgs))
+	var pinned []string
+	released := false
+	release := func() {
+		if released {
+			return
+		}
+		released = true
+		m.unpinInFlightParts(pinned)
+	}
 	for i := range msgs {
 		msg := msgs[i]
 		if msg.ID == "" {
@@ -477,8 +527,11 @@ func (m *MailDB) prepareHTMLBodies(msgs []Message) ([]preparedHTMLBody, error) {
 		if rawHTML != "" {
 			stripped, blobs := extractInlineImages(rawHTML)
 			for _, b := range blobs {
+				m.pinInFlightPart(b.hash)
+				pinned = append(pinned, b.hash)
 				if err := m.writePartFile(b.hash, b.data); err != nil {
-					return nil, fmt.Errorf("写入内嵌图片二进制缓存失败: %w", err)
+					release()
+					return nil, nil, func() {}, fmt.Errorf("写入内嵌图片二进制缓存失败: %w", err)
 				}
 			}
 			payload, cType := compressHTMLPayload(stripped)
@@ -497,7 +550,7 @@ func (m *MailDB) prepareHTMLBodies(msgs []Message) ([]preparedHTMLBody, error) {
 			}
 		}
 	}
-	return prepared, nil
+	return prepared, pinned, release, nil
 }
 
 // LoadAccountCache 读取指定账号的全部文件夹与邮件列表（HTML 正文保持懒加载不常驻内存）。
@@ -686,9 +739,6 @@ func replaceAccountFoldersTx(tx *sql.Tx, accountID string, folders []Folder, now
 	if _, err := tx.Exec(`DELETE FROM folders WHERE account_id = ?`, accountID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM trash_origins WHERE account_id = ?`, accountID); err != nil {
-		return err
-	}
 	if len(folders) == 0 {
 		return nil
 	}
@@ -772,30 +822,40 @@ func (m *MailDB) UpsertMessages(msgs []Message) error {
 	if m == nil || len(msgs) == 0 {
 		return nil
 	}
-	prepared, err := m.prepareHTMLBodies(msgs)
+	prepared, pinned, release, err := m.prepareHTMLBodies(msgs)
 	if err != nil {
 		return err
 	}
+	defer release()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed || m.db == nil {
+		release()
 		return sql.ErrConnDone
 	}
 
 	tx, err := m.db.Begin()
 	if err != nil {
+		release()
+		m.pruneOrphanPartsLocked(pinned)
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	orphanCandidates, err := upsertMessagesTx(tx, msgs, prepared, time.Now().UnixNano())
 	if err != nil {
+		_ = tx.Rollback()
+		release()
+		m.pruneOrphanPartsLocked(pinned)
 		return err
 	}
 	if err := tx.Commit(); err != nil {
+		release()
+		m.pruneOrphanPartsLocked(pinned)
 		return err
 	}
+	release()
 	m.pruneOrphanPartsLocked(orphanCandidates)
 	return nil
 }
@@ -808,23 +868,31 @@ func (m *MailDB) ApplySyncBatch(accountID string, folders []Folder, updateFolder
 	if !updateFolders && len(upserts) == 0 && len(deleteIDs) == 0 {
 		return nil
 	}
-	var prepared []preparedHTMLBody
+	var (
+		prepared []preparedHTMLBody
+		pinned   []string
+		release  = func() {}
+	)
 	if len(upserts) > 0 {
 		var err error
-		prepared, err = m.prepareHTMLBodies(upserts)
+		prepared, pinned, release, err = m.prepareHTMLBodies(upserts)
 		if err != nil {
 			return err
 		}
+		defer release()
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed || m.db == nil {
+		release()
 		return sql.ErrConnDone
 	}
 
 	tx, err := m.db.Begin()
 	if err != nil {
+		release()
+		m.pruneOrphanPartsLocked(pinned)
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
@@ -1508,6 +1576,9 @@ func (m *MailDB) pruneOrphanPartsLocked(candidates []string) {
 			continue
 		}
 		seen[hash] = struct{}{}
+		if m.isPartInFlight(hash) {
+			continue
+		}
 
 		var exists int
 		err := m.db.QueryRow(`SELECT 1 FROM message_images WHERE content_hash = ? LIMIT 1`, hash).Scan(&exists)

@@ -485,9 +485,18 @@ func dialSOCKS5(ctx context.Context, proxyURL *url.URL, targetAddr string) (net.
 	if methodResp[0] != 0x05 || methodResp[1] == 0xFF {
 		return nil, finishErr(errors.New("SOCKS5 代理握手被拒绝"))
 	}
-	if methodResp[1] == 0x02 {
+	switch methodResp[1] {
+	case 0x00:
+		// 无需认证
+	case 0x02:
+		if proxyURL.User == nil {
+			return nil, finishErr(errors.New("SOCKS5 代理要求用户名密码认证但未配置凭据"))
+		}
 		user := proxyURL.User.Username()
 		pass, _ := proxyURL.User.Password()
+		if len(user) > 255 || len(pass) > 255 {
+			return nil, finishErr(errors.New("SOCKS5 代理用户名或密码超过 255 字节上限"))
+		}
 		req := make([]byte, 0, 3+len(user)+len(pass))
 		req = append(req, 0x01, byte(len(user)))
 		req = append(req, user...)
@@ -500,8 +509,13 @@ func dialSOCKS5(ctx context.Context, proxyURL *url.URL, targetAddr string) (net.
 		if _, err := io.ReadFull(conn, authResp); err != nil || authResp[1] != 0x00 {
 			return nil, finishErr(errors.New("SOCKS5 认证失败"))
 		}
+	default:
+		return nil, finishErr(fmt.Errorf("SOCKS5 代理返回不支持的认证方式 (method=0x%02x)", methodResp[1]))
 	}
 
+	if len(host) == 0 || len(host) > 255 {
+		return nil, finishErr(errors.New("SOCKS5 目标主机名长度非法"))
+	}
 	req := make([]byte, 0, 7+len(host))
 	req = append(req, 0x05, 0x01, 0x00, 0x03, byte(len(host)))
 	req = append(req, host...)

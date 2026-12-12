@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -58,16 +59,44 @@ type toastEvent struct {
 	toast *myui.Toast
 }
 
+// bgRuntimeSnapshot 供后台 goroutine（自动同步循环、新邮件通知回调、WebView 渲染）无锁读取的不可变快照，
+// 仅在 UI 主线程修改对应信号时原子替换，彻底消除后台直接调用 Signal.Peek() 的数据竞争。
+type bgRuntimeSnapshot struct {
+	AutoSyncMinutes    int
+	Syncing            bool
+	SyncLimit          int
+	NotifyEnabled      bool
+	NotifySystem       bool
+	NotifyInAppPopup   bool
+	NotifySysSupported bool
+	NotifyPreview      bool
+	NotifySound        bool
+	IsSmartisan        bool
+}
+
 // MailModel 为 Plume 客户端完整响应式状态中心（单次挂载 + 细粒度信号驱动）。
 type MailModel struct {
-	engine              *mail.Engine
-	updater             *UpdateManager
-	win                 *mygo.Window
-	htmlView            *myui.Signal[*mygo.WebView]
-	composeQuoteView    *myui.Signal[*mygo.WebView]
-	htmlViewCapable     bool
-	composeQuoteCapable bool
-	stopCh              chan struct{}
+	engine               *mail.Engine
+	updater              *UpdateManager
+	win                  *mygo.Window
+	htmlView             *myui.Signal[*mygo.WebView]
+	composeQuoteView     *myui.Signal[*mygo.WebView]
+	htmlViewCapable      bool
+	composeQuoteCapable  bool
+	demoLocked           bool // 显式 --demo 启动时锁定演示隔离态，禁止任何后台回调混入真实账号数据
+	bgSnap               atomic.Pointer[bgRuntimeSnapshot]
+	reloadGen            atomic.Uint64
+	lastAppliedReloadGen uint64
+	lastEngineVersion    uint64
+	aiOpMu               sync.Mutex
+	aiModelsSeq          uint64
+	aiModelsCancel       context.CancelFunc
+	aiTestSeq            uint64
+	aiTestCancel         context.CancelFunc
+	aiSummarySeq         uint64
+	aiSummaryCancel      context.CancelFunc
+	composeSessionID     uint64
+	stopCh               chan struct{}
 
 	// 核心数据信号
 	accounts        *myui.Signal[[]mail.AccountConfig]
@@ -554,7 +583,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 
 	initAIConfigured := false
 	if engine != nil && !demo {
-		if raw, err := engine.Store().GetSecret("ai-api-key"); err == nil && strings.TrimSpace(string(raw)) != "" {
+		if loadSavedAIKeyFor(engine.Store(), initAIProvider, initAIBaseURL, true) != "" {
 			initAIConfigured = true
 		} else if isLocalAIBaseURL(initAIBaseURL) && initAIModel != "" {
 			initAIConfigured = true
@@ -621,6 +650,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		htmlView:               myui.NewSignal[*mygo.WebView](nil),
 		composeQuoteView:       myui.NewSignal[*mygo.WebView](nil),
 		stopCh:                 make(chan struct{}),
+		demoLocked:             demo,
 		accounts:               myui.NewSignalFunc(initAccts, nil),
 		foldersByAcct:          myui.NewSignalFunc(foldersMap, nil),
 		messages:               myui.NewSignalFunc(initMsgs, nil),
@@ -855,7 +885,39 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 	}
 
 	m.initMemos()
+	m.refreshBgSnapshot()
 	return m
+}
+
+// refreshBgSnapshot 必须在 UI 主线程调用，将后台协程需要读取的配置打包为不可变快照原子发布。
+func (m *MailModel) refreshBgSnapshot() {
+	if m == nil {
+		return
+	}
+	snap := &bgRuntimeSnapshot{
+		AutoSyncMinutes:    m.autoSyncMinutes.Peek(),
+		Syncing:            m.syncing.Peek(),
+		SyncLimit:          m.syncLimit.Peek(),
+		NotifyEnabled:      m.notifyEnabled.Peek(),
+		NotifySystem:       m.notifySystem.Peek(),
+		NotifyInAppPopup:   m.notifyInAppPopup.Peek(),
+		NotifySysSupported: m.notifySysSupported.Peek(),
+		NotifyPreview:      m.notifyPreview.Peek(),
+		NotifySound:        m.notifySound.Peek(),
+		IsSmartisan:        m.IsSmartisanPeek(),
+	}
+	m.bgSnap.Store(snap)
+}
+
+// BackgroundSnapshot 返回线程安全的不可变配置快照，供后台 goroutine 无锁安全读取。
+func (m *MailModel) BackgroundSnapshot() bgRuntimeSnapshot {
+	if m == nil {
+		return bgRuntimeSnapshot{}
+	}
+	if p := m.bgSnap.Load(); p != nil {
+		return *p
+	}
+	return bgRuntimeSnapshot{}
 }
 
 func (m *MailModel) initMemos() {
@@ -1569,6 +1631,7 @@ func (m *MailModel) NotifyWithAction(title, action string, onAction func()) {
 }
 
 func (m *MailModel) SavePrefs() {
+	m.refreshBgSnapshot()
 	if m.engine == nil {
 		return
 	}
@@ -2091,13 +2154,16 @@ func (m *MailModel) SaveAICustomPrompt() {
 	m.Notify("已保存补充指令")
 }
 
-// SelectAIProvider 切换 AI 供应商预设并自动填入默认接口地址和模型名称。
+// SelectAIProvider 切换 AI 供应商预设并自动填入默认接口地址和模型名称，同时隔离旧供应商密钥状态。
 func (m *MailModel) SelectAIProvider(id string) {
 	preset := ai.PresetByID(id)
 	m.aiProvider.Set(preset.ID)
+	nextBaseURL := strings.TrimSpace(m.aiBaseURL.Peek())
 	if preset.BaseURL != "" {
+		nextBaseURL = preset.BaseURL
 		m.aiBaseURL.Set(preset.BaseURL)
-	} else if isKnownAIPresetURL(m.aiBaseURL.Peek()) {
+	} else if isKnownAIPresetURL(nextBaseURL) {
+		nextBaseURL = ""
 		m.aiBaseURL.Set("")
 	}
 	if preset.DefaultModel != "" {
@@ -2105,6 +2171,17 @@ func (m *MailModel) SelectAIProvider(id string) {
 	} else if isKnownAIPresetModel(m.aiModel.Peek()) {
 		m.aiModel.Set("")
 	}
+	// 切换供应商后立即取消旧的拉取模型/连通性测试请求并递增代际，防止旧回调污染新供应商界面
+	m.cancelAIProviderOps()
+	m.aiModelsLoading.Set(false)
+	m.aiTesting.Set(false)
+	m.aiAPIKeyInput.Set("")
+	m.aiShowAPIKey.Set(false)
+	configured := isLocalAIBaseURL(nextBaseURL)
+	if !configured && m.engine != nil && !m.isDemoMode.Peek() {
+		configured = loadSavedAIKeyFor(m.engine.Store(), preset.ID, nextBaseURL, false) != ""
+	}
+	m.aiKeyConfigured.Set(configured)
 	m.aiAvailableModels.Set(nil)
 	m.aiModelsErr.Set("")
 	m.aiModelFilter.Set("")
@@ -2112,11 +2189,23 @@ func (m *MailModel) SelectAIProvider(id string) {
 	m.aiTestErr.Set("")
 }
 
+func (m *MailModel) cancelAIProviderOps() {
+	m.aiOpMu.Lock()
+	m.aiModelsSeq++
+	if m.aiModelsCancel != nil {
+		m.aiModelsCancel()
+		m.aiModelsCancel = nil
+	}
+	m.aiTestSeq++
+	if m.aiTestCancel != nil {
+		m.aiTestCancel()
+		m.aiTestCancel = nil
+	}
+	m.aiOpMu.Unlock()
+}
+
 // FetchAIModels 调用远端 /models 接口拉取当前供应商支持的对话模型清单。
 func (m *MailModel) FetchAIModels() {
-	if m.aiModelsLoading.Peek() {
-		return
-	}
 	cfg := ai.Config{
 		Provider: m.aiProvider.Peek(),
 		BaseURL:  strings.TrimSpace(m.aiBaseURL.Peek()),
@@ -2131,16 +2220,37 @@ func (m *MailModel) FetchAIModels() {
 		m.aiModelsErr.Set("请先输入或保存 API Key 后再获取模型列表")
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	m.aiOpMu.Lock()
+	if m.aiModelsCancel != nil {
+		m.aiModelsCancel()
+	}
+	m.aiModelsSeq++
+	seq := m.aiModelsSeq
+	m.aiModelsCancel = cancel
+	m.aiOpMu.Unlock()
+
 	m.aiModelsLoading.Set(true)
 	m.aiModelsState.Set(ActionPending)
 	m.aiModelsErr.Set("")
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		models, err := ai.ListModels(ctx, cfg, apiKey)
 		m.dispatch(func() {
+			m.aiOpMu.Lock()
+			stale := m.aiModelsSeq != seq
+			if !stale {
+				m.aiModelsCancel = nil
+			}
+			m.aiOpMu.Unlock()
+			if stale {
+				return
+			}
 			m.aiModelsLoading.Set(false)
 			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					return
+				}
 				m.aiModelsErr.Set(err.Error())
 				m.flashActionState(m.aiModelsState, ActionError, 2200*time.Millisecond)
 				return
@@ -2190,9 +2300,11 @@ func (m *MailModel) SaveAIConfig() {
 		return
 	}
 
+	provider := m.aiProvider.Peek()
+	keyName := aiKeySecretName(provider, baseURL)
 	if newKey != "" {
-		if m.engine != nil {
-			if err := m.engine.Store().SetSecret("ai-api-key", []byte(newKey)); err != nil {
+		if m.engine != nil && !m.isDemoMode.Peek() {
+			if err := m.engine.Store().SetSecret(keyName, []byte(newKey)); err != nil {
 				m.aiTestErr.Set("保存 API Key 失败：" + err.Error())
 				return
 			}
@@ -2202,12 +2314,14 @@ func (m *MailModel) SaveAIConfig() {
 		m.aiShowAPIKey.Set(false)
 	} else if isLocalAIBaseURL(baseURL) {
 		m.aiKeyConfigured.Set(true)
-	} else if m.engine != nil {
-		if raw, err := m.engine.Store().GetSecret("ai-api-key"); err == nil && strings.TrimSpace(string(raw)) != "" {
+	} else if m.engine != nil && !m.isDemoMode.Peek() {
+		if loadSavedAIKeyFor(m.engine.Store(), provider, baseURL, false) != "" {
 			m.aiKeyConfigured.Set(true)
 		} else {
 			m.aiKeyConfigured.Set(false)
 		}
+	} else {
+		m.aiKeyConfigured.Set(false)
 	}
 
 	m.SavePrefs()
@@ -2218,9 +2332,6 @@ func (m *MailModel) SaveAIConfig() {
 
 // TestAIConnection 使用当前表单配置测试 AI 接口连通性并反馈结果。
 func (m *MailModel) TestAIConnection() {
-	if m.aiTesting.Peek() {
-		return
-	}
 	cfg := ai.Config{
 		Provider:     m.aiProvider.Peek(),
 		BaseURL:      strings.TrimSpace(m.aiBaseURL.Peek()),
@@ -2242,18 +2353,39 @@ func (m *MailModel) TestAIConnection() {
 		return
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	m.aiOpMu.Lock()
+	if m.aiTestCancel != nil {
+		m.aiTestCancel()
+	}
+	m.aiTestSeq++
+	seq := m.aiTestSeq
+	m.aiTestCancel = cancel
+	m.aiOpMu.Unlock()
+
 	m.aiTesting.Set(true)
 	m.aiTestState.Set(ActionPending)
 	m.aiTestMsg.Set("")
 	m.aiTestErr.Set("")
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		latency, err := ai.TestConnectionWithLatency(ctx, cfg, apiKey)
 		m.dispatch(func() {
+			m.aiOpMu.Lock()
+			stale := m.aiTestSeq != seq
+			if !stale {
+				m.aiTestCancel = nil
+			}
+			m.aiOpMu.Unlock()
+			if stale {
+				return
+			}
 			m.aiTesting.Set(false)
 			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					return
+				}
 				m.aiTestErr.Set(err.Error())
 				m.flashActionState(m.aiTestState, ActionError, 2400*time.Millisecond)
 				return
@@ -2265,9 +2397,6 @@ func (m *MailModel) TestAIConnection() {
 }
 
 func (m *MailModel) fetchAISummaryForSelected(force bool) {
-	if m.aiSummaryLoading.Peek() {
-		return
-	}
 	cur := m.selectedMessage.Peek()
 	if cur == nil {
 		return
@@ -2311,16 +2440,37 @@ func (m *MailModel) fetchAISummaryForSelected(force bool) {
 		}
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Second)
+	m.aiOpMu.Lock()
+	if m.aiSummaryCancel != nil {
+		m.aiSummaryCancel()
+	}
+	m.aiSummarySeq++
+	seq := m.aiSummarySeq
+	m.aiSummaryCancel = cancel
+	m.aiOpMu.Unlock()
+
 	m.aiSummaryLoading.Set(true)
 	m.aiSummaryErr.Set("")
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Second)
 		defer cancel()
 		res, err := ai.SummarizeEmail(ctx, cfg, apiKey, subject, from, body)
 		m.dispatch(func() {
+			m.aiOpMu.Lock()
+			stale := m.aiSummarySeq != seq
+			if !stale {
+				m.aiSummaryCancel = nil
+			}
+			m.aiOpMu.Unlock()
+			if stale {
+				return
+			}
 			m.aiSummaryLoading.Set(false)
 			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					return
+				}
 				m.aiSummaryErr.Set(err.Error())
 				return
 			}
@@ -2348,35 +2498,68 @@ func (m *MailModel) ToggleAIShowAPIKey() {
 		return
 	}
 	m.aiShowAPIKey.Set(false)
-	if m.engine != nil {
-		if raw, err := m.engine.Store().GetSecret("ai-api-key"); err == nil {
-			saved := strings.TrimSpace(string(raw))
-			if saved != "" && strings.TrimSpace(m.aiAPIKeyInput.Peek()) == saved {
-				m.aiAPIKeyInput.Set("")
-			}
+	if m.engine != nil && !m.isDemoMode.Peek() {
+		saved := loadSavedAIKeyFor(m.engine.Store(), m.aiProvider.Peek(), m.aiBaseURL.Peek(), false)
+		if saved != "" && strings.TrimSpace(m.aiAPIKeyInput.Peek()) == saved {
+			m.aiAPIKeyInput.Set("")
 		}
 	}
+}
+
+// aiKeySecretName 将 AI API Key 按供应商与标准化服务来源（scheme://host）隔离存储，
+// 防止切换供应商或修改自定义 Base URL 后将旧密钥发送给新服务。
+func aiKeySecretName(provider, baseURL string) string {
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	if prov == "" {
+		prov = "custom"
+	}
+	trimmed := strings.TrimSpace(baseURL)
+	if u, err := url.Parse(trimmed); err == nil && u.Scheme != "" && u.Host != "" {
+		origin := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+		return "ai-api-key:" + prov + ":" + origin
+	}
+	sum := sha1.Sum([]byte(strings.ToLower(trimmed)))
+	return "ai-api-key:" + prov + ":" + hex.EncodeToString(sum[:8])
+}
+
+// loadSavedAIKeyFor 读取当前供应商与服务来源专属的已保存 API Key；
+// 仅在启动初始化（migrateLegacy=true）且专属键尚不存在时，将历史全局 ai-api-key 一次性迁移至当前来源专属键。
+func loadSavedAIKeyFor(st *store.Store, provider, baseURL string, migrateLegacy bool) string {
+	if st == nil {
+		return ""
+	}
+	keyName := aiKeySecretName(provider, baseURL)
+	if raw, err := st.GetSecret(keyName); err == nil {
+		if v := strings.TrimSpace(string(raw)); v != "" {
+			return v
+		}
+	}
+	if !migrateLegacy {
+		return ""
+	}
+	if raw, err := st.GetSecret("ai-api-key"); err == nil {
+		if v := strings.TrimSpace(string(raw)); v != "" {
+			if err := st.SetSecret(keyName, []byte(v)); err == nil {
+				_ = st.DeleteSecret("ai-api-key")
+			}
+			return v
+		}
+	}
+	return ""
 }
 
 func (m *MailModel) resolvedAIKey() string {
 	if typed := strings.TrimSpace(m.aiAPIKeyInput.Peek()); typed != "" {
 		return typed
 	}
-	if m.engine != nil {
-		if raw, err := m.engine.Store().GetSecret("ai-api-key"); err == nil {
-			return strings.TrimSpace(string(raw))
-		}
+	if m.engine != nil && !m.isDemoMode.Peek() {
+		return loadSavedAIKeyFor(m.engine.Store(), m.aiProvider.Peek(), m.aiBaseURL.Peek(), false)
 	}
 	return ""
 }
 
 func isLocalAIBaseURL(raw string) bool {
-	l := strings.ToLower(strings.TrimSpace(raw))
-	return strings.HasPrefix(l, "http://localhost") ||
-		strings.HasPrefix(l, "https://localhost") ||
-		strings.HasPrefix(l, "http://127.0.0.1") ||
-		strings.HasPrefix(l, "https://127.0.0.1") ||
-		strings.HasPrefix(l, "http://[::1]")
+	return ai.IsLoopbackURL(raw)
 }
 
 func isKnownAIPresetURL(raw string) bool {
@@ -3055,6 +3238,7 @@ func (m *MailModel) beginSyncOp() {
 	if m.syncOpCount.Add(1) == 1 {
 		m.dispatch(func() {
 			m.syncing.Set(true)
+			m.refreshBgSnapshot()
 			m.syncStatus.Set("同步中…")
 		})
 	}
@@ -3065,6 +3249,7 @@ func (m *MailModel) endSyncOp(success bool) {
 		m.syncOpCount.Store(0)
 		m.dispatch(func() {
 			m.syncing.Set(false)
+			m.refreshBgSnapshot()
 			m.syncCurrentFolderPageState()
 			if success {
 				m.syncStatus.Set(time.Now().Format("15:04"))
@@ -4486,6 +4671,7 @@ func (m *MailModel) RefreshInbox() {
 	viewSnap := m.activeView.Peek()
 	acctSnap := m.activeAccountID.Peek()
 	folderSnap := m.activeFolderID.Peek()
+	syncLimitSnap := m.syncLimit.Peek()
 	go func() {
 		defer m.refreshing.Store(false)
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -4516,7 +4702,7 @@ func (m *MailModel) RefreshInbox() {
 				defer fCancel()
 				_, ferr := m.engine.SyncAccount(fCtx, acctSnap, mail.SyncOptions{
 					FolderID:   folderSnap,
-					MaxResults: m.syncLimit.Peek(),
+					MaxResults: syncLimitSnap,
 					Priority:   true,
 					OnBatch:    func(_ []mail.Message) { m.reloadFromEngine() },
 				})
@@ -4535,7 +4721,7 @@ func (m *MailModel) RefreshInbox() {
 					if acctSnap != "" {
 						acctIDs = []string{acctSnap}
 					}
-					rn, rerr := m.engine.SyncRoleStream(ctx, acctIDs, role, m.syncLimit.Peek(), func() {
+					rn, rerr := m.engine.SyncRoleStream(ctx, acctIDs, role, syncLimitSnap, func() {
 						m.reloadFromEngine()
 					})
 					if rn > 0 {
@@ -4861,9 +5047,11 @@ func (m *MailModel) searchRemoteInternal(manual bool) {
 }
 
 func (m *MailModel) reloadFromEngine() {
-	if m.engine == nil {
+	if m.engine == nil || m.demoLocked {
 		return
 	}
+	gen := m.reloadGen.Add(1)
+	engVer := m.engine.DataVersion()
 	accts := m.engine.Accounts()
 	msgs := m.engine.AllMessages()
 	rules := m.engine.Rules("")
@@ -4872,6 +5060,20 @@ func (m *MailModel) reloadFromEngine() {
 		folders[a.ID] = m.engine.FoldersFor(a.ID)
 	}
 	m.dispatch(func() {
+		// 拒绝乱序到达的旧快照或低于当前引擎数据版本的过期快照，防止回滚用户的乐观标已读/星标操作
+		if gen < m.lastAppliedReloadGen {
+			return
+		}
+		if engVer > 0 && m.lastEngineVersion > 0 && engVer < m.lastEngineVersion {
+			return
+		}
+		if curVer := m.engine.DataVersion(); engVer > 0 && curVer > engVer && gen < m.reloadGen.Load() {
+			return
+		}
+		m.lastAppliedReloadGen = gen
+		if engVer > m.lastEngineVersion {
+			m.lastEngineVersion = engVer
+		}
 		if !autoMoveRulesEqual(m.autoRules.Peek(), rules) {
 			m.autoRules.Set(rules)
 		}
@@ -4921,7 +5123,7 @@ func (m *MailModel) reloadFromEngine() {
 			if len(msgs) > 0 {
 				m.selectedID.Set(msgs[0].ID)
 			}
-			if raw, err := m.engine.Store().GetSecret("ai-api-key"); err == nil && strings.TrimSpace(string(raw)) != "" {
+			if loadSavedAIKeyFor(m.engine.Store(), m.aiProvider.Peek(), m.aiBaseURL.Peek(), true) != "" {
 				m.aiKeyConfigured.Set(true)
 			} else if isLocalAIBaseURL(m.aiBaseURL.Peek()) && strings.TrimSpace(m.aiModel.Peek()) != "" {
 				m.aiKeyConfigured.Set(true)
@@ -6377,6 +6579,9 @@ func (m *MailModel) CycleComposeAccount() {
 }
 
 func (m *MailModel) SendComposedEmail(asDraft bool) {
+	if m.composeSending.Peek() {
+		return
+	}
 	toRaw := strings.TrimSpace(m.composeTo.Peek())
 	ccRaw := strings.TrimSpace(m.composeCc.Peek())
 	sub := strings.TrimSpace(m.composeSubject.Peek())
@@ -6483,6 +6688,7 @@ func (m *MailModel) SendComposedEmail(asDraft bool) {
 	threadID := strings.TrimSpace(m.composeThreadID.Peek())
 	attachments := append([]mail.OutgoingAttachment(nil), m.composeAttachments.Peek()...)
 
+	opSessionID := m.composeSessionID
 	m.composeSending.Set(true)
 	if asDraft {
 		m.composeDraftState.Set(ActionPending)
@@ -6516,6 +6722,9 @@ func (m *MailModel) SendComposedEmail(asDraft bool) {
 		}
 		if err != nil {
 			m.dispatch(func() {
+				if m.composeSessionID != opSessionID {
+					return
+				}
 				m.composeSending.Set(false)
 				if asDraft {
 					m.flashActionState(m.composeDraftState, ActionError, 2200*time.Millisecond)
@@ -6528,12 +6737,18 @@ func (m *MailModel) SendComposedEmail(asDraft bool) {
 		}
 		m.reloadFromEngine()
 		m.dispatch(func() {
+			if m.composeSessionID != opSessionID {
+				return
+			}
 			m.composeSending.Set(false)
 			if asDraft {
 				m.composeDraftState.Set(ActionSuccess)
 				m.Notify("草稿已保存")
 				time.AfterFunc(500*time.Millisecond, func() {
 					m.dispatch(func() {
+						if m.composeSessionID != opSessionID {
+							return
+						}
 						m.composeDraftState.Set(ActionIdle)
 						m.composeFromMenuOpen.Set(false)
 						m.composeOpen.Set(false)
@@ -6547,6 +6762,9 @@ func (m *MailModel) SendComposedEmail(asDraft bool) {
 			m.Notify("邮件已发送至 " + strings.Join(toList, ", "))
 			time.AfterFunc(650*time.Millisecond, func() {
 				m.dispatch(func() {
+					if m.composeSessionID != opSessionID {
+						return
+					}
 					m.composeSendState.Set(ActionIdle)
 					m.composeFromMenuOpen.Set(false)
 					m.composeOpen.Set(false)
@@ -7185,6 +7403,8 @@ func (m *MailModel) hasSupersedingUpdate() bool {
 }
 
 func (m *MailModel) resetComposeFields() {
+	m.composeSessionID++
+	m.composeSending.Set(false)
 	m.composeTo.Set("")
 	m.composeCc.Set("")
 	m.composeSubject.Set("")
@@ -7940,7 +8160,7 @@ func (m *MailModel) openLocalDirectory(dir, label string) {
 
 // ClearLocalCacheNow 清除本地离线邮件缓存（保留账号与凭据），释放磁盘空间。
 func (m *MailModel) ClearLocalCacheNow() {
-	if m.engine == nil {
+	if m.engine == nil || m.demoLocked || m.isDemoMode.Peek() {
 		m.Notify("演示模式下无本地磁盘缓存")
 		return
 	}
