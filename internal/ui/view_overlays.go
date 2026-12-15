@@ -112,6 +112,7 @@ func renderCheckPopoverItem(label string, checked func() bool, onClick func()) {
 
 func renderOverlays(m *MailModel) {
 	renderComposeDialog(m)
+	renderContactsDialog(m)
 	renderContactHistoryDialog(m)
 	renderManageAccountsDialog(m)
 	renderSettingsDialog(m)
@@ -857,7 +858,9 @@ func renderComposeDialog(m *MailModel) {
 					}
 					myui.Row().Style(mentionBarSt).Children(func() {
 						myui.Text("提及联系人").Style(s.FontSize(11.5), s.TextColor(uiTextMutedCol()))
-						myui.For(bodyMentions, func(c ContactEntry) string { return c.Email }, func(c ContactEntry) {
+						myui.For(bodyMentions, func(c ContactEntry) string {
+							return c.Email + "|" + c.Name + "|" + c.Group + "|" + strconv.FormatBool(c.Starred)
+						}, func(c ContactEntry) {
 							entry := c
 							avBg, avFg, avBorder := avatarColorsFor(entry.Email)
 							var mentionPillSt s.Attr
@@ -887,7 +890,18 @@ func renderComposeDialog(m *MailModel) {
 										s.FontSize(9), s.FontWeight(s.Semibold), s.TextColor(avFg),
 									)
 								})
+								if entry.Starred {
+									myui.Icon(icoStarFilled).Style(s.Width(10.5), s.Height(10.5), s.TextColor(colAccentAmber))
+								}
 								myui.Text(entry.Name).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(uiTextPrimaryCol()))
+								if groups := mail.ParseContactGroups(entry.Group); len(groups) > 0 {
+									myui.Row().Style(
+										s.Height(16), s.Padding(0, 5), centerBoth,
+										smMiniTagAttr(smartisan, colAccentBlue, colAccentSoft, 4),
+									).Children(func() {
+										myui.Text(groups[0]).Style(s.FontSize(9.5), s.FontWeight(s.Medium), s.TextColor(uiAccentCol()))
+									})
+								}
 								myui.Text(entry.Email).Style(s.FontSize(11), s.TextColor(uiTextMutedCol()))
 							})
 						})
@@ -1344,7 +1358,9 @@ func renderComposeRecipientRow(m *MailModel, label, placeholder string, sig *myu
 				s.Gap(6),
 				s.Wrap(true),
 			).Children(func() {
-				myui.For(suggestions, func(c ContactEntry) string { return c.Email }, func(c ContactEntry) {
+				myui.For(suggestions, func(c ContactEntry) string {
+					return c.Email + "|" + c.Name + "|" + c.Group + "|" + strconv.FormatBool(c.Starred)
+				}, func(c ContactEntry) {
 					entry := c
 					avBg, avFg, avBorder := avatarColorsFor(entry.Email)
 					var sugSt s.Attr
@@ -1384,7 +1400,18 @@ func renderComposeRecipientRow(m *MailModel, label, placeholder string, sig *myu
 								s.FontSize(9.5), s.FontWeight(s.Semibold), s.TextColor(avFg),
 							)
 						})
+						if entry.Starred {
+							myui.Icon(icoStarFilled).Style(s.Width(11), s.Height(11), s.TextColor(colAccentAmber))
+						}
 						myui.Text(entry.Name).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(uiTextPrimaryCol()))
+						if groups := mail.ParseContactGroups(entry.Group); len(groups) > 0 {
+							myui.Row().Style(
+								s.Height(17), s.Padding(0, 6), centerBoth,
+								smMiniTagAttr(smartisan, colAccentBlue, colAccentSoft, 4),
+							).Children(func() {
+								myui.Text(groups[0]).Style(s.FontSize(10), s.FontWeight(s.Medium), s.TextColor(uiAccentCol()))
+							})
+						}
 						myui.Text(entry.Email).Style(s.FontSize(11.5), s.TextColor(uiTextMutedCol()))
 					})
 				})
@@ -5053,6 +5080,7 @@ func renderCommandPalette(m *MailModel) {
 
 			base := []paletteEntry{
 				{ID: "act:compose", Group: "快捷操作", Title: "写邮件", Detail: "新建邮件", Keywords: "compose write mail 新建 写信", Shortcuts: primaryModifierTokens("N"), Icon: icoCompose},
+				{ID: "act:contacts", Group: "快捷操作", Title: "打开联系人管理", Detail: "管理通讯录、分组与星标联系人", Keywords: "contacts addressbook people 联系人 通讯录 名片", Icon: icoContacts},
 				{ID: "act:refresh", Group: "快捷操作", Title: "同步所有邮箱", Detail: "刷新全部账号邮件列表", Keywords: "refresh sync 刷新 同步", Shortcuts: primaryModifierTokens("R"), Icon: icoRefresh},
 				{ID: "act:accounts", Group: "快捷操作", Title: "邮箱账号管理", Detail: "添加或编辑邮箱账号", Keywords: "gmail imap qq 163 icloud 账号 登录", Icon: icoMail},
 				{ID: "act:readall", Group: "快捷操作", Title: "全部设为已读", Detail: "将当前列表未读邮件标记为已读", Keywords: "read all 已读", Icon: icoCheckDouble},
@@ -5150,6 +5178,8 @@ func renderCommandPalette(m *MailModel) {
 			switch {
 			case id == "act:compose":
 				m.OpenCompose("", "", "")
+			case id == "act:contacts":
+				m.OpenContactsDialog()
 			case id == "act:accounts":
 				m.OpenManageAccounts()
 			case id == "act:refresh":

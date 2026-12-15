@@ -404,11 +404,12 @@ type MailModel struct {
 	onReadComposeEditorSnapshot func(ctx context.Context) (string, string, bool)
 	onMenuSync                  func()
 
-	// 联系人往来邮件弹窗
+	// 联系人往来邮件弹窗与独立通讯录管理
 	contactDialogOpen   *myui.Signal[bool]
 	contactDialogName   *myui.Signal[string]
 	contactDialogEmail  *myui.Signal[string]
 	contactDialogSearch *myui.Signal[string]
+	contacts            *contactsState
 
 	// 云端搜索防抖与并发取消控制（仅在用户输入/回车搜索时临时运行，零常驻轮询）
 	searchOpMu          sync.Mutex
@@ -497,12 +498,15 @@ type AggregatedSenderItem struct {
 	Email string
 }
 
-// ContactEntry 表示从历史往来邮件自动提取的高频联系人（用于自动补全与往来邮件查看）。
+// ContactEntry 表示融合通讯录与历史往来邮件的高频联系人（用于自动补全与往来邮件查看）。
 type ContactEntry struct {
 	Name     string
 	Email    string
 	Count    int
 	ColorHex string
+	Group    string
+	Starred  bool
+	Manual   bool
 }
 
 // NewMailModel 构建响应式状态模型；engine 可为空（单测/演示模式）。
@@ -903,6 +907,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 	}
 
 	m.initProxyState(prefs)
+	m.initContactsState(engine, demo)
 	m.initMemos()
 	m.refreshBgSnapshot()
 	return m
@@ -1370,61 +1375,9 @@ func (m *MailModel) initMemos() {
 		return &cp
 	})
 
-	// 自动从全部历史邮件与已连接账号中聚合高频联系人库（优先择优中文姓名，供收件人/发件人智能显示与自动补全）
-	m.knownContacts = myui.NewMemoFunc(func() []ContactEntry {
-		byEmail := map[string]*ContactEntry{}
-		add := func(name, rawAddr string) {
-			email := strings.ToLower(strings.TrimSpace(extractEmailAddr(rawAddr)))
-			if email == "" || !strings.Contains(email, "@") {
-				return
-			}
-			cleanName := strings.Trim(strings.TrimSpace(name), `"' `)
-			if cleanName == "" {
-				cleanName = extractDisplayName(rawAddr)
-			}
-			if existing, ok := byEmail[email]; ok {
-				existing.Count++
-				if contactNameRank(cleanName, email) > contactNameRank(existing.Name, email) {
-					existing.Name = cleanName
-				}
-				return
-			}
-			if cleanName == "" {
-				if at := strings.IndexByte(email, '@'); at > 0 {
-					cleanName = email[:at]
-				}
-			}
-			byEmail[email] = &ContactEntry{
-				Name:     cleanName,
-				Email:    email,
-				Count:    1,
-				ColorHex: mail.AvatarColorFor(email),
-			}
-		}
-		for _, a := range m.accounts.Get() {
-			add(a.DisplayName, a.Email)
-		}
-		for _, msg := range m.messages.Get() {
-			add(msg.FromName, msg.FromEmail)
-			for _, to := range msg.To {
-				add("", to)
-			}
-			for _, cc := range msg.Cc {
-				add("", cc)
-			}
-		}
-		out := make([]ContactEntry, 0, len(byEmail))
-		for _, c := range byEmail {
-			out = append(out, *c)
-		}
-		slices.SortFunc(out, func(a, b ContactEntry) int {
-			if a.Count != b.Count {
-				return b.Count - a.Count
-			}
-			return strings.Compare(a.Email, b.Email)
-		})
-		return out
-	}, nil)
+	// 初始化独立通讯录派生索引，再融合持久化通讯录与历史邮件构建自动补全联系人库
+	m.initContactMemos()
+	m.knownContacts = myui.NewMemoFunc(m.buildKnownContacts, nil)
 
 	// 联系人邮箱 -> 最佳显示名索引表（优先中文姓名，供列表与详情页实时解析）
 	m.contactNameMap = myui.NewMemoFunc(func() map[string]string {
@@ -2950,6 +2903,7 @@ func (m *MailModel) hasBlockingModalOpen() bool {
 		m.settingsOpen.Peek() ||
 		m.manageAccountsOpen.Peek() ||
 		m.contactDialogOpen.Peek() ||
+		(m.contacts != nil && m.contacts.open.Peek()) ||
 		(m.palette != nil && m.palette.Open.Peek())
 }
 
@@ -5080,6 +5034,7 @@ func (m *MailModel) reloadFromEngine() {
 	accts := m.engine.Accounts()
 	msgs := m.engine.AllMessages()
 	rules := m.engine.Rules("")
+	contactsList, deletedContacts := m.loadContactsSnapshotFromEngine()
 	folders := make(map[string][]mail.Folder, len(accts))
 	for _, a := range accts {
 		folders[a.ID] = m.engine.FoldersFor(a.ID)
@@ -5102,6 +5057,7 @@ func (m *MailModel) reloadFromEngine() {
 		if !autoMoveRulesEqual(m.autoRules.Peek(), rules) {
 			m.autoRules.Set(rules)
 		}
+		m.applyContactsSnapshot(contactsList, deletedContacts)
 		if len(accts) == 0 {
 			if m.isDemoMode.Peek() {
 				m.isDemoMode.Set(false)
@@ -6118,8 +6074,12 @@ func (m *MailModel) OpenContactHistory(name, rawAddr string) {
 	m.contactDialogOpen.Set(true)
 }
 
-// ResolveContactDisplay 响应式解析联系人的最佳显示名称（优先历史往来中出现过的中文名）与纯邮箱地址。
+// ResolveContactDisplay 响应式解析联系人的最佳显示名称（手动通讯录姓名最高优先，其次历史往来中文名）与纯邮箱地址。
 func (m *MailModel) ResolveContactDisplay(rawName, rawAddr string) (displayName, email string) {
+	email = strings.TrimSpace(extractEmailAddr(rawAddr))
+	if manualName := m.manualContactNameFor(strings.ToLower(email), true); manualName != "" {
+		return manualName, email
+	}
 	var nameIdx map[string]string
 	if m.contactNameMap != nil {
 		nameIdx = m.contactNameMap.Get()
@@ -6129,6 +6089,10 @@ func (m *MailModel) ResolveContactDisplay(rawName, rawAddr string) (displayName,
 
 // ResolveContactDisplayPeek 非响应式读取联系人最佳显示名称与纯邮箱地址（用于点击回调与静态 Tooltip）。
 func (m *MailModel) ResolveContactDisplayPeek(rawName, rawAddr string) (displayName, email string) {
+	email = strings.TrimSpace(extractEmailAddr(rawAddr))
+	if manualName := m.manualContactNameFor(strings.ToLower(email), false); manualName != "" {
+		return manualName, email
+	}
 	var nameIdx map[string]string
 	if m.contactNameMap != nil {
 		nameIdx = m.contactNameMap.Peek()
@@ -6274,6 +6238,7 @@ func (m *MailModel) JumpToContactMessage(msg mail.Message) {
 
 	m.CloseSettings()
 	m.CloseManageAccounts()
+	m.CloseContactsDialog()
 	m.contactDialogOpen.Set(false)
 	m.sortMenuOpen.Set(false)
 	m.filterMenuOpen.Set(false)
@@ -6394,7 +6359,7 @@ func (m *MailModel) SuggestRecipientContacts(rawInput string) []ContactEntry {
 		if existing[strings.ToLower(c.Email)] {
 			continue
 		}
-		if strings.Contains(strings.ToLower(c.Name), q) || strings.Contains(strings.ToLower(c.Email), q) {
+		if strings.Contains(strings.ToLower(c.Name), q) || strings.Contains(strings.ToLower(c.Email), q) || strings.Contains(strings.ToLower(c.Group), q) {
 			out = append(out, c)
 			if len(out) >= 6 {
 				break
@@ -6427,7 +6392,7 @@ func (m *MailModel) SuggestBodyMentionContacts(body string) []ContactEntry {
 	qLower := strings.ToLower(q)
 	var out []ContactEntry
 	for _, c := range m.knownContacts.Get() {
-		if qLower == "" || strings.Contains(strings.ToLower(c.Name), qLower) || strings.Contains(strings.ToLower(c.Email), qLower) {
+		if qLower == "" || strings.Contains(strings.ToLower(c.Name), qLower) || strings.Contains(strings.ToLower(c.Email), qLower) || strings.Contains(strings.ToLower(c.Group), qLower) {
 			out = append(out, c)
 			if len(out) >= 6 {
 				break
@@ -6770,6 +6735,9 @@ func (m *MailModel) sendComposedEmailNow(asDraft bool) {
 			msgTxt = "已保存至草稿箱"
 		}
 		m.appendLocalSent(fromAcct.ID, fromAcct.Label, fromAcct.ColorHex, toList, sub, body, bodyHTML, role)
+		if !asDraft {
+			m.recordDemoSentContacts(toList, ccList)
+		}
 		m.composeFromMenuOpen.Set(false)
 		m.composeOpen.Set(false)
 		m.resetComposeFields()

@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	mailDBSchemaVersion        = 3
+	mailDBSchemaVersion        = 4
 	sqliteBodyRefPrefix        = "sqlite:"
 	InlineImageRefPrefix       = "plume-img://"
 	InlineImageURLPathPrefix   = "/inline-img/"
@@ -268,6 +268,9 @@ func (m *MailDB) initSchema() error {
 		return err
 	}
 	if err := m.ensureTableColumn("folders", "last_synced_at", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := m.initContactsSchema(); err != nil {
 		return err
 	}
 	return nil

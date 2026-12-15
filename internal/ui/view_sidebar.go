@@ -473,11 +473,12 @@ func renderSidebar(m *MailModel) {
 			})
 		})
 
-		// 左栏底部「设置」入口（悬停浮雕键帽/胶囊 + 齿轮微旋 45°，有新版本可用或已就绪时右侧点亮提示灯珠/圆点）
+		// 左栏底部「设置」与「联系人」入口（悬停浮雕键帽/胶囊，双风格对称排布）
 		hasUpdateBadge := myui.NewMemo(func() bool {
 			return m.updateInstalledSig.Get() || m.updateDownloadingSig.Get() || m.updateAvailableSig.Get() != ""
 		})
 		settingsHovered := myui.NewSignal(false)
+		contactsHovered := myui.NewSignal(false)
 		var footerChromeAttr s.Attr
 		if smartisan {
 			footerChromeAttr = smChromeBottomAttr(true)
@@ -487,51 +488,51 @@ func renderSidebar(m *MailModel) {
 				s.BorderColor(colBorderSubtle),
 			)
 		}
-		var settingsBtnAttr s.Attr
-		if smartisan {
-			smSetIdle := s.Of(
-				s.Radius(7.5),
-				s.Background(s.Transparent),
-				s.BorderWidth(1),
-				s.BorderColor(s.Transparent),
-				s.Shadow(s.BoxShadow{}),
-			)
-			smSetHover := smButtonAttr(true, 7.5, false)
-			settingsBtnAttr = s.Of(
-				s.Dynamic(func() s.Attr {
-					if settingsHovered.Get() {
-						return smSetHover
-					}
-					return smSetIdle
-				}),
-				s.Pressed(
-					s.Background(smPressBg),
-					s.Shadow(
-						s.BoxShadow{X: 0, Y: 1.5, Blur: 3, Color: smPressTopShd, Inset: true},
-						s.BoxShadow{X: 0, Y: -1, Blur: 0, Color: smPressBotHi, Inset: true},
+		makeFooterBtnAttr := func(hovered *myui.Signal[bool]) s.Attr {
+			if smartisan {
+				smSetIdle := s.Of(
+					s.Radius(7.5),
+					s.Background(s.Transparent),
+					s.BorderWidth(1),
+					s.BorderColor(s.Transparent),
+					s.Shadow(s.BoxShadow{}),
+				)
+				smSetHover := smButtonAttr(true, 7.5, false)
+				return s.Of(
+					s.Dynamic(func() s.Attr {
+						if hovered.Get() {
+							return smSetHover
+						}
+						return smSetIdle
+					}),
+					s.Pressed(
+						s.Background(smPressBg),
+						s.Shadow(
+							s.BoxShadow{X: 0, Y: 1.5, Blur: 3, Color: smPressTopShd, Inset: true},
+							s.BoxShadow{X: 0, Y: -1, Blur: 0, Color: smPressBotHi, Inset: true},
+						),
+						s.Y(0.5),
 					),
-					s.Y(0.5),
-				),
-				myui.Animate(trTactile),
-			)
-		} else {
-			settingsBtnAttr = s.Of(
+					myui.Animate(trTactile),
+				)
+			}
+			return s.Of(
 				s.Radius(999),
 				s.Background(func() s.Color {
-					if settingsHovered.Get() {
+					if hovered.Get() {
 						return colExpandPillBg
 					}
 					return s.Transparent
 				}),
 				s.BorderWidth(1),
 				s.BorderColor(func() s.Color {
-					if settingsHovered.Get() {
+					if hovered.Get() {
 						return colExpandPillBorder
 					}
 					return s.Transparent
 				}),
 				s.Shadow(func() s.BoxShadow {
-					if settingsHovered.Get() {
+					if hovered.Get() {
 						return s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: colSecBtnShadow}
 					}
 					return s.BoxShadow{}
@@ -541,6 +542,8 @@ func renderSidebar(m *MailModel) {
 				myui.Animate(trTactile),
 			)
 		}
+		settingsBtnAttr := makeFooterBtnAttr(settingsHovered)
+		contactsBtnAttr := makeFooterBtnAttr(contactsHovered)
 		myui.Row().Style(
 			s.Width(s.Fill),
 			s.Height(42),
@@ -549,9 +552,9 @@ func renderSidebar(m *MailModel) {
 			s.Align(s.Center),
 			s.Justify(s.SpaceBetween),
 		).Children(func() {
-			myui.Row().Style(
+			myui.Row().Label("设置").Style(
 				s.Height(28),
-				s.Padding(0, 10),
+				s.Padding(0, 9),
 				s.Gap(6),
 				s.Align(s.Center),
 				s.Cursor(s.CursorPointer),
@@ -609,6 +612,40 @@ func renderSidebar(m *MailModel) {
 						}),
 					)
 				})
+			})
+
+			myui.Row().Label("联系人").Style(
+				s.Height(28),
+				s.Padding(0, 9),
+				s.Gap(6),
+				s.Align(s.Center),
+				s.Cursor(s.CursorPointer),
+				contactsBtnAttr,
+			).OnHover(func(in bool) {
+				contactsHovered.Set(in)
+			}).OnClick(func() {
+				m.OpenContactsDialog()
+			}).Children(func() {
+				myui.Icon(icoContacts).Style(
+					s.Width(14),
+					s.Height(14),
+					s.TextColor(func() s.Color {
+						if contactsHovered.Get() {
+							return textPri
+						}
+						return textSec
+					}),
+				)
+				myui.Text("联系人").Style(
+					s.FontSize(12.5),
+					s.TextColor(func() s.Color {
+						if contactsHovered.Get() {
+							return textPri
+						}
+						return textSec
+					}),
+					s.SingleLine(true),
+				)
 			})
 		})
 	})

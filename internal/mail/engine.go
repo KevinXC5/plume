@@ -305,6 +305,7 @@ func (e *Engine) loadCaches() {
 	accounts := append([]AccountConfig(nil), e.accounts...)
 	e.mu.Unlock()
 
+	var allCached []Message
 	for _, acct := range accounts {
 		folders, msgs, err := e.db.LoadAccountCache(acct.ID)
 		if err != nil {
@@ -359,6 +360,7 @@ func (e *Engine) loadCaches() {
 		}
 		if len(msgs) > 0 {
 			e.messages[acct.ID] = msgs
+			allCached = append(allCached, msgs...)
 		}
 		if origins, oerr := e.db.LoadTrashOrigins(acct.ID); oerr == nil {
 			for _, rec := range origins {
@@ -368,6 +370,9 @@ func (e *Engine) loadCaches() {
 			}
 		}
 		e.mu.Unlock()
+	}
+	if len(allCached) > 0 {
+		e.recordContactsFromMessages(allCached, false)
 	}
 }
 
@@ -1128,10 +1133,13 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 					resolved = e.preserveExistingFullBodiesLocked(accountID, batch)
 				}
 				e.applyPendingReadOverridesLocked(accountID, syncStartedAt, resolved, false)
+				newForContacts := e.filterNewMessagesLocked(accountID, resolved)
 				e.mu.Unlock()
 				if e.db != nil {
 					if err := e.db.UpsertMessages(resolved); err != nil {
 						log.Printf("[mail] 流式写入 SQLite 缓存失败 (account=%s): %v", accountID, err)
+					} else if len(newForContacts) > 0 {
+						e.recordContactsFromMessages(newForContacts, true)
 					}
 				}
 				e.mu.Lock()
@@ -1191,6 +1199,7 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 		} else {
 			changedIdxs = diffChangedMessageIndices(e.messages[accountID], resolvedRes)
 		}
+		newForContacts := e.filterNewMessagesLocked(accountID, resolvedRes)
 		e.mu.Unlock()
 		if e.db != nil && len(changedIdxs) > 0 {
 			toPersist := make([]Message, len(changedIdxs))
@@ -1202,6 +1211,9 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 			} else {
 				for i, idx := range changedIdxs {
 					resolvedRes[idx] = toPersist[i]
+				}
+				if len(newForContacts) > 0 {
+					e.recordContactsFromMessages(newForContacts, true)
 				}
 			}
 		}
@@ -3122,9 +3134,17 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (*Message, error) {
 				log.Printf("[mail] 持久化已发送邮件到本地缓存失败 (account=%s, id=%s): %v", req.AccountID, msg.ID, err)
 			}
 		}
+		e.recordContactsFromMessages([]Message{*msg}, true)
 		e.mu.Lock()
 		e.messages[req.AccountID] = mergeMessages(e.messages[req.AccountID], []Message{*msg})
 		e.mu.Unlock()
+	} else if len(req.To) > 0 || len(req.Cc) > 0 {
+		e.recordContactsFromMessages([]Message{{
+			To:         req.To,
+			Cc:         req.Cc,
+			Date:       time.Now(),
+			FolderRole: RoleSent,
+		}}, true)
 	}
 	return msg, nil
 }
