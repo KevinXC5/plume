@@ -13,8 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/egoist/mygo/netproxy"
-
+	"github.com/KevinXC5/plume/internal/netcfg"
 	"github.com/KevinXC5/plume/internal/version"
 )
 
@@ -408,9 +407,16 @@ func buildTransports(rawURL string, headerTimeout time.Duration) []*http.Transpo
 	if isLoopbackURL(rawURL) {
 		return []*http.Transport{cloneTransport(nil, headerTimeout)}
 	}
-	sysTr := netproxy.Transport().Clone()
-	sysTr.ResponseHeaderTimeout = headerTimeout
-	return []*http.Transport{sysTr, cloneTransport(nil, headerTimeout)}
+	cfg := netcfg.Get()
+	switch cfg.Mode {
+	case netcfg.ModeDirect:
+		return []*http.Transport{cloneTransport(nil, headerTimeout)}
+	case netcfg.ModeCustom:
+		return []*http.Transport{netcfg.HTTPTransportFor(cfg, headerTimeout)}
+	default:
+		sysTr := netcfg.HTTPTransportFor(cfg, headerTimeout)
+		return []*http.Transport{sysTr, cloneTransport(nil, headerTimeout)}
+	}
 }
 
 func cloneTransport(proxyFn func(*http.Request) (*url.URL, error), headerTimeout time.Duration) *http.Transport {

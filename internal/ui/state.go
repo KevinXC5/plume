@@ -350,6 +350,7 @@ type MailModel struct {
 	notifyTestState        *myui.Signal[ActionBtnState]
 	notifyTestMsg          *myui.Signal[string]
 	notifyTestErr          *myui.Signal[string]
+	proxy                  *proxySettingsState
 	updatePolicy            *myui.Signal[string] // "auto_restart" | "auto_download" | "check_only" | "manual"
 	updateAutoRestartState  *myui.Signal[string] // "" | "scheduled" | "deferred"
 	checkingUpdateSig       *myui.Signal[bool]
@@ -901,6 +902,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		contactDialogSearch:    myui.NewSignal(""),
 	}
 
+	m.initProxyState(prefs)
 	m.initMemos()
 	m.refreshBgSnapshot()
 	return m
@@ -1664,6 +1666,8 @@ func (m *MailModel) SavePrefs() {
 	ww, wh, wx, wy, wHasPos, wMaxed := m.winWidth, m.winHeight, m.winX, m.winY, m.winHasPos, m.winMaxed
 	m.winGeomMu.Unlock()
 
+	proxyMode, proxyAddr, proxyUser, proxyBypass := m.proxyPrefsFields()
+
 	_ = m.engine.Store().SavePrefs(store.Prefs{
 		ThemeMode:           mode,
 		UIStyle:             store.NormalizeUIStyle(m.uiStyle.Peek()),
@@ -1702,6 +1706,10 @@ func (m *MailModel) SavePrefs() {
 		NotifyInAppPopup:    m.notifyInAppPopup.Peek(),
 		NotifyPreview:       m.notifyPreview.Peek(),
 		NotifySound:         m.notifySound.Peek(),
+		ProxyMode:           proxyMode,
+		ProxyAddress:        proxyAddr,
+		ProxyUsername:       proxyUser,
+		ProxyBypassDomestic: proxyBypass,
 	})
 }
 
@@ -5294,6 +5302,7 @@ func (m *MailModel) DeleteSelected() {
 
 // CloseSettings 关闭设置弹窗，并复位邮箱账号页内编辑态与在途验证请求。
 func (m *MailModel) CloseSettings() {
+	m.cancelPendingProxyTest()
 	if m.settingsAccountsMode.Peek() != "" {
 		m.cancelPendingIMAPOp()
 		m.settingsAccountsMode.Set("")

@@ -3001,6 +3001,8 @@ func renderSettingsGeneralTab(m *MailModel) {
 				})
 			})
 		})
+
+		renderSettingsProxySection(m)
 	})
 }
 

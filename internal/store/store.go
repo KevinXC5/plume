@@ -17,14 +17,17 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+
+	"github.com/KevinXC5/plume/internal/netcfg"
 )
 
 const (
-	appDirName        = "Plume"
-	secretServiceName = "com.kevinxc.plume"
-	vaultFileName     = "vault.enc"
-	vaultKeyFileName  = "vault.key"
-	vaultKeySalt      = "com.kevinxc.plume.vault.v1"
+	appDirName             = "Plume"
+	secretServiceName      = "com.kevinxc.plume"
+	vaultFileName          = "vault.enc"
+	vaultKeyFileName       = "vault.key"
+	vaultKeySalt           = "com.kevinxc.plume.vault.v1"
+	proxyPasswordSecretKey = "network-proxy-password"
 )
 
 // ErrVaultCorrupted 表示本地加密保险箱无法解密或数据已损坏，禁止自动清空覆写已有凭据。
@@ -93,6 +96,21 @@ type Prefs struct {
 	NotifyInAppPopup    bool            `json:"notifyInAppPopup"`
 	NotifyPreview       bool            `json:"notifyPreview"`
 	NotifySound         bool            `json:"notifySound"`
+	ProxyMode           string          `json:"proxyMode,omitempty"`           // "system" | "custom" | "direct"
+	ProxyAddress        string          `json:"proxyAddress,omitempty"`        // 规范化后的代理地址（不含密码）
+	ProxyUsername       string          `json:"proxyUsername,omitempty"`       // 可选代理用户名
+	ProxyBypassDomestic *bool           `json:"proxyBypassDomestic,omitempty"` // nil 时默认 true，保持旧配置兼容
+}
+
+// BoolPtr 返回布尔值指针，便于可选布尔配置项的向后兼容持久化。
+func BoolPtr(v bool) *bool { return &v }
+
+// EffectiveProxyBypassDomestic 返回生效的“国内邮箱直连优先”开关（未配置时默认开启）。
+func (p Prefs) EffectiveProxyBypassDomestic() bool {
+	if p.ProxyBypassDomestic == nil {
+		return true
+	}
+	return *p.ProxyBypassDomestic
 }
 
 // OAuthClientFile 兼容 Plume 扁平格式与 Google Cloud Console 导出的 installed JSON。
@@ -326,6 +344,8 @@ func (s *Store) LoadPrefs() Prefs {
 		NotifyInAppPopup:    true,
 		NotifyPreview:       true,
 		NotifySound:         true,
+		ProxyMode:           netcfg.ModeSystem,
+		ProxyBypassDomestic: BoolPtr(true),
 	}
 	_ = s.LoadJSON("prefs.json", &p)
 	if p.ThemeMode != "light" && p.ThemeMode != "dark" && p.ThemeMode != "system" {
@@ -368,12 +388,46 @@ func (s *Store) LoadPrefs() Prefs {
 	if p.AIStyle != "concise" && p.AIStyle != "detailed" && p.AIStyle != "action" {
 		p.AIStyle = "concise"
 	}
+	p.ProxyMode = netcfg.NormalizeMode(p.ProxyMode)
+	p.ProxyAddress = netcfg.StripAddressCredentials(p.ProxyAddress)
+	p.ProxyUsername = strings.TrimSpace(p.ProxyUsername)
+	if p.ProxyBypassDomestic == nil {
+		p.ProxyBypassDomestic = BoolPtr(true)
+	}
 	return p
 }
 
-// SavePrefs 保存用户偏好设置。
+// SavePrefs 保存用户偏好设置（防御性剥离代理地址中的账密，确保明文密码绝不落盘 prefs.json）。
 func (s *Store) SavePrefs(p Prefs) error {
+	p.ProxyMode = netcfg.NormalizeMode(p.ProxyMode)
+	p.ProxyAddress = netcfg.StripAddressCredentials(p.ProxyAddress)
+	p.ProxyUsername = strings.TrimSpace(p.ProxyUsername)
+	if p.ProxyBypassDomestic == nil {
+		p.ProxyBypassDomestic = BoolPtr(true)
+	}
 	return s.SaveJSON("prefs.json", p)
+}
+
+// SaveProxyPassword 将网络代理密码加密存入本地保险箱 vault.enc；传入空字符串时自动清除已保存密码。
+func (s *Store) SaveProxyPassword(password string) error {
+	if password == "" {
+		return s.ClearProxyPassword()
+	}
+	return s.SetSecret(proxyPasswordSecretKey, []byte(password))
+}
+
+// LoadProxyPassword 从本地加密保险箱加载网络代理密码；未配置时返回空字符串。
+func (s *Store) LoadProxyPassword() string {
+	raw, err := s.GetSecret(proxyPasswordSecretKey)
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	return string(raw)
+}
+
+// ClearProxyPassword 清除本地加密保险箱中的网络代理密码。
+func (s *Store) ClearProxyPassword() error {
+	return s.DeleteSecret(proxyPasswordSecretKey)
 }
 
 // deriveLegacyVaultKey 仅用于向后兼容读取旧版基于主机名派生的 vault.enc，读取成功后立即迁移到独立随机主密钥。

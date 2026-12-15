@@ -4,13 +4,18 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/KevinXC5/plume/internal/netcfg"
 )
 
 // startSilentListener 启动一个只接收 TCP 连接但不回写任何数据的监听端，用于模拟握手挂起与超时。
@@ -219,4 +224,182 @@ func TestDialSOCKS5_RespectsContextCancel(t *testing.T) {
 
 func itoa(n int) string {
 	return (&net.TCPAddr{Port: n}).String()[1:]
+}
+
+func TestDialTCPWithConfig_CustomHTTPConnectAndSOCKS5Auth(t *testing.T) {
+	t.Cleanup(func() { netcfg.Set(netcfg.DefaultConfig()) })
+
+	// 本地模拟目标服务：连上即回写 "IMAP-OK\r\n"
+	targetLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = targetLn.Close() })
+	go func() {
+		for {
+			c, err := targetLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.WriteString(conn, "IMAP-OK\r\n")
+			}(c)
+		}
+	}()
+	backendAddr := targetLn.Addr().String()
+
+	// 1. 本地模拟带 Basic 认证的 HTTP CONNECT 代理，将 imap.gmail.test:993 转发到本地目标服务
+	httpProxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = httpProxyLn.Close() })
+	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("mailuser:mailpass"))
+	go func() {
+		for {
+			c, err := httpProxyLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				br := bufio.NewReader(conn)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				_ = req.Body.Close()
+				if req.Header.Get("Proxy-Authorization") != wantAuth {
+					_, _ = io.WriteString(conn, "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+					return
+				}
+				up, err := net.DialTimeout("tcp", backendAddr, 2*time.Second)
+				if err != nil {
+					_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+					return
+				}
+				defer up.Close()
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() { defer wg.Done(); _, _ = io.Copy(up, br) }()
+				go func() { defer wg.Done(); _, _ = io.Copy(conn, up) }()
+				wg.Wait()
+			}(c)
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	// 通过全局 custom HTTP 代理成功拨号到不可直连的 imap.gmail.test:993
+	netcfg.Set(netcfg.ProxyConfig{
+		Mode:           netcfg.ModeCustom,
+		Address:        "http://" + httpProxyLn.Addr().String(),
+		Username:       "mailuser",
+		Password:       "mailpass",
+		BypassDomestic: false,
+	})
+	conn, err := dialTCPWithProxy(ctx, "imap.gmail.test", 993)
+	if err != nil {
+		t.Fatalf("custom HTTP CONNECT 拨号失败: %v", err)
+	}
+	line, _ := bufio.NewReader(conn).ReadString('\n')
+	_ = conn.Close()
+	if line != "IMAP-OK\r\n" {
+		t.Fatalf("经 HTTP 代理读取响应异常: %q", line)
+	}
+
+	// 2. 本地模拟带账密认证的 SOCKS5 代理
+	socksLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = socksLn.Close() })
+	go func() {
+		for {
+			c, err := socksLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				hdr := make([]byte, 2)
+				if _, err := io.ReadFull(conn, hdr); err != nil || hdr[0] != 0x05 {
+					return
+				}
+				methods := make([]byte, int(hdr[1]))
+				if _, err := io.ReadFull(conn, methods); err != nil {
+					return
+				}
+				_, _ = conn.Write([]byte{0x05, 0x02})
+				ver := make([]byte, 2)
+				if _, err := io.ReadFull(conn, ver); err != nil {
+					return
+				}
+				ub := make([]byte, int(ver[1]))
+				_, _ = io.ReadFull(conn, ub)
+				pl := make([]byte, 1)
+				_, _ = io.ReadFull(conn, pl)
+				pb := make([]byte, int(pl[0]))
+				_, _ = io.ReadFull(conn, pb)
+				if string(ub) != "s5user" || string(pb) != "s5secret" {
+					_, _ = conn.Write([]byte{0x01, 0x01})
+					return
+				}
+				_, _ = conn.Write([]byte{0x01, 0x00})
+				reqHdr := make([]byte, 4)
+				if _, err := io.ReadFull(conn, reqHdr); err != nil {
+					return
+				}
+				if reqHdr[3] == 0x03 {
+					l := make([]byte, 1)
+					_, _ = io.ReadFull(conn, l)
+					_, _ = io.CopyN(io.Discard, conn, int64(l[0])+2)
+				}
+				up, err := net.DialTimeout("tcp", backendAddr, 2*time.Second)
+				if err != nil {
+					return
+				}
+				defer up.Close()
+				_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0})
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() { defer wg.Done(); _, _ = io.Copy(up, conn) }()
+				go func() { defer wg.Done(); _, _ = io.Copy(conn, up) }()
+				wg.Wait()
+			}(c)
+		}
+	}()
+
+	netcfg.Set(netcfg.ProxyConfig{
+		Mode:           netcfg.ModeCustom,
+		Address:        "socks5://" + socksLn.Addr().String(),
+		Username:       "s5user",
+		Password:       "s5secret",
+		BypassDomestic: true,
+	})
+	s5Conn, err := dialTCPWithProxy(ctx, "imap.gmail.test", 993)
+	if err != nil {
+		t.Fatalf("custom SOCKS5 拨号失败: %v", err)
+	}
+	s5Line, _ := bufio.NewReader(s5Conn).ReadString('\n')
+	_ = s5Conn.Close()
+	if s5Line != "IMAP-OK\r\n" {
+		t.Fatalf("经 SOCKS5 代理读取响应异常: %q", s5Line)
+	}
+
+	// 3. direct 模式：即使配置了环境变量代理，也必须忽略代理纯直连，对不可达域名直接失败不走代理
+	t.Setenv("ALL_PROXY", "http://"+httpProxyLn.Addr().String())
+	netcfg.Set(netcfg.ProxyConfig{Mode: netcfg.ModeDirect})
+	if u := resolveProxyURL("imap.gmail.test", 993); u != nil {
+		t.Fatalf("direct 模式不应解析出任何代理，实际=%v", u)
+	}
+	directCtx, directCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer directCancel()
+	if c, derr := dialTCPWithProxy(directCtx, "imap.gmail.test", 993); derr == nil {
+		_ = c.Close()
+		t.Fatal("direct 模式不应通过环境代理连上不可解析域名")
+	}
 }

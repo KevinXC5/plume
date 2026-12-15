@@ -1,58 +1,27 @@
 package mail
 
 import (
-	"bufio"
 	"context"
 	"crypto/tls"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/egoist/mygo/netproxy"
+	"github.com/KevinXC5/plume/internal/netcfg"
 )
 
 func isDomesticMailHost(host string) bool {
-	h := strings.ToLower(strings.TrimSpace(host))
-	domesticSuffixes := []string{
-		"qq.com", "163.com", "126.com", "yeah.net", "188.com",
-		"aliyun.com", "alimail.com", "sina.com", "sohu.com",
-		"139.com", "189.cn", "wo.cn", "feishu.cn", "dingtalk.com",
-	}
-	for _, s := range domesticSuffixes {
-		if h == s || strings.HasSuffix(h, "."+s) {
-			return true
-		}
-	}
-	return false
+	return netcfg.IsDomesticMailHost(host)
 }
 
 func resolveProxyURL(targetHost string, targetPort int) *url.URL {
-	probeURL := &url.URL{
-		Scheme: "https",
-		Host:   net.JoinHostPort(targetHost, strconv.Itoa(targetPort)),
-	}
-	if tr := netproxy.Transport(); tr != nil && tr.Proxy != nil {
-		if u, err := tr.Proxy(&http.Request{URL: probeURL}); err == nil && u != nil && u.Host != "" {
-			return u
-		}
-	}
-	for _, envKey := range []string{"ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
-		if raw := strings.TrimSpace(os.Getenv(envKey)); raw != "" {
-			if u, err := url.Parse(raw); err == nil && u.Host != "" {
-				return u
-			}
-		}
-	}
-	return nil
+	return netcfg.ResolveProxyURL(targetHost, targetPort)
 }
 
 const (
@@ -62,6 +31,12 @@ const (
 
 type tlsRaceResult struct {
 	conn *tls.Conn
+	err  error
+	via  string
+}
+
+type tcpRaceResult struct {
+	conn net.Conn
 	err  error
 	via  string
 }
@@ -78,8 +53,117 @@ func drainTLSResults(ch chan tlsRaceResult, wg *sync.WaitGroup) {
 	}()
 }
 
+func drainTCPResults(ch chan tcpRaceResult, wg *sync.WaitGroup) {
+	go func() {
+		wg.Wait()
+		close(ch)
+		for extra := range ch {
+			if extra.conn != nil {
+				_ = extra.conn.Close()
+			}
+		}
+	}()
+}
+
 func dialTCPWithProxy(ctx context.Context, host string, port int) (net.Conn, error) {
-	return dialTCPWithResolvedProxy(ctx, host, port, resolveProxyURL(host, port))
+	return dialTCPWithConfig(ctx, host, port, netcfg.Get())
+}
+
+func dialTCPWithConfig(ctx context.Context, host string, port int, cfg netcfg.ProxyConfig) (net.Conn, error) {
+	norm := cfg.Normalize()
+	if netcfg.IsLoopbackHost(host) || norm.Mode == netcfg.ModeDirect {
+		return dialTCPWithResolvedProxy(ctx, host, port, nil)
+	}
+	if norm.Mode == netcfg.ModeCustom {
+		proxyURL, err := norm.CustomProxyURL()
+		if err != nil || proxyURL == nil {
+			if err == nil {
+				err = errors.New("未配置自定义代理地址")
+			}
+			return nil, fmt.Errorf("自定义代理配置无效: %w", err)
+		}
+		addr := net.JoinHostPort(host, strconv.Itoa(port))
+		if !norm.BypassDomestic {
+			return dialTCPProxyOnly(ctx, addr, port, proxyURL)
+		}
+		if isDomesticMailHost(host) {
+			return dialTCPWithResolvedProxy(ctx, host, port, proxyURL)
+		}
+		return dialTCPRaceProxyAndDirect(ctx, host, port, proxyURL)
+	}
+	return dialTCPWithResolvedProxy(ctx, host, port, netcfg.ResolveProxyURLFor(norm, host, port))
+}
+
+func dialTCPProxyOnly(ctx context.Context, addr string, port int, proxyURL *url.URL) (net.Conn, error) {
+	pCtx, pCancel := context.WithTimeout(ctx, proxyAttemptTimeout)
+	defer pCancel()
+	conn, err := dialThroughProxy(pCtx, proxyURL, addr)
+	if err != nil {
+		return nil, formatCombinedDialError(addr, port, true, []string{formatViaError("proxy", proxyURL, err)})
+	}
+	return conn, nil
+}
+
+func dialTCPRaceProxyAndDirect(ctx context.Context, host string, port int, proxyURL *url.URL) (net.Conn, error) {
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	raceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	ch := make(chan tcpRaceResult, 2)
+	var wg sync.WaitGroup
+	launch := func(via string, fn func(context.Context) (net.Conn, error)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, err := fn(raceCtx)
+			if err != nil {
+				ch <- tcpRaceResult{err: err, via: via}
+				return
+			}
+			select {
+			case ch <- tcpRaceResult{conn: c, via: via}:
+			case <-raceCtx.Done():
+				_ = c.Close()
+				ch <- tcpRaceResult{err: raceCtx.Err(), via: via}
+			}
+		}()
+	}
+
+	launch("proxy", func(c context.Context) (net.Conn, error) {
+		pCtx, pCancel := context.WithTimeout(c, proxyAttemptTimeout)
+		defer pCancel()
+		return dialThroughProxy(pCtx, proxyURL, addr)
+	})
+	launch("direct", func(c context.Context) (net.Conn, error) {
+		d := &net.Dialer{Timeout: directAttemptTimeout, KeepAlive: 30 * time.Second}
+		return d.DialContext(c, "tcp", addr)
+	})
+
+	var errs []string
+	got := map[string]bool{}
+	for range 2 {
+		select {
+		case r := <-ch:
+			got[r.via] = true
+			if r.err == nil && r.conn != nil {
+				cancel()
+				drainTCPResults(ch, &wg)
+				return r.conn, nil
+			}
+			if r.err != nil {
+				errs = append(errs, formatViaError(r.via, proxyURL, r.err))
+			}
+		case <-raceCtx.Done():
+			drainTCPResults(ch, &wg)
+			for _, via := range []string{"proxy", "direct"} {
+				if !got[via] {
+					errs = append(errs, formatViaError(via, proxyURL, raceCtx.Err()))
+				}
+			}
+			return nil, formatCombinedDialError(addr, port, true, errs)
+		}
+	}
+	return nil, formatCombinedDialError(addr, port, true, errs)
 }
 
 func dialTCPWithResolvedProxy(ctx context.Context, host string, port int, proxyURL *url.URL) (net.Conn, error) {
@@ -224,9 +308,48 @@ func dialDirectMultiIPTLSOnce(ctx context.Context, host string, port int, tlsCfg
 	return nil, lastErr
 }
 
-// dialTLSWithProxy 在完整 TLS 握手层执行多 IP 直连与代理隧道竞速（Happy Eyeballs）。
+// dialTLSWithProxy 在完整 TLS 握手层按当前统一网络代理配置执行直连、自定义代理或竞速拨号。
 func dialTLSWithProxy(ctx context.Context, host string, port int, tlsCfg *tls.Config) (*tls.Conn, error) {
-	return dialTLSWithResolvedProxy(ctx, host, port, tlsCfg, resolveProxyURL(host, port))
+	return dialTLSWithConfig(ctx, host, port, tlsCfg, netcfg.Get())
+}
+
+func dialTLSWithConfig(ctx context.Context, host string, port int, tlsCfg *tls.Config, cfg netcfg.ProxyConfig) (*tls.Conn, error) {
+	norm := cfg.Normalize()
+	if netcfg.IsLoopbackHost(host) || norm.Mode == netcfg.ModeDirect {
+		return dialTLSWithResolvedProxy(ctx, host, port, tlsCfg, nil)
+	}
+	if norm.Mode == netcfg.ModeCustom {
+		proxyURL, err := norm.CustomProxyURL()
+		if err != nil || proxyURL == nil {
+			if err == nil {
+				err = errors.New("未配置自定义代理地址")
+			}
+			return nil, fmt.Errorf("自定义代理配置无效: %w", err)
+		}
+		if !norm.BypassDomestic {
+			return dialTLSProxyOnly(ctx, host, port, tlsCfg, proxyURL)
+		}
+		return dialTLSWithResolvedProxy(ctx, host, port, tlsCfg, proxyURL)
+	}
+	return dialTLSWithResolvedProxy(ctx, host, port, tlsCfg, netcfg.ResolveProxyURLFor(norm, host, port))
+}
+
+func dialTLSProxyOnly(ctx context.Context, host string, port int, tlsCfg *tls.Config, proxyURL *url.URL) (*tls.Conn, error) {
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	pCtx, pCancel := context.WithTimeout(ctx, proxyAttemptTimeout)
+	defer pCancel()
+	raw, err := dialThroughProxy(pCtx, proxyURL, addr)
+	if err != nil {
+		return nil, formatCombinedDialError(addr, port, true, []string{formatViaError("proxy", proxyURL, err)})
+	}
+	tc := tls.Client(raw, tlsCfg.Clone())
+	if herr := tc.HandshakeContext(pCtx); herr != nil {
+		_ = raw.Close()
+		return nil, formatCombinedDialError(addr, port, true, []string{
+			formatViaError("proxy", proxyURL, fmt.Errorf("TLS 握手失败: %w", herr)),
+		})
+	}
+	return tc, nil
 }
 
 func dialTLSWithResolvedProxy(ctx context.Context, host string, port int, tlsCfg *tls.Config, proxyURL *url.URL) (*tls.Conn, error) {
@@ -372,191 +495,13 @@ func formatCombinedDialError(addr string, port int, usedProxy bool, errs []strin
 }
 
 func dialThroughProxy(ctx context.Context, proxyURL *url.URL, targetAddr string) (net.Conn, error) {
-	scheme := strings.ToLower(proxyURL.Scheme)
-	switch scheme {
-	case "socks5", "socks5h":
-		return dialSOCKS5(ctx, proxyURL, targetAddr)
-	default:
-		return dialHTTPConnect(ctx, proxyURL, targetAddr)
-	}
-}
-
-func bindProxyHandshakeCtx(ctx context.Context, conn net.Conn) func() bool {
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
-	} else {
-		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
-	}
-	return context.AfterFunc(ctx, func() {
-		_ = conn.Close()
-	})
+	return netcfg.DialThroughProxy(ctx, proxyURL, targetAddr)
 }
 
 func dialHTTPConnect(ctx context.Context, proxyURL *url.URL, targetAddr string) (net.Conn, error) {
-	d := &net.Dialer{Timeout: 6 * time.Second, KeepAlive: 30 * time.Second}
-	conn, err := d.DialContext(ctx, "tcp", proxyURL.Host)
-	if err != nil {
-		return nil, err
-	}
-	stopWatch := bindProxyHandshakeCtx(ctx, conn)
-	finishErr := func(e error) error {
-		stopWatch()
-		_ = conn.Close()
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		return e
-	}
-
-	var b strings.Builder
-	fmt.Fprintf(&b, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: PlumeMail/0.1\r\n", targetAddr, targetAddr)
-	if proxyURL.User != nil {
-		user := proxyURL.User.Username()
-		pass, _ := proxyURL.User.Password()
-		cred := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
-		fmt.Fprintf(&b, "Proxy-Authorization: Basic %s\r\n", cred)
-	}
-	b.WriteString("\r\n")
-
-	if _, err := io.WriteString(conn, b.String()); err != nil {
-		return nil, finishErr(err)
-	}
-
-	br := bufio.NewReader(conn)
-	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
-	if err != nil {
-		return nil, finishErr(fmt.Errorf("读取代理 CONNECT 响应失败: %w", err))
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, finishErr(fmt.Errorf("代理拒绝 CONNECT %s: %s", targetAddr, resp.Status))
-	}
-
-	if !stopWatch() {
-		_ = conn.Close()
-		return nil, ctx.Err()
-	}
-	_ = conn.SetDeadline(time.Time{})
-	if br.Buffered() > 0 {
-		return &bufferedConn{Conn: conn, r: br}, nil
-	}
-	return conn, nil
+	return netcfg.DialHTTPConnect(ctx, proxyURL, targetAddr)
 }
 
 func dialSOCKS5(ctx context.Context, proxyURL *url.URL, targetAddr string) (net.Conn, error) {
-	host, portStr, err := net.SplitHostPort(targetAddr)
-	if err != nil {
-		return nil, err
-	}
-	portNum, err := strconv.Atoi(portStr)
-	if err != nil || portNum <= 0 || portNum > 65535 {
-		return nil, fmt.Errorf("无效端口: %s", portStr)
-	}
-
-	d := &net.Dialer{Timeout: 6 * time.Second, KeepAlive: 30 * time.Second}
-	conn, err := d.DialContext(ctx, "tcp", proxyURL.Host)
-	if err != nil {
-		return nil, err
-	}
-	stopWatch := bindProxyHandshakeCtx(ctx, conn)
-	finishErr := func(e error) error {
-		stopWatch()
-		_ = conn.Close()
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		return e
-	}
-
-	hasAuth := proxyURL.User != nil
-	if hasAuth {
-		_, err = conn.Write([]byte{0x05, 0x02, 0x00, 0x02})
-	} else {
-		_, err = conn.Write([]byte{0x05, 0x01, 0x00})
-	}
-	if err != nil {
-		return nil, finishErr(err)
-	}
-
-	methodResp := make([]byte, 2)
-	if _, err := io.ReadFull(conn, methodResp); err != nil {
-		return nil, finishErr(err)
-	}
-	if methodResp[0] != 0x05 || methodResp[1] == 0xFF {
-		return nil, finishErr(errors.New("SOCKS5 代理握手被拒绝"))
-	}
-	switch methodResp[1] {
-	case 0x00:
-		// 无需认证
-	case 0x02:
-		if proxyURL.User == nil {
-			return nil, finishErr(errors.New("SOCKS5 代理要求用户名密码认证但未配置凭据"))
-		}
-		user := proxyURL.User.Username()
-		pass, _ := proxyURL.User.Password()
-		if len(user) > 255 || len(pass) > 255 {
-			return nil, finishErr(errors.New("SOCKS5 代理用户名或密码超过 255 字节上限"))
-		}
-		req := make([]byte, 0, 3+len(user)+len(pass))
-		req = append(req, 0x01, byte(len(user)))
-		req = append(req, user...)
-		req = append(req, byte(len(pass)))
-		req = append(req, pass...)
-		if _, err := conn.Write(req); err != nil {
-			return nil, finishErr(err)
-		}
-		authResp := make([]byte, 2)
-		if _, err := io.ReadFull(conn, authResp); err != nil || authResp[1] != 0x00 {
-			return nil, finishErr(errors.New("SOCKS5 认证失败"))
-		}
-	default:
-		return nil, finishErr(fmt.Errorf("SOCKS5 代理返回不支持的认证方式 (method=0x%02x)", methodResp[1]))
-	}
-
-	if len(host) == 0 || len(host) > 255 {
-		return nil, finishErr(errors.New("SOCKS5 目标主机名长度非法"))
-	}
-	req := make([]byte, 0, 7+len(host))
-	req = append(req, 0x05, 0x01, 0x00, 0x03, byte(len(host)))
-	req = append(req, host...)
-	req = append(req, byte(portNum>>8), byte(portNum&0xff))
-	if _, err := conn.Write(req); err != nil {
-		return nil, finishErr(err)
-	}
-
-	hdr := make([]byte, 4)
-	if _, err := io.ReadFull(conn, hdr); err != nil {
-		return nil, finishErr(err)
-	}
-	if hdr[1] != 0x00 {
-		return nil, finishErr(fmt.Errorf("SOCKS5 连接目标失败 (rep=%d)", hdr[1]))
-	}
-	switch hdr[3] {
-	case 0x01:
-		_, err = io.CopyN(io.Discard, conn, 4+2)
-	case 0x03:
-		lenBuf := make([]byte, 1)
-		if _, err = io.ReadFull(conn, lenBuf); err == nil {
-			_, err = io.CopyN(io.Discard, conn, int64(lenBuf[0])+2)
-		}
-	case 0x04:
-		_, err = io.CopyN(io.Discard, conn, 16+2)
-	}
-	if err != nil {
-		return nil, finishErr(err)
-	}
-
-	if !stopWatch() {
-		_ = conn.Close()
-		return nil, ctx.Err()
-	}
-	_ = conn.SetDeadline(time.Time{})
-	return conn, nil
+	return netcfg.DialSOCKS5(ctx, proxyURL, targetAddr)
 }
-
-type bufferedConn struct {
-	net.Conn
-	r *bufio.Reader
-}
-
-func (b *bufferedConn) Read(p []byte) (int, error) { return b.r.Read(p) }

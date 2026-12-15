@@ -30,6 +30,21 @@ func TestSanitizeCoversAllSecretPatterns(t *testing.T) {
 			secret: "MySuperSecret",
 		},
 		{
+			name:   "HTTP/HTTPS/SOCKS5H 大写与空用户名代理 URL 账密",
+			input:  "HTTP://user1:HttpProxyPwd99@127.0.0.1:7890 and SOCKS5H://:OnlyPass88@127.0.0.1:7891",
+			secret: "HttpProxyPwd99",
+		},
+		{
+			name:   "SOCKS5H 空用户名代理密码",
+			input:  "SOCKS5H://:OnlyPass88@127.0.0.1:7891",
+			secret: "OnlyPass88",
+		},
+		{
+			name:   "JSON proxyPassword 字段",
+			input:  `{"proxyPassword":"ProxyJsonSecret777","proxy_password":"ProxySnake666"}`,
+			secret: "ProxyJsonSecret777",
+		},
+		{
 			name:   "JSON api_key 与 apiKey",
 			input:  `{"api_key":"secret-key-999","apiKey":"another-secret-888"}`,
 			secret: "secret-key-999",

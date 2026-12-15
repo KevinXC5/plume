@@ -18,7 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/egoist/mygo/netproxy"
+	"github.com/KevinXC5/plume/internal/netcfg"
 )
 
 const (
@@ -816,41 +816,56 @@ func isNonChatModel(id string) bool {
 }
 
 var (
-	sharedTransportOnce     sync.Once
+	sharedTransportMu       sync.Mutex
 	sharedLoopbackTransport *http.Transport
 	sharedRemoteTransport   *http.Transport
+	sharedRemoteGen         uint64
+	sharedRemoteInit        bool
 )
 
-func initSharedTransports() {
-	dialer := (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
-
-	loopTr := http.DefaultTransport.(*http.Transport).Clone()
-	loopTr.Proxy = nil
-	loopTr.DialContext = dialer
-	loopTr.TLSHandshakeTimeout = 10 * time.Second
-	loopTr.IdleConnTimeout = 60 * time.Second
-	loopTr.MaxIdleConns = 16
-	sharedLoopbackTransport = loopTr
-
-	var remTr *http.Transport
-	if sysTr := netproxy.Transport(); sysTr != nil {
-		remTr = sysTr.Clone()
-	} else {
-		remTr = http.DefaultTransport.(*http.Transport).Clone()
+func getLoopbackTransport() *http.Transport {
+	sharedTransportMu.Lock()
+	defer sharedTransportMu.Unlock()
+	if sharedLoopbackTransport == nil {
+		dialer := (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+		loopTr := http.DefaultTransport.(*http.Transport).Clone()
+		loopTr.Proxy = nil
+		loopTr.DialContext = dialer
+		loopTr.TLSHandshakeTimeout = 10 * time.Second
+		loopTr.IdleConnTimeout = 60 * time.Second
+		loopTr.MaxIdleConns = 16
+		sharedLoopbackTransport = loopTr
 	}
-	remTr.DialContext = dialer
-	remTr.TLSHandshakeTimeout = 10 * time.Second
-	remTr.IdleConnTimeout = 60 * time.Second
-	remTr.MaxIdleConns = 32
-	sharedRemoteTransport = remTr
+	return sharedLoopbackTransport
 }
 
-// newHTTPClient 复用进程级连接池（分本地回环直连与远端系统代理两套），降低 TLS 握手开销并避免空闲连接泄漏。
+func getRemoteTransport() *http.Transport {
+	curGen := netcfg.Generation()
+	sharedTransportMu.Lock()
+	if sharedRemoteInit && sharedRemoteTransport != nil && sharedRemoteGen == curGen {
+		tr := sharedRemoteTransport
+		sharedTransportMu.Unlock()
+		return tr
+	}
+	old := sharedRemoteTransport
+	tr := netcfg.HTTPTransport(0)
+	sharedRemoteTransport = tr
+	sharedRemoteGen = curGen
+	sharedRemoteInit = true
+	sharedTransportMu.Unlock()
+	if old != nil {
+		old.CloseIdleConnections()
+	}
+	return tr
+}
+
+// newHTTPClient 复用进程级连接池（分本地回环直连与远端代理感知两套），代理配置变更时自动切换连接池并即时生效。
 func newHTTPClient(rawURL string, timeout time.Duration) *http.Client {
-	sharedTransportOnce.Do(initSharedTransports)
-	tr := sharedRemoteTransport
+	var tr *http.Transport
 	if isLoopbackURL(rawURL) {
-		tr = sharedLoopbackTransport
+		tr = getLoopbackTransport()
+	} else {
+		tr = getRemoteTransport()
 	}
 	return &http.Client{
 		Transport: tr,

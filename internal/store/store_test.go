@@ -81,3 +81,69 @@ func TestStorePlatformStandardDirectories(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreProxyPrefsAndEncryptedPassword(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := New(tmp)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	// 1. 兼容旧版 prefs.json（不含任何 proxy 字段）：默认 system + BypassDomestic=true
+	legacyJSON := `{"themeMode":"light","autoSyncMinutes":5}`
+	if err := os.WriteFile(filepath.Join(tmp, "prefs.json"), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded := st.LoadPrefs()
+	if loaded.ProxyMode != "system" {
+		t.Fatalf("旧配置默认代理模式应为 system，实际=%q", loaded.ProxyMode)
+	}
+	if !loaded.EffectiveProxyBypassDomestic() {
+		t.Fatal("旧配置默认应开启国内邮箱直连优先")
+	}
+
+	// 2. 保存自定义代理 + 加密密码（即使地址意外带账密也不得落明文到 prefs.json）
+	loaded.ProxyMode = "custom"
+	loaded.ProxyAddress = "socks5://alice:InlineSecret999@127.0.0.1:7891"
+	loaded.ProxyUsername = "alice"
+	loaded.ProxyBypassDomestic = BoolPtr(false)
+	if err := st.SavePrefs(loaded); err != nil {
+		t.Fatalf("SavePrefs failed: %v", err)
+	}
+	if err := st.SaveProxyPassword("VaultSecretPass!@#"); err != nil {
+		t.Fatalf("SaveProxyPassword failed: %v", err)
+	}
+
+	rawPrefs, err := os.ReadFile(filepath.Join(tmp, "prefs.json"))
+	if err != nil {
+		t.Fatalf("读取 prefs.json 失败: %v", err)
+	}
+	prefsStr := string(rawPrefs)
+	if strings.Contains(prefsStr, "InlineSecret999") || strings.Contains(prefsStr, "VaultSecretPass!@#") {
+		t.Fatalf("prefs.json 严禁出现明文代理密码: %s", prefsStr)
+	}
+
+	// 3. 模拟重启重新加载 Store，验证加密保险箱与偏好设置正确还原
+	st2, err := New(tmp)
+	if err != nil {
+		t.Fatalf("reopen store failed: %v", err)
+	}
+	reloaded := st2.LoadPrefs()
+	if reloaded.ProxyMode != "custom" || reloaded.ProxyAddress != "socks5://127.0.0.1:7891" || reloaded.ProxyUsername != "alice" {
+		t.Fatalf("重启后代理配置还原异常: %+v", reloaded)
+	}
+	if reloaded.EffectiveProxyBypassDomestic() {
+		t.Fatal("显式关闭国内直连优先后应保持 false")
+	}
+	if gotPwd := st2.LoadProxyPassword(); gotPwd != "VaultSecretPass!@#" {
+		t.Fatalf("重启后保险箱代理密码还原失败: got=%q", gotPwd)
+	}
+
+	// 4. 清除代理密码
+	if err := st2.ClearProxyPassword(); err != nil {
+		t.Fatalf("ClearProxyPassword failed: %v", err)
+	}
+	if gotPwd := st2.LoadProxyPassword(); gotPwd != "" {
+		t.Fatalf("清除后密码应为空，实际=%q", gotPwd)
+	}
+}

@@ -19,8 +19,8 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/netproxy"
 
+	"github.com/KevinXC5/plume/internal/netcfg"
 	"github.com/KevinXC5/plume/internal/updater"
 	"github.com/KevinXC5/plume/internal/version"
 )
@@ -125,11 +125,18 @@ func buildUpdateRoutes(targetURL string, headerTimeout time.Duration) []updateRo
 	if isLoopbackURL(targetURL) {
 		return []updateRoute{{name: "direct", transport: newUpdateTransport(nil, headerTimeout)}}
 	}
-	sysTr := netproxy.Transport().Clone()
-	sysTr.ResponseHeaderTimeout = headerTimeout
-	return []updateRoute{
-		{name: "system-proxy", transport: sysTr},
-		{name: "direct", transport: newUpdateTransport(nil, headerTimeout)},
+	cfg := netcfg.Get()
+	switch cfg.Mode {
+	case netcfg.ModeDirect:
+		return []updateRoute{{name: "direct", transport: newUpdateTransport(nil, headerTimeout)}}
+	case netcfg.ModeCustom:
+		return []updateRoute{{name: "custom-proxy", transport: netcfg.HTTPTransportFor(cfg, headerTimeout)}}
+	default:
+		sysTr := netcfg.HTTPTransportFor(cfg, headerTimeout)
+		return []updateRoute{
+			{name: "system-proxy", transport: sysTr},
+			{name: "direct", transport: newUpdateTransport(nil, headerTimeout)},
+		}
 	}
 }
 
