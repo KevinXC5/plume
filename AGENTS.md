@@ -14,13 +14,27 @@
   - `mygo.json` 通过 `macos.icon`（`resources/AppIcon.icon`）与 `icon`（`resources/icon.png`）配置应用图标，CI 默认在 `macos-15` 上构建 macOS 产物（可通过 `workflow_dispatch` 切换 `macos-26` 以编译含浅/深/Liquid Glass 变体的 `Assets.car`）；
   - 运行时通过 `internal/ui/dockicon_darwin.go`（`purego/objc`）随深浅主题实时同步 Dock 图标。
 
+## 端到端测试与真机验收规范
+
+涉及界面交互、窗口与弹窗生命周期、原生菜单、剪贴板复制粘贴、WebView 渲染或 JS↔Go 桥接的改动，不能仅靠常规单元测试，须按以下三层使用 MyGo 自带测试与自动化工具完成真机验收（均支持无前台/锁屏态运行，无需系统辅助功能权限）：
+
+1. **无头视图单元测试**（`mygo/ui.NewTester`）：覆盖布局、状态流转、快捷键、右键菜单与信号违规检查（`Untracked`/`StaticEffects`/`OwnedWrites`/`StoreWrites`）。
+2. **真机窗口自动化验证**（`plugins/automation`）：通过仅在 `-tags e2e` 下编译的 `cmd/plume/automation_e2e.go`（正式发布构建自动排除）开启 Unix 域套接字驱动：
+   - 构建：`CGO_ENABLED=0 go build -tags e2e -o /tmp/plume-e2e ./cmd/plume`
+   - 启动：`MYGO_AUTOMATION=/tmp/plume-e2e.sock /tmp/plume-e2e --data-dir /tmp/plume-e2e-data`
+   - 通过 `mygo-automation` CLI 或套接字协议执行 `windows` / `tree` / `act` / `input` / `menu` / `idle` / `capture`，实测真实窗口行为、弹窗开关、WebView 挂载与自适应高度，并对 `capture` 截图进行视觉核验。
+3. **真实原生 WebView 端到端测试**（`-tags e2e` + `PLUME_WEBVIEW_E2E=1`）：在真实系统 WebView（macOS WKWebView / Windows WebView2）中实测阅读器与写信富文本编辑器的 DOM 渲染、深浅色切换、`copy`/`paste` 富文本与表格清洗、`/inline-img/` 私有协议内嵌图、`window.mygo.call` IPC 桥接以及外发 MIME 往返闭环（参考 `internal/ui/compose_webview_e2e_test.go`）。
+4. **隔离与清理底线**：所有真机测试必须使用独立临时 `--data-dir` 与 `ProviderDemo` 脱敏数据，严禁读写用户真实配置/缓存目录或触发真实外发；测试结束后立即退出测试进程并清理 `/tmp/plume-e2e*` 临时二进制、数据目录与套接字文件。
+
 ## 标准校验命令
 
 ```bash
 CGO_ENABLED=0 go test -v ./internal/... ./cmd/...
+PLUME_WEBVIEW_E2E=1 CGO_ENABLED=0 go test -tags e2e -v -run TestRealWKWebView ./internal/ui
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./internal/... ./cmd/...
 CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go vet ./internal/... ./cmd/...
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./internal/... ./cmd/...
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet -tags e2e ./internal/... ./cmd/...
 CGO_ENABLED=0 go tool mygo vet .
 ```
 

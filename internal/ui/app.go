@@ -529,6 +529,7 @@ func Run(opts RunOptions) error {
 		webMgrMu      sync.Mutex
 		htmlWebMgr    *managedAutoHeightWebView
 		quoteWebMgr   *managedAutoHeightWebView
+		editorWebMgr  *managedComposeEditorWebView
 		hibernateMu   sync.Mutex
 		hibernateTmr  *time.Timer
 	)
@@ -560,7 +561,7 @@ func Run(opts RunOptions) error {
 					return
 				}
 				webMgrMu.Lock()
-				hm, qm := htmlWebMgr, quoteWebMgr
+				hm, qm, em := htmlWebMgr, quoteWebMgr, editorWebMgr
 				webMgrMu.Unlock()
 				releasedWeb := false
 				if hm != nil && hm.HasLiveWebView() {
@@ -569,6 +570,10 @@ func Run(opts RunOptions) error {
 				}
 				if qm != nil && qm.HasLiveWebView() {
 					qm.ScheduleRelease(0)
+					releasedWeb = true
+				}
+				if em != nil && em.HasLiveWebView() {
+					em.ScheduleRelease(0)
 					releasedWeb = true
 				}
 				log.Printf("[ui] 窗口隐藏休眠：已释放原生 WebView (released=%v) 并收缩本地缓存内存", releasedWeb)
@@ -599,12 +604,15 @@ func Run(opts RunOptions) error {
 		cancelWindowHibernate()
 		// 若此前隐藏/最小化休眠释放了 WebView，窗口恢复可见后立即按需无缝重建当前正在阅读的 HTML 邮件与写信引用
 		webMgrMu.Lock()
-		hm, qm := htmlWebMgr, quoteWebMgr
+		hm, qm, em := htmlWebMgr, quoteWebMgr, editorWebMgr
 		webMgrMu.Unlock()
 		if hm != nil && !hm.HasLiveWebView() && !model.preferPlainText.Peek() {
 			if cur := model.selectedMessage.Peek(); cur != nil && cur.HasHTML() {
 				hm.LoadMessageHTML(*cur, model.darkMode.Peek())
 			}
+		}
+		if em != nil && !em.HasLiveWebView() && model.composeOpen.Peek() {
+			em.Open(model.composeBodyHTML.Peek(), model.composeBody.Peek(), model.darkMode.Peek(), model.IsSmartisanPeek())
 		}
 		if qm != nil && !qm.HasLiveWebView() && model.composeOpen.Peek() && model.composeIncludeQuote.Peek() {
 			if rawQ := strings.TrimSpace(model.composeQuotedHTML.Peek()); rawQ != "" {
@@ -700,6 +708,7 @@ func Run(opts RunOptions) error {
 
 		webAvailable := mygo.WebViewAvailable()
 		model.htmlViewCapable = webAvailable
+		model.composeEditorCapable = webAvailable
 		model.composeQuoteCapable = webAvailable
 
 		winOpts := buildInitialWindowOptions(model)
@@ -860,12 +869,21 @@ func Run(opts RunOptions) error {
 				nil,
 				"compose-quote",
 			)
+			em := newManagedComposeEditorWebView(
+				win,
+				model,
+				model.composeEditorView,
+				model.composeEditorHeight,
+			)
+			registerComposeEditorBridge(em)
 			webMgrMu.Lock()
 			htmlWebMgr = hm
 			quoteWebMgr = qm
+			editorWebMgr = em
 			webMgrMu.Unlock()
 
 			model.htmlViewCapable = true
+			model.composeEditorCapable = true
 			model.composeQuoteCapable = true
 			model.onLoadHTML = hm.LoadHTML
 			model.onLoadMessageHTML = hm.LoadMessageHTML
@@ -876,6 +894,14 @@ func Run(opts RunOptions) error {
 			model.onReleaseComposeQuoteView = func() {
 				qm.ScheduleRelease(0)
 			}
+			model.onOpenComposeEditor = em.Open
+			model.onReleaseComposeEditor = func() {
+				em.ScheduleRelease(0)
+			}
+			model.onSetComposeEditorTheme = em.SetTheme
+			model.onExecComposeEditorCmd = em.ExecCommand
+			model.onApplyComposeEditorMention = em.ApplyMention
+			model.onReadComposeEditorSnapshot = em.ReadSnapshot
 		} else {
 			log.Printf("[ui] 当前运行环境不支持原生 WebView，将回退纯文本渲染")
 		}

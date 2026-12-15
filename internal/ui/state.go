@@ -80,8 +80,10 @@ type MailModel struct {
 	updater              *UpdateManager
 	win                  *mygo.Window
 	htmlView             *myui.Signal[*mygo.WebView]
+	composeEditorView    *myui.Signal[*mygo.WebView]
 	composeQuoteView     *myui.Signal[*mygo.WebView]
 	htmlViewCapable      bool
+	composeEditorCapable bool
 	composeQuoteCapable  bool
 	demoLocked           bool // 显式 --demo 启动时锁定演示隔离态，禁止任何后台回调混入真实账号数据
 	bgSnap               atomic.Pointer[bgRuntimeSnapshot]
@@ -182,6 +184,7 @@ type MailModel struct {
 	metaExpanded        *myui.Signal[bool]
 	preferPlainText     *myui.Signal[bool]
 	htmlBodyHeight      *myui.Signal[float32]
+	composeEditorHeight *myui.Signal[float32]
 	composeQuoteHeight  *myui.Signal[float32]
 	aggregatedSenders   *myui.Signal[map[string]bool]
 
@@ -296,8 +299,11 @@ type MailModel struct {
 	composeTo           *myui.Signal[string]
 	composeCc           *myui.Signal[string]
 	composeSubject      *myui.Signal[string]
-	composeBody         *myui.Signal[string]
-	composeQuotedHeader *myui.Signal[string]
+	composeBody           *myui.Signal[string]
+	composeBodyHTML       *myui.Signal[string]
+	composeMentionContext *myui.Signal[string]
+	composeEditorSeq      *myui.Signal[uint64]
+	composeQuotedHeader   *myui.Signal[string]
 	composeQuotedMeta   *myui.Signal[string]
 	composeQuotedBody   *myui.Signal[string]
 	composeQuotedHTML   *myui.Signal[string]
@@ -387,9 +393,15 @@ type MailModel struct {
 	onLoadHTML                func(html string, dark bool)
 	onLoadMessageHTML         func(msg mail.Message, dark bool)
 	onReleaseHTMLView         func()
-	onLoadComposeQuoteHTML    func(html string, dark bool)
-	onReleaseComposeQuoteView func()
-	onMenuSync                func()
+	onLoadComposeQuoteHTML      func(html string, dark bool)
+	onReleaseComposeQuoteView   func()
+	onOpenComposeEditor         func(initialHTML, initialPlain string, dark, smartisan bool)
+	onReleaseComposeEditor      func()
+	onSetComposeEditorTheme     func(dark, smartisan bool)
+	onExecComposeEditorCmd      func(cmd, value string)
+	onApplyComposeEditorMention func(mention string)
+	onReadComposeEditorSnapshot func(ctx context.Context) (string, string, bool)
+	onMenuSync                  func()
 
 	// 联系人往来邮件弹窗
 	contactDialogOpen   *myui.Signal[bool]
@@ -648,6 +660,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 	m := &MailModel{
 		engine:                 engine,
 		htmlView:               myui.NewSignal[*mygo.WebView](nil),
+		composeEditorView:      myui.NewSignal[*mygo.WebView](nil),
 		composeQuoteView:       myui.NewSignal[*mygo.WebView](nil),
 		stopCh:                 make(chan struct{}),
 		demoLocked:             demo,
@@ -714,6 +727,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		metaExpanded:           myui.NewSignal(true),
 		preferPlainText:        myui.NewSignal(prefs.PreferPlainText),
 		htmlBodyHeight:         myui.NewSignal[float32](540),
+		composeEditorHeight:    myui.NewSignal[float32](180),
 		composeQuoteHeight:     myui.NewSignal[float32](360),
 		aggregatedSenders:      myui.NewSignalFunc(prefs.AggregatedSenders, nil),
 		winWidth:               prefs.WindowWidth,
@@ -815,6 +829,9 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		composeCc:              myui.NewSignal(""),
 		composeSubject:         myui.NewSignal(""),
 		composeBody:            myui.NewSignal(""),
+		composeBodyHTML:        myui.NewSignal(""),
+		composeMentionContext:  myui.NewSignal(""),
+		composeEditorSeq:       myui.NewSignal[uint64](0),
 		composeQuotedHeader:    myui.NewSignal(""),
 		composeQuotedMeta:      myui.NewSignal(""),
 		composeQuotedBody:      myui.NewSignal(""),
@@ -5921,6 +5938,9 @@ func (m *MailModel) OpenReplyCompose(mode, presetBody string) {
 	m.composeSigEnabled.Set(sigOn)
 	m.composeSigText.Set(sigText)
 	m.composeBody.Set(presetBody)
+	m.composeBodyHTML.Set("")
+	m.composeMentionContext.Set("")
+	m.composeEditorSeq.Set(m.composeEditorSeq.Peek() + 1)
 	m.composeQuotedHeader.Set(quoteHeader)
 	m.composeQuotedMeta.Set(quoteMeta)
 	m.composeQuotedBody.Set(quoteBody)
@@ -6000,7 +6020,7 @@ func (m *MailModel) RemoveComposeAttachment(path string) {
 	m.composeAttachments.Set(out)
 }
 
-// InsertComposeFormat 向撰写正文末尾追加快捷格式片段（供顶部格式工具条使用）。
+// InsertComposeFormat 向撰写正文末尾追加快捷格式片段（供纯文本降级模式与单测使用）。
 func (m *MailModel) InsertComposeFormat(snippet string) {
 	cur := m.composeBody.Peek()
 	if cur != "" && !strings.HasSuffix(cur, "\n") && strings.HasPrefix(snippet, "\n") {
@@ -6012,6 +6032,26 @@ func (m *MailModel) InsertComposeFormat(snippet string) {
 		return
 	}
 	m.composeBody.Set(cur + strings.TrimPrefix(snippet, "\n"))
+}
+
+// ExecComposeFormat 优先向原生富文本编辑器下发所见即所得排版命令；
+// 若当前处于纯文本降级模式（如无 WebView 环境），自动回退插入对应 Markdown 语法片段。
+func (m *MailModel) ExecComposeFormat(cmd, fallbackSnippet string) {
+	if m.onExecComposeEditorCmd != nil && (m.composeEditorCapable || m.composeEditorView.Peek() != nil) {
+		val := ""
+		if cmd == "link" {
+			clip := strings.TrimSpace(mygo.Clipboard.ReadText())
+			low := strings.ToLower(clip)
+			if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") || strings.HasPrefix(low, "mailto:") {
+				val = clip
+			}
+		}
+		m.onExecComposeEditorCmd(cmd, val)
+		return
+	}
+	if fallbackSnippet != "" {
+		m.InsertComposeFormat(fallbackSnippet)
+	}
 }
 
 // ToggleComposeSignatureInline 在当前撰写窗口切换本封邮件的签名开关（不改动该邮箱的全局默认配置）；
@@ -6388,18 +6428,23 @@ func (m *MailModel) SuggestBodyMentionContacts(body string) []ContactEntry {
 	return out
 }
 
-// ApplyBodyMention 将正文末尾的 `@关键词` 替换为标准联系人称呼，并在需要时自动同步加入收件人/抄送。
+// ApplyBodyMention 将正文中光标前（或末尾）的 `@关键词` 替换为标准联系人称呼，并在需要时自动同步加入收件人/抄送。
 func (m *MailModel) ApplyBodyMention(c ContactEntry) {
-	body := m.composeBody.Peek()
-	atIdx := strings.LastIndexByte(body, '@')
-	if atIdx < 0 {
-		return
-	}
 	mention := "@" + c.Name
 	if c.Name == "" {
 		mention = "@" + c.Email
 	}
-	m.composeBody.Set(body[:atIdx] + mention + " ")
+	if m.onApplyComposeEditorMention != nil && (m.composeEditorCapable || m.composeEditorView.Peek() != nil) {
+		m.composeMentionContext.Set("")
+		m.onApplyComposeEditorMention(mention)
+	} else {
+		body := m.composeBody.Peek()
+		atIdx := strings.LastIndexByte(body, '@')
+		if atIdx < 0 {
+			return
+		}
+		m.composeBody.Set(body[:atIdx] + mention + " ")
+	}
 	// 若收件人为空，顺手补入收件人；否则若不在收件人/抄送中，自动补入抄送方便触达
 	toRaw := strings.TrimSpace(m.composeTo.Peek())
 	ccRaw := strings.TrimSpace(m.composeCc.Peek())
@@ -6525,6 +6570,9 @@ func (m *MailModel) OpenCompose(to, subject, body string) {
 	m.composeSigEnabled.Set(sigOn)
 	m.composeSigText.Set(sigText)
 	m.composeBody.Set(body)
+	m.composeBodyHTML.Set("")
+	m.composeMentionContext.Set("")
+	m.composeEditorSeq.Set(m.composeEditorSeq.Peek() + 1)
 	m.composeQuotedHeader.Set("")
 	m.composeQuotedMeta.Set("")
 	m.composeQuotedBody.Set("")
@@ -6583,9 +6631,57 @@ func (m *MailModel) SendComposedEmail(asDraft bool) {
 		return
 	}
 	toRaw := strings.TrimSpace(m.composeTo.Peek())
+	if !asDraft && toRaw == "" {
+		m.confirmSendPending.Set(false)
+		m.Notify("请填写收件人邮箱")
+		return
+	}
+	if !asDraft && m.confirmBeforeSend.Peek() && !m.confirmSendPending.Peek() {
+		m.confirmSendPending.Set(true)
+		return
+	}
+	// 富文本编辑器激活时，异步限时拉取最新快照后再发信，杜绝防抖窗口内漏发最后几个字且绝不阻塞主线程
+	if m.onReadComposeEditorSnapshot != nil && m.composeEditorView.Peek() != nil {
+		readSnap := m.onReadComposeEditorSnapshot
+		opSessionID := m.composeSessionID
+		m.confirmSendPending.Set(false)
+		m.composeSending.Set(true)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			htmlStr, plainStr, ok := readSnap(ctx)
+			m.dispatch(func() {
+				if m.composeSessionID != opSessionID {
+					return
+				}
+				if ok {
+					m.composeBodyHTML.Set(htmlStr)
+					m.composeBody.Set(plainStr)
+				}
+				m.composeSending.Set(false)
+				m.sendComposedEmailNow(asDraft)
+			})
+		}()
+		return
+	}
+	m.sendComposedEmailNow(asDraft)
+}
+
+func (m *MailModel) sendComposedEmailNow(asDraft bool) {
+	if m.composeSending.Peek() {
+		return
+	}
+	toRaw := strings.TrimSpace(m.composeTo.Peek())
 	ccRaw := strings.TrimSpace(m.composeCc.Peek())
 	sub := strings.TrimSpace(m.composeSubject.Peek())
 	replyOnly := strings.TrimSpace(m.composeBody.Peek())
+	replyHTML := strings.TrimSpace(m.composeBodyHTML.Peek())
+	if replyOnly == "" && replyHTML != "" {
+		replyOnly = strings.TrimSpace(mail.HTMLToPlainText(replyHTML))
+		if replyOnly == "" && strings.Contains(strings.ToLower(replyHTML), "<img") {
+			replyOnly = "[图片]"
+		}
+	}
 	sigText := ""
 	if m.composeSigEnabled.Peek() {
 		sigText = strings.TrimSpace(m.composeSigText.Peek())
@@ -6598,8 +6694,8 @@ func (m *MailModel) SendComposedEmail(asDraft bool) {
 
 	// 组装发件内容：
 	// - 纯文本版按标准引用拼接，供极少数纯文本客户端兜底（签名分割线采用清晰连续细横线而非 "--"）；
-	// - 只要包含签名、HTML 原文或正文分割线，即自动构造标准 HTML 版并走 multipart/alternative 发送，
-	//   确保所有主流收件端（Outlook/Gmail/Apple Mail/网页邮箱/Plume）都稳定渲染出真实水平分割线与表格排版。
+	// - 只要包含富文本正文、Markdown 语法、签名或引用原文，即自动构造标准 HTML 版并走 multipart/alternative 发送
+	//   （含内嵌图片时自动升级 multipart/related + cid:），确保主流收件端稳定渲染表格、样式与截图。
 	var qh, qm, qb, qHTML, qPlainForHTML string
 	isForward := m.composeTitle.Peek() == "转发"
 	if m.composeIncludeQuote.Peek() {
@@ -6635,19 +6731,8 @@ func (m *MailModel) SendComposedEmail(asDraft bool) {
 			}
 		}
 	}
-	if qHTML != "" || sigText != "" || mail.HasPlainDividerLine(replyOnly) {
-		bodyHTML = mail.BuildComposedEmailHTML(replyOnly, sigText, qh, qm, qHTML, qPlainForHTML, isForward)
-	}
+	bodyHTML = mail.BuildComposedEmailHTMLRich(replyHTML, replyOnly, sigText, qh, qm, qHTML, qPlainForHTML, isForward)
 
-	if !asDraft && toRaw == "" {
-		m.confirmSendPending.Set(false)
-		m.Notify("请填写收件人邮箱")
-		return
-	}
-	if !asDraft && m.confirmBeforeSend.Peek() && !m.confirmSendPending.Peek() {
-		m.confirmSendPending.Set(true)
-		return
-	}
 	m.confirmSendPending.Set(false)
 	if sub == "" {
 		sub = "（无主题）"
@@ -7409,6 +7494,8 @@ func (m *MailModel) resetComposeFields() {
 	m.composeCc.Set("")
 	m.composeSubject.Set("")
 	m.composeBody.Set("")
+	m.composeBodyHTML.Set("")
+	m.composeMentionContext.Set("")
 	m.composeSigEnabled.Set(false)
 	m.composeSigText.Set("")
 	m.composeQuotedHeader.Set("")

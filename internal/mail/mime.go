@@ -1112,6 +1112,7 @@ func WrapEmailHTMLWithOptions(rawHTML string, dark bool, seq uint64, blockRemote
     }
   }
   const isDark = %t;
+  const darkAdapted = new WeakMap();
   function parseRGB(str) {
     if (!str) return null;
     const m = str.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/i);
@@ -1121,7 +1122,22 @@ func WrapEmailHTMLWithOptions(rawHTML string, dark bool, seq uint64, blockRemote
   function lum(c) {
     return (0.299 * c.r + 0.587 * c.g + 0.114 * c.b) / 255;
   }
+  function recordDarkOverride(el, prop, origComputed) {
+    let rec = darkAdapted.get(el);
+    if (!rec) {
+      rec = {};
+      darkAdapted.set(el, rec);
+    }
+    if (!rec[prop]) {
+      rec[prop] = {
+        inlineVal: el.style.getPropertyValue(prop),
+        inlinePrio: el.style.getPropertyPriority(prop),
+        computed: origComputed || ''
+      };
+    }
+  }
   // Dark Reader 风格智能深色重映射：浅色背景融入深灰画布、暗字提亮保证高对比度，完整保留图片与深色按钮原色
+  // 同时记录覆盖前的原始颜色，确保复制富文本时还原原始浅色样式而非污染剪贴板
   function adaptDarkReader(root) {
     if (!isDark || !root) return;
     const all = root.querySelectorAll('*');
@@ -1136,11 +1152,14 @@ func WrapEmailHTMLWithOptions(rawHTML string, dark bool, seq uint64, blockRemote
         const l = lum(bg);
         const sat = (Math.max(bg.r, bg.g, bg.b) - Math.min(bg.r, bg.g, bg.b)) / 255;
         if (l > 0.88 && sat < 0.12) {
+          recordDarkOverride(el, 'background-color', cs.backgroundColor);
           el.style.setProperty('background-color', '#1A1B1E', 'important');
         } else if (l > 0.66 && sat < 0.16) {
+          recordDarkOverride(el, 'background-color', cs.backgroundColor);
           el.style.setProperty('background-color', '#23252C', 'important');
         } else if (l > 0.68) {
           // 淡彩背景卡片（如淡蓝/淡黄提醒条）转为柔和深透同色系
+          recordDarkOverride(el, 'background-color', cs.backgroundColor);
           el.style.setProperty('background-color', 'rgba(' + bg.r + ',' + bg.g + ',' + bg.b + ',0.16)', 'important');
         } else if (l < 0.45) {
           keptDarkBg = true;
@@ -1151,27 +1170,295 @@ func WrapEmailHTMLWithOptions(rawHTML string, dark bool, seq uint64, blockRemote
         const l = lum(fg);
         const isBlueish = fg.b > fg.r + 30 && fg.b > 110;
         if (tag === 'A' || isBlueish) {
-          if (l < 0.58) el.style.setProperty('color', '#60A5FA', 'important');
+          if (l < 0.58) {
+            recordDarkOverride(el, 'color', cs.color);
+            el.style.setProperty('color', '#60A5FA', 'important');
+          }
         } else if (l < 0.25) {
+          recordDarkOverride(el, 'color', cs.color);
           el.style.setProperty('color', '#E6E8EE', 'important');
         } else if (l < 0.52) {
+          recordDarkOverride(el, 'color', cs.color);
           el.style.setProperty('color', '#B0B6C4', 'important');
         }
       }
       const bc = parseRGB(cs.borderTopColor);
       if (bc && bc.a > 0.1 && lum(bc) > 0.68) {
+        recordDarkOverride(el, 'border-color', cs.borderTopColor);
         el.style.setProperty('border-color', '#2E313B', 'important');
       }
       const blc = parseRGB(cs.borderLeftColor);
       if (blc && blc.a > 0.1 && parseFloat(cs.borderLeftWidth) > 0 && lum(blc) > 0.68) {
+        recordDarkOverride(el, 'border-left-color', cs.borderLeftColor);
         el.style.setProperty('border-left-color', '#2E313B', 'important');
       }
     }
+  }
+  // 清洗复制内容：还原深色反色样式、剥离私有包装容器、保真表格边框并转换私有协议内嵌图
+  function bindRichCopyCleaner(root) {
+    if (!root) return;
+    const inlineImgRe = /\/inline-img\/([0-9a-f]{64})(?:[?#].*)?$/i;
+    function unwrapNode(el) {
+      const parent = el.parentNode;
+      if (!parent) return;
+      while (el.firstChild) parent.insertBefore(el.firstChild, el);
+      parent.removeChild(el);
+    }
+    function restoreOrCleanDarkStyle(cloneEl, origEl) {
+      const rec = origEl ? darkAdapted.get(origEl) : null;
+      if (rec) {
+        const props = ['background-color', 'color', 'border-color', 'border-left-color'];
+        for (let i = 0; i < props.length; i++) {
+          const p = props[i];
+          if (!rec[p]) continue;
+          if (rec[p].inlineVal) {
+            cloneEl.style.setProperty(p, rec[p].inlineVal, rec[p].inlinePrio || '');
+          } else {
+            cloneEl.style.removeProperty(p);
+          }
+        }
+      }
+    }
+    function origColorOrComputed(origEl, prop, computedVal) {
+      const rec = origEl ? darkAdapted.get(origEl) : null;
+      if (rec && rec[prop] && rec[prop].computed) return rec[prop].computed;
+      return computedVal;
+    }
+    function inlineTableStyles(cloneEl, origEl) {
+      if (!origEl) return;
+      const tag = cloneEl.tagName;
+      const cs = getComputedStyle(origEl);
+      if (tag === 'TABLE') {
+        if (!cloneEl.style.borderCollapse && cs.borderCollapse) {
+          cloneEl.style.borderCollapse = cs.borderCollapse;
+        }
+        if (cs.borderCollapse === 'separate' && !cloneEl.style.borderSpacing && cs.borderSpacing) {
+          cloneEl.style.borderSpacing = cs.borderSpacing;
+        }
+        if (!cloneEl.style.fontSize && cs.fontSize) {
+          cloneEl.style.fontSize = cs.fontSize;
+        }
+        const sides = ['Top', 'Right', 'Bottom', 'Left'];
+        for (let i = 0; i < sides.length; i++) {
+          const side = sides[i];
+          const w = parseFloat(cs['border' + side + 'Width']);
+          const st = cs['border' + side + 'Style'];
+          if (w > 0 && st && st !== 'none' && st !== 'hidden' && !cloneEl.style['border' + side]) {
+            const col = origColorOrComputed(origEl, 'border-color', cs['border' + side + 'Color']);
+            cloneEl.style['border' + side] = cs['border' + side + 'Width'] + ' ' + st + ' ' + col;
+          }
+        }
+      } else if (tag === 'TD' || tag === 'TH') {
+        const sides = ['Top', 'Right', 'Bottom', 'Left'];
+        for (let i = 0; i < sides.length; i++) {
+          const side = sides[i];
+          const w = parseFloat(cs['border' + side + 'Width']);
+          const st = cs['border' + side + 'Style'];
+          if (w > 0 && st && st !== 'none' && st !== 'hidden' && !cloneEl.style['border' + side]) {
+            const col = origColorOrComputed(origEl, 'border-color', cs['border' + side + 'Color']);
+            cloneEl.style['border' + side] = cs['border' + side + 'Width'] + ' ' + st + ' ' + col;
+          }
+        }
+        if (!cloneEl.style.padding && cs.padding && cs.padding !== '0px') {
+          cloneEl.style.padding = cs.padding;
+        }
+        if (!cloneEl.style.textAlign && cs.textAlign && cs.textAlign !== 'start') {
+          cloneEl.style.textAlign = cs.textAlign;
+        }
+        if (!cloneEl.style.verticalAlign && cs.verticalAlign && cs.verticalAlign !== 'baseline') {
+          cloneEl.style.verticalAlign = cs.verticalAlign;
+        }
+        if (tag === 'TH' && !cloneEl.style.fontWeight && cs.fontWeight) {
+          cloneEl.style.fontWeight = cs.fontWeight;
+        }
+        const origBg = origColorOrComputed(origEl, 'background-color', cs.backgroundColor);
+        const bgRGB = parseRGB(origBg);
+        if (bgRGB && bgRGB.a > 0.05 && !cloneEl.style.backgroundColor) {
+          const isDarkCanvas = isDark && bgRGB.r < 45 && bgRGB.g < 45 && bgRGB.b < 55;
+          if (!isDarkCanvas) {
+            cloneEl.style.backgroundColor = origBg;
+          }
+        }
+      }
+    }
+    function convertInlineImgToDataURL(origImg) {
+      if (!origImg || !origImg.complete || origImg.naturalWidth <= 0 || origImg.naturalHeight <= 0) return '';
+      try {
+        const maxDim = 2048;
+        let w = origImg.naturalWidth;
+        let h = origImg.naturalHeight;
+        if (w > maxDim || h > maxDim) {
+          const scale = Math.min(maxDim / w, maxDim / h);
+          w = Math.max(1, Math.round(w * scale));
+          h = Math.max(1, Math.round(h * scale));
+        }
+        const cvs = document.createElement('canvas');
+        cvs.width = w;
+        cvs.height = h;
+        const ctx = cvs.getContext('2d');
+        if (!ctx) return '';
+        ctx.drawImage(origImg, 0, 0, w, h);
+        const url = cvs.toDataURL('image/png');
+        return url && url.indexOf('data:image/') === 0 ? url : '';
+      } catch (_) {
+        return '';
+      }
+    }
+    function serializeCleanPlain(container) {
+      const out = [];
+      function walk(node) {
+        if (!node) return;
+        if (node.nodeType === 3) {
+          out.push(node.nodeValue || '');
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        const tag = node.tagName;
+        if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'NOSCRIPT') return;
+        if (tag === 'BR') {
+          out.push('\n');
+          return;
+        }
+        if (tag === 'TR') {
+          const cells = [];
+          for (let i = 0; i < node.children.length; i++) {
+            const c = node.children[i];
+            if (c.tagName === 'TD' || c.tagName === 'TH') {
+              const t = (c.innerText || c.textContent || '').replace(/\r\n?/g, '\n').replace(/\n+/g, ' ').trim();
+              cells.push(t);
+            }
+          }
+          if (cells.length > 0) {
+            out.push(cells.join('\t') + '\n');
+            return;
+          }
+        }
+        const isBlock = /^(P|DIV|LI|H[1-6]|BLOCKQUOTE|PRE|TABLE|HR)$/.test(tag);
+        if (isBlock && out.length > 0 && !/\n$/.test(out[out.length - 1])) {
+          out.push('\n');
+        }
+        for (let i = 0; i < node.childNodes.length; i++) {
+          walk(node.childNodes[i]);
+        }
+        if (isBlock && out.length > 0 && !/\n$/.test(out[out.length - 1])) {
+          out.push('\n');
+        }
+      }
+      walk(container);
+      return out.join('').replace(/\u00a0/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+    }
+    document.addEventListener('copy', (e) => {
+      if (!e.clipboardData) return;
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
+      const range = sel.getRangeAt(0);
+      const ancestor = range.commonAncestorContainer;
+      const ancestorEl = ancestor.nodeType === 1 ? ancestor : ancestor.parentElement;
+      if (!ancestorEl || !root.contains(ancestorEl)) return;
+
+      const tagged = [];
+      const cidMap = new Map();
+      let cidSeq = 0;
+      try {
+        const scope = ancestorEl;
+        const markEl = (el) => {
+          if (!el || el.nodeType !== 1 || el.hasAttribute('data-plume-cid')) return;
+          const id = String(++cidSeq);
+          el.setAttribute('data-plume-cid', id);
+          tagged.push(el);
+          cidMap.set(id, el);
+        };
+        markEl(scope);
+        const desc = scope.querySelectorAll('*');
+        for (let i = 0; i < desc.length; i++) {
+          if (range.intersectsNode(desc[i])) markEl(desc[i]);
+        }
+
+        const box = document.createElement('div');
+        box.appendChild(range.cloneContents());
+
+        // 若选区在表格内部且克隆出散落的 tr/td/th，自动补齐外层 table 结构以完整保留表格
+        const origTable = ancestorEl.closest ? ancestorEl.closest('table') : null;
+        if (origTable && !box.querySelector('table')) {
+          const firstElem = box.firstElementChild;
+          if (firstElem && /^(TBODY|THEAD|TFOOT|TR|TD|TH)$/.test(firstElem.tagName)) {
+            const tbl = document.createElement('table');
+            ['border', 'cellpadding', 'cellspacing', 'width'].forEach((attr) => {
+              if (origTable.hasAttribute(attr)) tbl.setAttribute(attr, origTable.getAttribute(attr));
+            });
+            if (origTable.getAttribute('style')) tbl.setAttribute('style', origTable.getAttribute('style'));
+            restoreOrCleanDarkStyle(tbl, origTable);
+            inlineTableStyles(tbl, origTable);
+            const tbody = document.createElement('tbody');
+            if (/^(TD|TH)$/.test(firstElem.tagName)) {
+              const tr = document.createElement('tr');
+              while (box.firstChild) tr.appendChild(box.firstChild);
+              tbody.appendChild(tr);
+            } else if (firstElem.tagName === 'TR') {
+              while (box.firstChild) tbody.appendChild(box.firstChild);
+            } else {
+              while (box.firstChild) tbl.appendChild(box.firstChild);
+            }
+            if (tbody.childNodes.length > 0) tbl.appendChild(tbody);
+            box.appendChild(tbl);
+          }
+        }
+
+        // 解包 Plume 私有包装节点
+        const wraps = box.querySelectorAll('#plume-mail-root, .plume-table-scroll');
+        for (let i = wraps.length - 1; i >= 0; i--) unwrapNode(wraps[i]);
+
+        // 逐节点清理深色覆盖、保真表格样式并转换私有协议内嵌图
+        const clonedAll = box.querySelectorAll('*');
+        for (let i = 0; i < clonedAll.length; i++) {
+          const cel = clonedAll[i];
+          const cid = cel.getAttribute('data-plume-cid');
+          const oel = cid ? cidMap.get(cid) : null;
+          if (cid) cel.removeAttribute('data-plume-cid');
+          if (cel.classList) {
+            cel.classList.remove('plume-table-scroll', 'plume-quote');
+            if (cel.classList.length === 0) cel.removeAttribute('class');
+          }
+          restoreOrCleanDarkStyle(cel, oel);
+          inlineTableStyles(cel, oel);
+          if (cel.tagName === 'IMG') {
+            const rawSrc = cel.getAttribute('src') || '';
+            const m = rawSrc.match(inlineImgRe);
+            if (m) {
+              const hash = m[1].toLowerCase();
+              cel.setAttribute('data-plume-img', hash);
+              const dataURL = convertInlineImgToDataURL(oel);
+              if (dataURL) cel.setAttribute('src', dataURL);
+            }
+          }
+          if (cel.getAttribute('style') === '') cel.removeAttribute('style');
+        }
+
+        const hasElements = box.querySelector('*') !== null;
+        const plain = hasElements ? serializeCleanPlain(box) : (sel.toString() || '');
+        if (!hasElements && !isDark) {
+          return;
+        }
+        e.clipboardData.setData('text/plain', plain);
+        if (hasElements) {
+          e.clipboardData.setData('text/html', box.innerHTML);
+        } else {
+          // 深色模式下纯文字选区仅写入干净文本，避免 WebKit 带出暗底白字 span
+          e.clipboardData.setData('text/html', '');
+        }
+        e.preventDefault();
+      } finally {
+        for (let i = 0; i < tagged.length; i++) {
+          tagged[i].removeAttribute('data-plume-cid');
+        }
+      }
+    });
   }
   const root = document.getElementById('plume-mail-root');
   classifyBlockquotes(root);
   wrapWideTables(root);
   adaptDarkReader(root);
+  bindRichCopyCleaner(root);
   if (root && typeof ResizeObserver !== 'undefined') {
     new ResizeObserver(() => report()).observe(root);
   }
@@ -1185,12 +1472,24 @@ func WrapEmailHTMLWithOptions(rawHTML string, dark bool, seq uint64, blockRemote
 }
 
 // HTMLToPlainText 将 HTML 邮件转为干净易读的纯文本（用于列表预览、搜索索引与纯文本阅读模式）。
+// 表格单元格之间保留制表符 \t 分隔，避免表格内容拍扁粘连。
 func HTMLToPlainText(raw string) string {
 	doc, err := html.Parse(strings.NewReader(raw))
 	if err != nil {
 		return strings.TrimSpace(raw)
 	}
 	var b strings.Builder
+	hasNextTableCell := func(n *html.Node) bool {
+		for sib := n.NextSibling; sib != nil; sib = sib.NextSibling {
+			if sib.Type == html.ElementNode {
+				tag := strings.ToLower(sib.Data)
+				if tag == "td" || tag == "th" {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	var walk func(*html.Node)
 	walk = func(n *html.Node) {
 		if n.Type == html.ElementNode {
@@ -1216,6 +1515,10 @@ func HTMLToPlainText(raw string) string {
 		}
 		if n.Type == html.ElementNode {
 			switch strings.ToLower(n.Data) {
+			case "td", "th":
+				if hasNextTableCell(n) {
+					b.WriteByte('\t')
+				}
 			case "p", "div", "tr", "li", "h1", "h2", "h3", "blockquote":
 				b.WriteByte('\n')
 			}
@@ -1225,6 +1528,17 @@ func HTMLToPlainText(raw string) string {
 	lines := strings.Split(b.String(), "\n")
 	cleaned := make([]string, 0, len(lines))
 	for _, line := range lines {
+		if strings.ContainsRune(line, '\t') {
+			cols := strings.Split(line, "\t")
+			for i, col := range cols {
+				cols[i] = strings.TrimSpace(reMultiSpace.ReplaceAllString(col, " "))
+			}
+			joined := strings.TrimSpace(strings.Join(cols, "\t"))
+			if joined != "" {
+				cleaned = append(cleaned, joined)
+			}
+			continue
+		}
 		line = strings.TrimSpace(reMultiSpace.ReplaceAllString(line, " "))
 		if line != "" {
 			cleaned = append(cleaned, line)
@@ -1386,73 +1700,7 @@ func BuildReplyQuoteHTML(replyPlain, quoteHeader, forwardMeta, origHTML string, 
 // BuildComposedEmailHTML 将用户正文、独立签名块（使用跨客户端 100% 兼容的标准 <hr> 水平细线而非 "--"）
 // 与可选原始邮件（优先保留原始 HTML 表格与样式，无 HTML 时兜底纯文本原文）拼装为标准 UTF-8 HTML 邮件。
 func BuildComposedEmailHTML(replyPlain, signatureText, quoteHeader, forwardMeta, origHTML, origPlain string, isForward bool) string {
-	sig := strings.TrimSpace(signatureText)
-	styles, origBody := ExtractEmailHTMLFragment(origHTML)
-	if origBody == "" {
-		if plain := strings.TrimSpace(origPlain); plain != "" {
-			origBody = plainTextToHTMLFragment(plain)
-		}
-	}
-	hasQuote := origBody != "" || strings.TrimSpace(forwardMeta) != ""
-	if !hasQuote && sig == "" && !HasPlainDividerLine(replyPlain) {
-		return ""
-	}
-	var b strings.Builder
-	b.WriteString("<!doctype html><html><head><meta charset=\"utf-8\">")
-	if styles != "" {
-		b.WriteString("\n")
-		b.WriteString(styles)
-		b.WriteString("\n")
-	}
-	b.WriteString("</head><body style=\"margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;font-size:14px;line-height:1.65;color:#171717;\">")
-
-	if reply := strings.TrimSpace(replyPlain); reply != "" {
-		b.WriteString("<div style=\"margin:0 0 16px 0;\">")
-		b.WriteString(plainTextToHTMLFragment(replyPlain))
-		b.WriteString("</div>")
-	}
-
-	if sig != "" {
-		b.WriteString("<div style=\"margin:16px 0 18px 0;\">")
-		b.WriteString(`<hr align="left" width="56" size="1" noshade="noshade" color="#D1D5DB" style="border:none;border-top:1px solid #D1D5DB;height:1px;width:56px;margin:0 0 10px 0;text-align:left;background:transparent;">`)
-		b.WriteString("<div style=\"font-size:13px;line-height:1.68;color:#595959;\">")
-		b.WriteString(plainTextToHTMLFragment(sig))
-		b.WriteString("</div></div>")
-	}
-
-	if hasQuote {
-		if isForward {
-			b.WriteString("<div style=\"margin-top:16px;padding-top:12px;border-top:1px solid #E5E7EB;\">")
-			if hdr := strings.TrimSpace(quoteHeader); hdr != "" {
-				b.WriteString("<div style=\"font-size:12.5px;font-weight:600;color:#4F46E5;margin-bottom:6px;\">")
-				b.WriteString(html.EscapeString(hdr))
-				b.WriteString("</div>")
-			}
-			if meta := strings.TrimSpace(forwardMeta); meta != "" {
-				b.WriteString("<div style=\"font-size:12.5px;color:#595959;background:#F8F9FB;padding:10px 12px;border-radius:8px;margin-bottom:14px;line-height:1.6;\">")
-				b.WriteString(plainTextToHTMLFragment(meta))
-				b.WriteString("</div>")
-			}
-			if origBody != "" {
-				b.WriteString("<div>")
-				b.WriteString(origBody)
-				b.WriteString("</div>")
-			}
-			b.WriteString("</div>")
-		} else {
-			b.WriteString("<div style=\"margin-top:16px;\">")
-			if hdr := strings.TrimSpace(quoteHeader); hdr != "" {
-				b.WriteString("<div style=\"font-size:12.5px;color:#4F46E5;margin-bottom:8px;\">")
-				b.WriteString(html.EscapeString(hdr))
-				b.WriteString("</div>")
-			}
-			b.WriteString("<blockquote style=\"margin:0;padding:0 0 0 12px;border-left:2px solid #C7D2FE;\">")
-			b.WriteString(origBody)
-			b.WriteString("</blockquote></div>")
-		}
-	}
-	b.WriteString("</body></html>")
-	return b.String()
+	return BuildComposedEmailHTMLRich("", replyPlain, signatureText, quoteHeader, forwardMeta, origHTML, origPlain, isForward)
 }
 
 // hasHeaderControlChar 检查邮件头字段是否包含回车/换行或 NUL 控制字符，防止 CRLF 邮件头注入。
@@ -1519,9 +1767,31 @@ func BuildRFC2822Message(fromName, fromEmail string, req SendRequest) ([]byte, e
 		fmt.Fprintf(dst, "Content-Transfer-Encoding: base64\r\n\r\n")
 		writeBase64Lines(dst, []byte(plainText))
 		fmt.Fprintf(dst, "\r\n--%s\r\n", altBoundary)
-		fmt.Fprintf(dst, "Content-Type: text/html; charset=UTF-8\r\n")
-		fmt.Fprintf(dst, "Content-Transfer-Encoding: base64\r\n\r\n")
-		writeBase64Lines(dst, []byte(htmlText))
+
+		rewrittenHTML, inlineImgs := extractDataURIImagesToCID(htmlText)
+		if len(inlineImgs) == 0 {
+			fmt.Fprintf(dst, "Content-Type: text/html; charset=UTF-8\r\n")
+			fmt.Fprintf(dst, "Content-Transfer-Encoding: base64\r\n\r\n")
+			writeBase64Lines(dst, []byte(rewrittenHTML))
+		} else {
+			// 包含内嵌图片时升级为标准 multipart/related + cid:，避免 Outlook/Gmail/企业邮箱拦截 data: URI 图片
+			relBoundary := multipart.NewWriter(&bytes.Buffer{}).Boundary()
+			fmt.Fprintf(dst, "Content-Type: multipart/related; type=\"text/html\"; boundary=%q\r\n\r\n", relBoundary)
+			fmt.Fprintf(dst, "--%s\r\n", relBoundary)
+			fmt.Fprintf(dst, "Content-Type: text/html; charset=UTF-8\r\n")
+			fmt.Fprintf(dst, "Content-Transfer-Encoding: base64\r\n\r\n")
+			writeBase64Lines(dst, []byte(rewrittenHTML))
+			for _, img := range inlineImgs {
+				encName := mime.QEncoding.Encode("utf-8", img.filename)
+				fmt.Fprintf(dst, "\r\n--%s\r\n", relBoundary)
+				fmt.Fprintf(dst, "Content-Type: %s; name=%q\r\n", img.contentType, encName)
+				fmt.Fprintf(dst, "Content-ID: <%s>\r\n", img.contentID)
+				fmt.Fprintf(dst, "Content-Disposition: inline; filename=%q\r\n", encName)
+				fmt.Fprintf(dst, "Content-Transfer-Encoding: base64\r\n\r\n")
+				writeBase64Lines(dst, img.data)
+			}
+			fmt.Fprintf(dst, "\r\n--%s--\r\n", relBoundary)
+		}
 		fmt.Fprintf(dst, "\r\n--%s--\r\n", altBoundary)
 	}
 

@@ -179,6 +179,56 @@ func BuildAppView(m *MailModel) func() {
 			}
 		})
 
+		// 写信/回复富文本编辑器按需创建与即刻销毁；主题/风格切换时仅实时换肤，绝不重载丢失正文与选区
+		type composeEditorKey struct {
+			open bool
+			seq  uint64
+		}
+		myui.Watch(func() composeEditorKey {
+			return composeEditorKey{
+				open: m.composeOpen.Get(),
+				seq:  m.composeEditorSeq.Get(),
+			}
+		}, func(next, prev composeEditorKey) {
+			if next == prev {
+				return
+			}
+			if !next.open {
+				if m.onReleaseComposeEditor != nil {
+					m.onReleaseComposeEditor()
+				}
+				return
+			}
+			if m.onOpenComposeEditor != nil {
+				m.onOpenComposeEditor(
+					m.composeBodyHTML.Peek(),
+					m.composeBody.Peek(),
+					m.darkMode.Peek(),
+					m.IsSmartisanPeek(),
+				)
+			}
+		})
+
+		type composeEditorThemeKey struct {
+			open      bool
+			dark      bool
+			smartisan bool
+		}
+		myui.Watch(func() composeEditorThemeKey {
+			return composeEditorThemeKey{
+				open:      m.composeOpen.Get(),
+				dark:      m.darkMode.Get(),
+				smartisan: m.IsSmartisan(),
+			}
+		}, func(next, prev composeEditorThemeKey) {
+			if next == prev || !next.open {
+				return
+			}
+			if m.onSetComposeEditorTheme != nil {
+				m.onSetComposeEditorTheme(next.dark, next.smartisan)
+			}
+		})
+
 		// 全局快捷键
 		myui.Shortcut(myui.Cmd, myui.KeyK, func() {
 			m.palette.Open.Set(!m.palette.Open.Peek())

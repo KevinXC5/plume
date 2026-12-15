@@ -753,9 +753,29 @@ func renderComposeDialog(m *MailModel) {
 				s.Padding(14, 22, 28, 22),
 				s.Gap(12),
 			).Children(func() {
-				// 动态估算正文高度：有原文或签名时保持紧凑舒适的输入起步高度，随输入行数自然延展
+				// 动态估算正文高度：有原文或签名时保持紧凑舒适的输入起步高度，随输入内容自然延展
 				showSigBlock := myui.NewMemo(func() bool {
 					return m.composeSigEnabled.Get() && strings.TrimSpace(m.composeSigText.Get()) != ""
+				})
+				useRichEditor := myui.NewMemo(func() bool {
+					return m.composeEditorCapable || m.composeEditorView.Get() != nil
+				})
+				editorHeight := myui.NewMemo(func() float32 {
+					h := m.composeEditorHeight.Get()
+					if hasQuote.Get() && m.composeIncludeQuote.Get() {
+						if h < 120 {
+							h = 120
+						}
+					} else if showSigBlock.Get() {
+						if h < 180 {
+							h = 180
+						}
+					} else {
+						if h < 300 {
+							h = 300
+						}
+					}
+					return h
 				})
 				bodyHeight := myui.NewMemo(func() float32 {
 					txt := m.composeBody.Get()
@@ -781,23 +801,40 @@ func renderComposeDialog(m *MailModel) {
 					return h
 				})
 
-				myui.TextAreaBase(m.composeBody).
-					Placeholder("撰写正文，输入 @ 可补全联系人…").
-					OnSubmit(func() {
-						m.SendComposedEmail(false)
-					}).
-					Style(
+				myui.Show(useRichEditor, func() {
+					myui.Box().Style(
 						s.Width(s.Fill),
-						s.Height(func() s.Length { return s.Px(bodyHeight.Get()) }),
-						s.Padding(2, 0),
-						s.Background(s.Transparent),
-						s.FontSize(14),
-						s.LineHeight(1.7),
-						s.TextColor(uiTextPrimaryCol()),
-					)
+						s.Height(func() s.Length { return s.Px(editorHeight.Get()) }),
+						s.Background(uiCardBg()),
+					).Children(func() {
+						myui.DynamicOn(m.composeEditorView.Get, func(wv *mygo.WebView) {
+							if wv != nil {
+								myui.WebView(wv).Style(s.Width(s.Fill), s.Height(s.Fill))
+							}
+						})
+					})
+				}, func() {
+					myui.TextAreaBase(m.composeBody).
+						Placeholder("撰写正文，输入 @ 可补全联系人…").
+						OnSubmit(func() {
+							m.SendComposedEmail(false)
+						}).
+						Style(
+							s.Width(s.Fill),
+							s.Height(func() s.Length { return s.Px(bodyHeight.Get()) }),
+							s.Padding(2, 0),
+							s.Background(s.Transparent),
+							s.FontSize(14),
+							s.LineHeight(1.7),
+							s.TextColor(uiTextPrimaryCol()),
+						)
+				})
 
-				// 正文 @联系人 自动补全候选条
+				// 正文 @联系人 自动补全候选条（富文本编辑器取光标前上下文，纯文本降级模式取正文尾部）
 				bodyMentions := myui.NewMemoFunc(func() []ContactEntry {
+					if useRichEditor.Get() {
+						return m.SuggestBodyMentionContacts(m.composeMentionContext.Get())
+					}
 					return m.SuggestBodyMentionContacts(m.composeBody.Get())
 				}, nil)
 				hasBodyMentions := myui.NewMemo(func() bool {
@@ -869,7 +906,7 @@ func renderComposeDialog(m *MailModel) {
 							s.Height(1),
 							s.Background(uiBorderCol()),
 						)
-						myui.Text(m.composeSigText).Style(
+						myui.Text(m.composeSigText).Selectable().Style(
 							s.Width(s.Fill),
 							s.FontSize(13),
 							s.LineHeight(1.68),
@@ -926,7 +963,7 @@ func renderComposeDialog(m *MailModel) {
 										)
 									}
 									myui.Box().Style(metaBoxSt).Children(func() {
-										myui.Text(m.composeQuotedMeta).Style(
+										myui.Text(m.composeQuotedMeta).Selectable().Style(
 											s.Width(s.Fill),
 											s.FontSize(12),
 											s.LineHeight(1.6),
@@ -955,7 +992,7 @@ func renderComposeDialog(m *MailModel) {
 										})
 									})
 								}, func() {
-									myui.Text(m.composeQuotedBody).Style(
+									myui.Text(m.composeQuotedBody).Selectable().Style(
 										s.Width(s.Fill),
 										s.FontSize(13.5),
 										s.LineHeight(1.72),
@@ -971,32 +1008,35 @@ func renderComposeDialog(m *MailModel) {
 	})
 }
 
-// renderComposeMarkdownToolbar 渲染默认展开的专业分组式 Markdown 格式与附件工具栏。
+// renderComposeMarkdownToolbar 渲染默认展开的专业分组式富文本格式与附件工具栏。
 func renderComposeMarkdownToolbar(m *MailModel, hasQuote, hasAttachments *myui.Memo[bool]) {
 	smartisan := isSmartisanUI()
 	type mdToolItem struct {
 		icon    *myui.SVG
+		cmd     string
 		snippet string
 		tip     string
 	}
 	groups := [][]mdToolItem{
 		{
-			{icoMdHeading, "\n## 标题\n", "标题"},
-			{icoMdBold, "**加粗文字**", "加粗"},
-			{icoMdItalic, "*斜体文字*", "斜体"},
-			{icoMdStrikethrough, "~~删除线文字~~", "删除线"},
-			{icoCode, "`代码`", "行内代码"},
+			{icoMdHeading, "h2", "\n## 标题\n", "标题"},
+			{icoMdBold, "bold", "**加粗文字**", "加粗"},
+			{icoMdItalic, "italic", "*斜体文字*", "斜体"},
+			{icoMdStrikethrough, "strike", "~~删除线文字~~", "删除线"},
+			{icoCode, "code", "`代码`", "行内代码"},
 		},
 		{
-			{icoMdList, "\n- 列表项\n", "无序列表"},
-			{icoMdListOrdered, "\n1. 列表项\n", "有序列表"},
-			{icoMdListTodo, "\n- [ ] 待办事项\n", "任务列表"},
-			{icoMdQuote, "\n> 引用内容\n", "引用"},
+			{icoMdList, "ul", "\n- 列表项\n", "无序列表"},
+			{icoMdListOrdered, "ol", "\n1. 列表项\n", "有序列表"},
+			{icoMdListTodo, "todo", "\n- [ ] 待办事项\n", "任务列表"},
+			{icoMdQuote, "quote", "\n> 引用内容\n", "引用"},
 		},
 		{
-			{icoMdCodeBlock, "\n```\n代码内容\n```\n", "代码块"},
-			{icoMdLink, "[链接文字](https://)", "链接"},
-			{icoMdDivider, "\n---\n", "分割线"},
+			{icoMdCodeBlock, "codeblock", "\n```\n代码内容\n```\n", "代码块"},
+			{icoMdLink, "link", "[链接文字](https://)", "链接"},
+			{icoMdTable, "table", "\n| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n|  |  |  |\n", "插入表格"},
+			{icoMdDivider, "hr", "\n---\n", "分割线"},
+			{icoMdClearFormat, "clear", "", "清除格式"},
 		},
 	}
 
@@ -1042,7 +1082,7 @@ func renderComposeMarkdownToolbar(m *MailModel, hasQuote, hasAttachments *myui.M
 						for _, item := range grp {
 							tool := item
 							myui.Row().Style(toolBtnSt).Tooltip(tool.tip).OnClick(func() {
-								m.InsertComposeFormat(tool.snippet)
+								m.ExecComposeFormat(tool.cmd, tool.snippet)
 							}).Children(func() {
 								myui.Icon(tool.icon).Style(s.Width(14), s.Height(14), s.TextColor(smTextSec))
 							})
@@ -1074,7 +1114,7 @@ func renderComposeMarkdownToolbar(m *MailModel, hasQuote, hasAttachments *myui.M
 							s.Pressed(s.Scale(0.92)),
 							myui.Animate(trTactile),
 						).Tooltip(tool.tip).OnClick(func() {
-							m.InsertComposeFormat(tool.snippet)
+							m.ExecComposeFormat(tool.cmd, tool.snippet)
 						}).Children(func() {
 							myui.Icon(tool.icon).Style(s.Width(14.5), s.Height(14.5), s.TextColor(colTextSecondary))
 						})

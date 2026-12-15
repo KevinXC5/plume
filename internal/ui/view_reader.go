@@ -1594,7 +1594,7 @@ func renderPlainTextBody(body string) {
 			if p == "" {
 				continue
 			}
-			myui.Text(p).Style(
+			myui.Text(p).Selectable().Style(
 				s.Width(s.Fill),
 				s.FontSize(14.5),
 				s.LineHeight(1.78),
