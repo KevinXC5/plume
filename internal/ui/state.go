@@ -328,8 +328,10 @@ type MailModel struct {
 	imapIsDefault      *myui.Signal[bool]
 	imapHost           *myui.Signal[string]
 	imapPort           *myui.Signal[string]
+	imapTLS            *myui.Signal[string]
 	smtpHost           *myui.Signal[string]
 	smtpPort           *myui.Signal[string]
+	smtpTLS            *myui.Signal[string]
 	imapAdvancedOpen   *myui.Signal[bool]
 	imapBusy           *myui.Signal[bool]
 	imapTesting        *myui.Signal[bool]
@@ -860,8 +862,10 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		imapIsDefault:          myui.NewSignal(false),
 		imapHost:               myui.NewSignal("imap.gmail.com"),
 		imapPort:               myui.NewSignal("993"),
+		imapTLS:                myui.NewSignal(mail.EncryptionTLS),
 		smtpHost:               myui.NewSignal("smtp.gmail.com"),
 		smtpPort:               myui.NewSignal("465"),
+		smtpTLS:                myui.NewSignal(mail.EncryptionTLS),
 		imapAdvancedOpen:       myui.NewSignal(false),
 		imapBusy:               myui.NewSignal(false),
 		imapTesting:            myui.NewSignal(false),
@@ -5314,8 +5318,11 @@ func (m *MailModel) SelectManageAccount(acctID string) {
 			m.imapLabel.Set(a.Label)
 			m.imapColorHex.Set(a.ColorHex)
 			m.imapIsDefault.Set(a.IsDefault)
+			mail.ApplyPreset(&a)
+			m.imapTLS.Set(a.IMAPTLS)
 			m.imapHost.Set(a.IMAPHost)
 			m.imapPort.Set(strconv.Itoa(a.IMAPPort))
+			m.smtpTLS.Set(a.SMTPTLS)
 			m.smtpHost.Set(a.SMTPHost)
 			m.smtpPort.Set(strconv.Itoa(a.SMTPPort))
 			m.imapAdvancedOpen.Set(true)
@@ -5349,12 +5356,14 @@ func (m *MailModel) SelectAddProvider(pt mail.ProviderType) {
 		m.imapLabel.Set(preset.ShortLabel)
 	}
 	m.imapColorHex.Set(preset.ColorHex)
+	m.imapTLS.Set(preset.IMAPTLS)
 	m.imapHost.Set(preset.IMAPHost)
 	if preset.IMAPPort > 0 {
 		m.imapPort.Set(strconv.Itoa(preset.IMAPPort))
 	} else {
 		m.imapPort.Set("993")
 	}
+	m.smtpTLS.Set(preset.SMTPTLS)
 	m.smtpHost.Set(preset.SMTPHost)
 	if preset.SMTPPort > 0 {
 		m.smtpPort.Set(strconv.Itoa(preset.SMTPPort))
@@ -5364,45 +5373,56 @@ func (m *MailModel) SelectAddProvider(pt mail.ProviderType) {
 	m.imapAdvancedOpen.Set(true)
 }
 
+// 添加、保存和测试共用同一份表单快照，避免测试与实际连接的加密方式不一致。
+func (m *MailModel) accountFormConfig() (mail.AccountConfig, bool) {
+	cfg := mail.AccountConfig{
+		ID:          strings.TrimSpace(m.manageSelectedID.Peek()),
+		Provider:    m.addProviderType.Peek(),
+		Email:       strings.TrimSpace(m.imapEmail.Peek()),
+		DisplayName: strings.TrimSpace(m.imapDisplayName.Peek()),
+		Label:       strings.TrimSpace(m.imapLabel.Peek()),
+		ColorHex:    strings.TrimSpace(m.imapColorHex.Peek()),
+		IsDefault:   m.imapIsDefault.Peek(),
+		IMAPHost:    strings.TrimSpace(m.imapHost.Peek()),
+		SMTPHost:    strings.TrimSpace(m.smtpHost.Peek()),
+		IMAPTLS:     m.imapTLS.Peek(),
+		SMTPTLS:     m.smtpTLS.Peek(),
+		SMTPModeSet: m.addProviderType.Peek() == mail.ProviderIMAP,
+	}
+	for _, field := range []struct {
+		name, value string
+		port        *int
+	}{
+		{"IMAP", m.imapPort.Peek(), &cfg.IMAPPort},
+		{"SMTP", m.smtpPort.Peek(), &cfg.SMTPPort},
+	} {
+		if raw := strings.TrimSpace(field.value); raw != "" {
+			port, err := strconv.Atoi(raw)
+			if err != nil || port < 1 || port > 65535 {
+				m.imapError.Set(field.name + " 端口应为 1 到 65535 之间的整数")
+				return mail.AccountConfig{}, false
+			}
+			*field.port = port
+		}
+	}
+	mail.ApplyPreset(&cfg)
+	return cfg, true
+}
+
 // SubmitIMAPAccount 校验连接并添加新邮箱账号（Gmail / QQ / 163 / iCloud / 自定义 IMAP）。
 func (m *MailModel) SubmitIMAPAccount() {
 	if m.imapBusy.Peek() || m.engine == nil {
 		return
 	}
-	pt := m.addProviderType.Peek()
-	email := strings.TrimSpace(m.imapEmail.Peek())
+	cfg, ok := m.accountFormConfig()
+	if !ok {
+		return
+	}
 	pass := strings.TrimSpace(m.imapPassword.Peek())
-	displayName := strings.TrimSpace(m.imapDisplayName.Peek())
-	label := strings.TrimSpace(m.imapLabel.Peek())
-	colorHex := strings.TrimSpace(m.imapColorHex.Peek())
-	imapHost := strings.TrimSpace(m.imapHost.Peek())
-	imapPort, _ := strconv.Atoi(strings.TrimSpace(m.imapPort.Peek()))
-	smtpHost := strings.TrimSpace(m.smtpHost.Peek())
-	smtpPort, _ := strconv.Atoi(strings.TrimSpace(m.smtpPort.Peek()))
-
-	if email == "" || pass == "" {
+	if cfg.Email == "" || pass == "" {
 		m.imapError.Set("请填写完整的邮箱地址和授权码 / 密码")
 		m.flashActionState(m.imapAddState, ActionError, 1800*time.Millisecond)
 		return
-	}
-
-	preset := mail.PresetByType(pt)
-	if label == "" {
-		label = preset.ShortLabel
-	}
-	cfg := mail.AccountConfig{
-		Provider:      pt,
-		Email:         email,
-		DisplayName:   displayName,
-		Label:         label,
-		ColorHex:      colorHex,
-		IMAPHost:      imapHost,
-		IMAPPort:      imapPort,
-		IMAPTLS:       preset.IMAPTLS,
-		SMTPHost:      smtpHost,
-		SMTPPort:      smtpPort,
-		SMTPTLS:       preset.SMTPTLS,
-		RequireIMAPID: preset.RequireIMAPID,
 	}
 
 	const verifyTimeout = 22 * time.Second
@@ -5411,15 +5431,7 @@ func (m *MailModel) SubmitIMAPAccount() {
 	m.imapAddState.Set(ActionPending)
 	m.imapError.Set("")
 	m.imapSuccess.Set("")
-	targetHost := imapHost
-	if targetHost == "" {
-		targetHost = preset.IMAPHost
-	}
-	targetPort := imapPort
-	if targetPort <= 0 {
-		targetPort = preset.IMAPPort
-	}
-	m.startIMAPCountdown(seq, ctx, fmt.Sprintf("正在连接 %s:%d 验证账号", targetHost, targetPort), verifyTimeout)
+	m.startIMAPCountdown(seq, ctx, fmt.Sprintf("正在连接 %s:%d 验证账号", cfg.IMAPHost, cfg.IMAPPort), verifyTimeout)
 
 	go func() {
 		defer cancel()
@@ -5548,39 +5560,15 @@ func (m *MailModel) SaveManagedAccount() {
 		m.SubmitIMAPAccount()
 		return
 	}
-	pt := m.addProviderType.Peek()
-	email := strings.TrimSpace(m.imapEmail.Peek())
-	newPass := strings.TrimSpace(m.imapPassword.Peek())
-	displayName := strings.TrimSpace(m.imapDisplayName.Peek())
-	label := strings.TrimSpace(m.imapLabel.Peek())
-	colorHex := strings.TrimSpace(m.imapColorHex.Peek())
-	isDefault := m.imapIsDefault.Peek()
-	imapHost := strings.TrimSpace(m.imapHost.Peek())
-	imapPort, _ := strconv.Atoi(strings.TrimSpace(m.imapPort.Peek()))
-	smtpHost := strings.TrimSpace(m.smtpHost.Peek())
-	smtpPort, _ := strconv.Atoi(strings.TrimSpace(m.smtpPort.Peek()))
-
-	if email == "" {
+	cfg, ok := m.accountFormConfig()
+	if !ok {
+		return
+	}
+	if cfg.Email == "" {
 		m.imapError.Set("邮箱地址不能为空")
 		return
 	}
-	preset := mail.PresetByType(pt)
-	cfg := mail.AccountConfig{
-		ID:            acctID,
-		Provider:      pt,
-		Email:         email,
-		DisplayName:   displayName,
-		Label:         label,
-		ColorHex:      colorHex,
-		IsDefault:     isDefault,
-		IMAPHost:      imapHost,
-		IMAPPort:      imapPort,
-		IMAPTLS:       preset.IMAPTLS,
-		SMTPHost:      smtpHost,
-		SMTPPort:      smtpPort,
-		SMTPTLS:       preset.SMTPTLS,
-		RequireIMAPID: preset.RequireIMAPID,
-	}
+	newPass := strings.TrimSpace(m.imapPassword.Peek())
 
 	const saveTimeout = 22 * time.Second
 	seq, ctx, cancel := m.beginIMAPOp(saveTimeout)
@@ -5627,27 +5615,14 @@ func (m *MailModel) SaveManagedAccount() {
 	}()
 }
 
-// TestManagedAccount 在编辑状态下使用当前表单参数实时测试 IMAP 连通性。
+// TestManagedAccount 在编辑状态下使用当前表单参数测试邮箱连通性。
 func (m *MailModel) TestManagedAccount() {
 	if m.imapTesting.Peek() || m.imapBusy.Peek() || m.engine == nil {
 		return
 	}
-	acctID := strings.TrimSpace(m.manageSelectedID.Peek())
-	pt := m.addProviderType.Peek()
-	preset := mail.PresetByType(pt)
-	imapPort, _ := strconv.Atoi(strings.TrimSpace(m.imapPort.Peek()))
-	smtpPort, _ := strconv.Atoi(strings.TrimSpace(m.smtpPort.Peek()))
-	cfg := mail.AccountConfig{
-		ID:            acctID,
-		Provider:      pt,
-		Email:         strings.TrimSpace(m.imapEmail.Peek()),
-		IMAPHost:      strings.TrimSpace(m.imapHost.Peek()),
-		IMAPPort:      imapPort,
-		IMAPTLS:       preset.IMAPTLS,
-		SMTPHost:      strings.TrimSpace(m.smtpHost.Peek()),
-		SMTPPort:      smtpPort,
-		SMTPTLS:       preset.SMTPTLS,
-		RequireIMAPID: preset.RequireIMAPID,
+	cfg, ok := m.accountFormConfig()
+	if !ok {
+		return
 	}
 	newPass := strings.TrimSpace(m.imapPassword.Peek())
 
@@ -5657,15 +5632,11 @@ func (m *MailModel) TestManagedAccount() {
 	m.imapTestState.Set(ActionPending)
 	m.imapError.Set("")
 	m.imapSuccess.Set("")
-	testHost := cfg.IMAPHost
-	if testHost == "" {
-		testHost = preset.IMAPHost
+	hint := fmt.Sprintf("正在测试连接 %s:%d", cfg.IMAPHost, cfg.IMAPPort)
+	if cfg.Provider == mail.ProviderIMAP && cfg.SMTPHost != "" {
+		hint = "正在测试 IMAP 和 SMTP 连接"
 	}
-	testPort := cfg.IMAPPort
-	if testPort <= 0 {
-		testPort = preset.IMAPPort
-	}
-	m.startIMAPCountdown(seq, ctx, fmt.Sprintf("正在测试连接 %s:%d", testHost, testPort), testTimeout)
+	m.startIMAPCountdown(seq, ctx, hint, testTimeout)
 
 	go func() {
 		defer cancel()

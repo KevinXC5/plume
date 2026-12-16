@@ -117,6 +117,42 @@ func PresetByType(t ProviderType) ProviderPreset {
 	return AllPresets[len(AllPresets)-1]
 }
 
+const (
+	EncryptionTLS      = "tls"
+	EncryptionStartTLS = "starttls"
+	EncryptionNone     = "none"
+)
+
+// 只有自定义账号明确选择不加密时才允许明文，未知值按 TLS 处理。
+func connectionMode(provider ProviderType, mode string) string {
+	switch strings.ToLower(mode) {
+	case EncryptionStartTLS:
+		return EncryptionStartTLS
+	case EncryptionNone:
+		if provider == ProviderIMAP {
+			return EncryptionNone
+		}
+	}
+	return EncryptionTLS
+}
+
+func DefaultIMAPPort(mode string) int {
+	if mode == EncryptionStartTLS || mode == EncryptionNone {
+		return 143
+	}
+	return 993
+}
+
+func DefaultSMTPPort(mode string) int {
+	switch mode {
+	case EncryptionStartTLS:
+		return 587
+	case EncryptionNone:
+		return 25
+	}
+	return 465
+}
+
 // ApplyPreset 根据预设补全账号中未填写的默认服务器参数与配色。
 func ApplyPreset(cfg *AccountConfig) {
 	p := PresetByType(cfg.Provider)
@@ -129,20 +165,26 @@ func ApplyPreset(cfg *AccountConfig) {
 	if cfg.IMAPHost == "" {
 		cfg.IMAPHost = p.IMAPHost
 	}
-	if cfg.IMAPPort == 0 {
-		cfg.IMAPPort = p.IMAPPort
-	}
 	if cfg.IMAPTLS == "" {
 		cfg.IMAPTLS = p.IMAPTLS
+	}
+	cfg.IMAPTLS = connectionMode(cfg.Provider, cfg.IMAPTLS)
+	if cfg.IMAPPort == 0 {
+		cfg.IMAPPort = DefaultIMAPPort(cfg.IMAPTLS)
 	}
 	if cfg.SMTPHost == "" {
 		cfg.SMTPHost = p.SMTPHost
 	}
-	if cfg.SMTPPort == 0 {
-		cfg.SMTPPort = p.SMTPPort
-	}
 	if cfg.SMTPTLS == "" {
 		cfg.SMTPTLS = p.SMTPTLS
+	}
+	cfg.SMTPTLS = connectionMode(cfg.Provider, cfg.SMTPTLS)
+	// 旧版在 587 端口始终使用 STARTTLS，配置却可能保存的是预设的 tls。
+	if cfg.SMTPPort == 587 && !cfg.SMTPModeSet && cfg.SMTPTLS == EncryptionTLS {
+		cfg.SMTPTLS = EncryptionStartTLS
+	}
+	if cfg.SMTPPort == 0 {
+		cfg.SMTPPort = DefaultSMTPPort(cfg.SMTPTLS)
 	}
 	if p.RequireIMAPID {
 		cfg.RequireIMAPID = true

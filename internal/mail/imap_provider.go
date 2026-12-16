@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/smtp"
 	"path/filepath"
 	"slices"
@@ -383,20 +384,24 @@ func (p *IMAPProvider) dialFreshWithOptions(ctx context.Context, baseOpts *imapc
 		c          *imapclient.Client
 		deadlineFn deadlineCloser
 	)
-	if strings.EqualFold(acct.IMAPTLS, "starttls") {
+	if acct.IMAPTLS == EncryptionStartTLS || acct.IMAPTLS == EncryptionNone {
 		rawConn, err := dialTCPWithProxy(ctx, acct.IMAPHost, acct.IMAPPort)
 		if err != nil {
 			return nil, nil, fmt.Errorf("连接 IMAP 服务器 %s:%d 失败: %w", acct.IMAPHost, acct.IMAPPort, err)
 		}
 		applyConnDeadline(ctx, rawConn, 15*time.Second)
-		if opts == nil {
-			opts = &imapclient.Options{}
-		}
-		opts.TLSConfig = tlsCfg
-		c, err = imapclient.NewStartTLS(rawConn, opts)
-		if err != nil {
-			_ = rawConn.Close()
-			return nil, nil, fmt.Errorf("IMAP STARTTLS 握手失败: %w", err)
+		if acct.IMAPTLS == EncryptionNone {
+			c = imapclient.New(rawConn, opts)
+		} else {
+			if opts == nil {
+				opts = &imapclient.Options{}
+			}
+			opts.TLSConfig = tlsCfg
+			c, err = imapclient.NewStartTLS(rawConn, opts)
+			if err != nil {
+				_ = rawConn.Close()
+				return nil, nil, fmt.Errorf("IMAP STARTTLS 握手失败: %w", err)
+			}
 		}
 		deadlineFn = rawConn
 	} else {
@@ -2670,6 +2675,80 @@ func envelopeMatchesRule(env *imap.Envelope, rule AutoMoveRule) bool {
 	return rule.MatchesFields(fromName, fromEmail, subject)
 }
 
+// 明文 SMTP 仅用于用户明确选择不加密的自定义服务器。加密连接仍由标准库校验。
+type unencryptedSMTPAuth struct {
+	host, username, password string
+}
+
+func (a unencryptedSMTPAuth) Start(server *smtp.ServerInfo) (string, []byte, error) {
+	if server.Name != a.host || server.TLS {
+		return "", nil, errors.New("SMTP 服务器或加密方式不匹配")
+	}
+	if !slices.ContainsFunc(server.Auth, func(method string) bool { return strings.EqualFold(method, "PLAIN") }) {
+		return "", nil, errors.New("服务器未声明支持 AUTH PLAIN")
+	}
+	return "PLAIN", []byte("\x00" + a.username + "\x00" + a.password), nil
+}
+
+func (unencryptedSMTPAuth) Next(_ []byte, more bool) ([]byte, error) {
+	if more {
+		return nil, errors.New("SMTP PLAIN 认证响应异常")
+	}
+	return nil, nil
+}
+
+// 测试连接与发信共用完整握手和认证。握手失败时直接断开，绝不回退到明文。
+func (p *IMAPProvider) withSMTP(ctx context.Context, acct AccountConfig, fn func(*smtp.Client, deadlineCloser) error) error {
+	tlsCfg := &tls.Config{ServerName: acct.SMTPHost, MinVersion: tls.VersionTLS12}
+	var conn net.Conn
+	var err error
+	plain := acct.Provider == ProviderIMAP && acct.SMTPTLS == EncryptionNone
+	if plain || acct.SMTPTLS == EncryptionStartTLS {
+		conn, err = dialTCPWithProxy(ctx, acct.SMTPHost, acct.SMTPPort)
+	} else {
+		conn, err = dialTLSWithProxy(ctx, acct.SMTPHost, acct.SMTPPort, tlsCfg)
+	}
+	if err != nil {
+		return fmt.Errorf("连接 SMTP %s:%d 失败: %w", acct.SMTPHost, acct.SMTPPort, err)
+	}
+	defer conn.Close()
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopCancel()
+	applyConnDeadline(ctx, conn, 30*time.Second)
+	client, err := smtp.NewClient(conn, acct.SMTPHost)
+	if err != nil {
+		return err
+	}
+	if acct.SMTPTLS == EncryptionStartTLS {
+		if err = client.StartTLS(tlsCfg); err != nil {
+			return fmt.Errorf("SMTP STARTTLS 握手失败: %w", err)
+		}
+	}
+	user := strings.TrimSpace(acct.Username)
+	if user == "" {
+		user = acct.Email
+	}
+	password := p.cleanPassword()
+	auth := smtp.PlainAuth("", user, password, acct.SMTPHost)
+	if plain {
+		auth = unencryptedSMTPAuth{acct.SMTPHost, user, password}
+	}
+	applyConnDeadline(ctx, conn, 30*time.Second)
+	if err = client.Auth(auth); err != nil {
+		return fmt.Errorf("SMTP 认证失败（请检查应用专用密码/授权码）: %w", err)
+	}
+	if err = fn(client, conn); err != nil {
+		return err
+	}
+	applyConnDeadline(ctx, conn, 10*time.Second)
+	_ = client.Quit()
+	return nil
+}
+
+func (p *IMAPProvider) testSMTP(ctx context.Context) error {
+	return p.withSMTP(ctx, p.accountConfig(), func(*smtp.Client, deadlineCloser) error { return nil })
+}
+
 func (p *IMAPProvider) Send(ctx context.Context, req SendRequest) (*Message, error) {
 	acct := p.accountConfig()
 	rawMsg, err := BuildRFC2822Message(acct.DisplayName, acct.Email, req)
@@ -2688,79 +2767,34 @@ func (p *IMAPProvider) Send(ctx context.Context, req SendRequest) (*Message, err
 		return nil, errors.New("收件人邮箱不能为空")
 	}
 
-	user := strings.TrimSpace(acct.Username)
-	if user == "" {
-		user = acct.Email
-	}
-	auth := smtp.PlainAuth("", user, p.cleanPassword(), acct.SMTPHost)
-	tlsCfg := &tls.Config{ServerName: acct.SMTPHost, MinVersion: tls.VersionTLS12}
-
-	var conn deadlineCloser
-	var client *smtp.Client
-	if strings.EqualFold(acct.SMTPTLS, "starttls") || acct.SMTPPort == 587 {
-		rawConn, derr := dialTCPWithProxy(ctx, acct.SMTPHost, acct.SMTPPort)
-		if derr != nil {
-			return nil, fmt.Errorf("连接 SMTP %s:%d 失败: %w", acct.SMTPHost, acct.SMTPPort, derr)
-		}
-		conn = rawConn
-		stopCancel := context.AfterFunc(ctx, func() { _ = rawConn.Close() })
-		defer stopCancel()
-		applyConnDeadline(ctx, rawConn, 30*time.Second)
-		client, err = smtp.NewClient(rawConn, acct.SMTPHost)
-		if err != nil {
-			_ = rawConn.Close()
-			return nil, err
-		}
-		applyConnDeadline(ctx, rawConn, 30*time.Second)
-		if err = client.StartTLS(tlsCfg); err != nil {
-			_ = client.Close()
-			return nil, fmt.Errorf("SMTP STARTTLS 握手失败: %w", err)
-		}
-	} else {
-		rawConn, derr := dialTLSWithProxy(ctx, acct.SMTPHost, acct.SMTPPort, tlsCfg)
-		if derr != nil {
-			return nil, fmt.Errorf("连接 SMTPS %s:%d 失败: %w", acct.SMTPHost, acct.SMTPPort, derr)
-		}
-		conn = rawConn
-		stopCancel := context.AfterFunc(ctx, func() { _ = rawConn.Close() })
-		defer stopCancel()
-		applyConnDeadline(ctx, rawConn, 30*time.Second)
-		client, err = smtp.NewClient(rawConn, acct.SMTPHost)
-		if err != nil {
-			_ = rawConn.Close()
-			return nil, err
-		}
-	}
-	defer client.Close()
-
-	applyConnDeadline(ctx, conn, 30*time.Second)
-	if err = client.Auth(auth); err != nil {
-		return nil, fmt.Errorf("SMTP 认证失败（请检查应用专用密码/授权码）: %w", err)
-	}
-	applyConnDeadline(ctx, conn, 30*time.Second)
-	if err = client.Mail(acct.Email); err != nil {
-		return nil, err
-	}
-	for _, rcpt := range recipients {
+	err = p.withSMTP(ctx, acct, func(client *smtp.Client, conn deadlineCloser) error {
 		applyConnDeadline(ctx, conn, 30*time.Second)
-		if err = client.Rcpt(rcpt); err != nil {
-			return nil, err
+		if err := client.Mail(acct.Email); err != nil {
+			return err
 		}
-	}
-	applyConnDeadline(ctx, conn, 60*time.Second)
-	w, err := client.Data()
+		for _, rcpt := range recipients {
+			applyConnDeadline(ctx, conn, 30*time.Second)
+			if err := client.Rcpt(rcpt); err != nil {
+				return err
+			}
+		}
+		applyConnDeadline(ctx, conn, 60*time.Second)
+		w, err := client.Data()
+		if err != nil {
+			return err
+		}
+		if _, err = w.Write(rawMsg); err != nil {
+			_ = w.Close()
+			return err
+		}
+		if err := w.Close(); err != nil {
+			return err
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	if _, err = w.Write(rawMsg); err != nil {
-		_ = w.Close()
-		return nil, err
-	}
-	if err = w.Close(); err != nil {
-		return nil, err
-	}
-	applyConnDeadline(ctx, conn, 10*time.Second)
-	_ = client.Quit()
 
 	remoteID := fmt.Sprintf("Sent\x00smtp-%d", time.Now().UnixNano())
 	msg := &Message{

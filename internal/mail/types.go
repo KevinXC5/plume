@@ -43,10 +43,11 @@ type AccountConfig struct {
 	IsDefault     bool         `json:"isDefault"` // 是否默认发件账号
 	IMAPHost      string       `json:"imapHost,omitempty"`
 	IMAPPort      int          `json:"imapPort,omitempty"`
-	IMAPTLS       string       `json:"imapTls,omitempty"` // "tls" | "starttls"
+	IMAPTLS       string       `json:"imapTls,omitempty"` // "tls" | "starttls" | "none"
 	SMTPHost      string       `json:"smtpHost,omitempty"`
 	SMTPPort      int          `json:"smtpPort,omitempty"`
-	SMTPTLS       string       `json:"smtpTls,omitempty"` // "tls" | "starttls"
+	SMTPTLS       string       `json:"smtpTls,omitempty"`          // "tls" | "starttls" | "none"
+	SMTPModeSet   bool         `json:"smtpModeExplicit,omitempty"` // 区分旧版按 587 端口推断的模式
 	Username      string       `json:"username,omitempty"`
 	RequireIMAPID bool         `json:"requireImapId,omitempty"` // 163 等邮箱需发送 RFC 2971 ID
 	CreatedAt     time.Time    `json:"createdAt"`

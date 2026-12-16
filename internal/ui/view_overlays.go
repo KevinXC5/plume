@@ -2105,18 +2105,7 @@ func renderEditAccountPane(m *MailModel) {
 		// 更新授权码 / 密码
 		renderLabeledInput("授权码 / 密码", "留空则保持原密码不变", m.imapPassword, true)
 
-		// IMAP / SMTP 服务器参数
-		myui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-			myui.Text("服务器参数").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(uiTextSecondaryCol()))
-			myui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-				renderLabeledInput("IMAP 服务器", "imap.example.com", m.imapHost, false)
-				renderFixedWidthInput("端口", 84, m.imapPort)
-			})
-			myui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-				renderLabeledInput("SMTP 服务器", "smtp.example.com", m.smtpHost, false)
-				renderFixedWidthInput("端口", 84, m.smtpPort)
-			})
-		})
+		renderAccountServers(m, true)
 
 		renderAccountStatusBanner(m)
 
@@ -2429,17 +2418,7 @@ func renderAddProviderForm(m *MailModel, preset mail.ProviderPreset) {
 
 		renderLabeledInput(passLabel, passPlaceholder, m.imapPassword, true)
 
-		// IMAP / SMTP 服务器参数（两行宽敞排列，清晰易读）
-		myui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-			myui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-				renderLabeledInput("IMAP 服务器", "imap.example.com", m.imapHost, false)
-				renderFixedWidthInput("端口", 84, m.imapPort)
-			})
-			myui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-				renderLabeledInput("SMTP 服务器", "smtp.example.com", m.smtpHost, false)
-				renderFixedWidthInput("端口", 84, m.smtpPort)
-			})
-		})
+		renderAccountServers(m, false)
 
 		renderAccountStatusBanner(m)
 
@@ -2459,6 +2438,66 @@ func renderAddProviderForm(m *MailModel, preset mail.ProviderPreset) {
 				OnClick: func() {
 					m.SubmitIMAPAccount()
 				},
+			})
+		})
+	})
+}
+
+func encryptionLabel(mode string) string {
+	switch mode {
+	case mail.EncryptionStartTLS:
+		return "STARTTLS"
+	case mail.EncryptionNone:
+		return "不加密"
+	default:
+		return "SSL/TLS"
+	}
+}
+
+func renderAccountServers(m *MailModel, editing bool) {
+	custom := myui.NewMemo(func() bool { return m.addProviderType.Get() == mail.ProviderIMAP })
+	row := func(protocol string, host, port, mode *myui.Signal[string], defaultPort func(string) int) {
+		myui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+			renderLabeledInput(protocol+" 服务器", strings.ToLower(protocol)+".example.com", host, false)
+			renderFixedWidthInput("端口", 84, port)
+			myui.Show(custom, func() {
+				myui.Column().Style(s.Width(128), s.NoShrink(true), s.Gap(5)).Children(func() {
+					myui.Text("加密方式").Style(s.FontSize(12), s.TextColor(uiTextSecondaryCol()))
+					modes := []string{mail.EncryptionTLS, mail.EncryptionStartTLS, mail.EncryptionNone}
+					input := myui.SelectNamed(mode, modes, encryptionLabel).Label(protocol + " 加密方式")
+					input.Style(s.Width(s.Fill), s.MinWidth(0), s.Height(35), s.Padding(0, 10), s.Radius(8),
+						s.Background(colMetaCardBg), s.BorderWidth(1), s.BorderColor(uiBorderCol()),
+						s.FontSize(13), s.TextColor(uiTextPrimaryCol()))
+					if isSmartisanUI() {
+						input.Style(smInputAttr(true, 8))
+					}
+					input.OnChange(func() {
+						m.cancelPendingIMAPOp()
+						// 只联动常用端口，保留自建服务器的非标准端口。
+						raw := strings.TrimSpace(port.Peek())
+						for _, choice := range modes {
+							if raw == "" || raw == strconv.Itoa(defaultPort(choice)) {
+								port.Set(strconv.Itoa(defaultPort(mode.Peek())))
+								break
+							}
+						}
+					})
+				})
+			})
+		})
+	}
+	myui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+		if editing {
+			myui.Text("服务器参数").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(uiTextSecondaryCol()))
+		}
+		row("IMAP", m.imapHost, m.imapPort, m.imapTLS, mail.DefaultIMAPPort)
+		row("SMTP", m.smtpHost, m.smtpPort, m.smtpTLS, mail.DefaultSMTPPort)
+		myui.Show(func() bool {
+			return custom.Get() && (m.imapTLS.Get() == mail.EncryptionNone || m.smtpTLS.Get() == mail.EncryptionNone)
+		}, func() {
+			myui.Row().Style(s.Width(s.Fill), s.Padding(9, 12), s.Radius(8), s.Background(colDangerSoft)).Children(func() {
+				myui.Text("不加密时，密码和邮件内容可能被截获。请仅在可信网络中使用。").Style(
+					s.Grow(1), s.MinWidth(0), s.FontSize(12), s.LineHeight(1.45), s.TextColor(colAccentRed))
 			})
 		})
 	})

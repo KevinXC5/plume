@@ -730,7 +730,14 @@ func (e *Engine) TestAccountConnection(ctx context.Context, cfg AccountConfig, n
 	}
 	prov := NewIMAPProvider(cfg, AccountSecrets{Password: pw})
 	defer prov.Close()
-	return prov.TestConnection(ctx)
+	if err := prov.TestConnection(ctx); err != nil {
+		return err
+	}
+	// 自定义邮箱可独立设置两种加密方式，测试发信只验证登录，不投递邮件。
+	if cfg.Provider == ProviderIMAP && cfg.SMTPHost != "" {
+		return prov.testSMTP(ctx)
+	}
+	return nil
 }
 
 func (e *Engine) RemoveAccount(accountID string) error {
