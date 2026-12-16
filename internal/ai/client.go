@@ -393,7 +393,7 @@ func ListModels(ctx context.Context, cfg Config, apiKey string) ([]string, error
 	}
 
 	key := strings.TrimSpace(apiKey)
-	if key == "" && preset.RequiresKey && !isLoopbackURL(modelsURL) {
+	if key == "" && preset.RequiresKey && !IsLocalOrPrivateURL(modelsURL) {
 		return nil, errors.New("请填写 API Key")
 	}
 
@@ -614,7 +614,7 @@ func resolveAndValidate(cfg Config, apiKey string) (endpoint, model, key string,
 	}
 
 	key = strings.TrimSpace(apiKey)
-	if key == "" && preset.RequiresKey && !isLoopbackURL(endpoint) {
+	if key == "" && preset.RequiresKey && !IsLocalOrPrivateURL(endpoint) {
 		return "", "", "", errors.New("请填写 API Key")
 	}
 	return endpoint, model, key, nil
@@ -629,9 +629,6 @@ func validateBaseURL(baseURL string) (*url.URL, string, error) {
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
 		return nil, "", errors.New("API Base URL 必须以 http:// 或 https:// 开头")
-	}
-	if scheme == "http" && !IsLoopbackURL(trimmed) {
-		return nil, "", errors.New("出于隐私安全考虑，非本地回环 AI 接口必须使用 https://")
 	}
 	return u, trimmed, nil
 }
@@ -859,10 +856,10 @@ func getRemoteTransport() *http.Transport {
 	return tr
 }
 
-// newHTTPClient 复用进程级连接池（分本地回环直连与远端代理感知两套），代理配置变更时自动切换连接池并即时生效。
+// newHTTPClient 复用进程级连接池（分本地/局域网直连与远端代理感知两套），代理配置变更时自动切换连接池并即时生效。
 func newHTTPClient(rawURL string, timeout time.Duration) *http.Client {
 	var tr *http.Transport
-	if isLoopbackURL(rawURL) {
+	if IsLocalOrPrivateURL(rawURL) {
 		tr = getLoopbackTransport()
 	} else {
 		tr = getRemoteTransport()
@@ -902,6 +899,47 @@ func IsLoopbackURL(rawURL string) bool {
 	}
 	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
 		return true
+	}
+	return false
+}
+
+// IsLocalOrPrivateURL 判断 URL 是否指向本机回环或局域网/私网内网服务（如 192.168.x.x、10.x.x.x、
+// 172.16-31.x.x、100.64.0.0/10、fc00::/7、fe80::/10、.local/.lan/.internal 或单标签主机名），
+// 严格避免 localhost.attacker.com 等公网域名误判。
+func IsLocalOrPrivateURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if host == "" {
+		return false
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
+			return true
+		}
+		// 兼容 Tailscale / ZeroTier / 运营商级私网段 100.64.0.0/10
+		if v4 := ip.To4(); v4 != nil && v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+			return true
+		}
+		return false
+	}
+	// 无点号的单标签内网主机名（如 nas、ollama）或常见内网保留后缀
+	if !strings.Contains(host, ".") {
+		return true
+	}
+	for _, suffix := range []string{".local", ".lan", ".home", ".internal", ".localdomain"} {
+		if strings.HasSuffix(host, suffix) {
+			return true
+		}
 	}
 	return false
 }

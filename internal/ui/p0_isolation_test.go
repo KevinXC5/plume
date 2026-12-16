@@ -11,11 +11,21 @@ import (
 )
 
 func TestAIKeyIsolationAcrossProvidersAndLocalURLCheck(t *testing.T) {
-	if isLocalAIBaseURL("http://localhost.attacker.com/v1") {
-		t.Fatal("isLocalAIBaseURL 不得将 localhost.attacker.com 误判为本机回环")
+	if isLocalAIBaseURL("http://localhost.attacker.com/v1") || isLocalAIBaseURL("http://192.168.1.1.evil.com/v1") {
+		t.Fatal("isLocalAIBaseURL 不得将公网伪装域名误判为本地/局域网地址")
 	}
-	if !isLocalAIBaseURL("http://127.0.0.1:11434/v1") || !isLocalAIBaseURL("http://[::1]:11434/v1") {
-		t.Fatal("合法本机回环地址应被识别为本地 AI 接口")
+	for _, localURL := range []string{
+		"http://127.0.0.1:11434/v1",
+		"http://[::1]:11434/v1",
+		"http://192.168.200.123:8254/v1",
+		"http://10.0.0.8:8000/v1",
+		"http://172.16.0.9:11434/v1",
+		"http://100.64.1.2:8080/v1",
+		"http://nas.local:11434/v1",
+	} {
+		if !isLocalAIBaseURL(localURL) {
+			t.Fatalf("合法本机/局域网地址 %s 应被识别为本地 AI 接口", localURL)
+		}
 	}
 
 	st, err := store.New(t.TempDir())
@@ -101,9 +111,9 @@ func TestCheckUpdateRedirectBlocksHTTPSDowngrade(t *testing.T) {
 		t.Fatalf("合法 HTTPS 重定向不应被拒绝: %v", err)
 	}
 
-	// 顺带验证非回环明文 AI BaseURL 被拒绝
-	if _, err := ai.ListModels(t.Context(), ai.Config{BaseURL: "http://remote.attacker.example/v1"}, "k"); err == nil {
-		t.Fatal("非本地回环 AI 接口必须拒绝明文 http://")
+	// 顺带验证非法协议 AI BaseURL 仍被拒绝
+	if _, err := ai.ListModels(t.Context(), ai.Config{BaseURL: "file:///etc/passwd"}, "k"); err == nil {
+		t.Fatal("AI 接口必须拒绝非 http(s) 协议")
 	}
 	u, _ := url.Parse("https://api.openai.com/v1")
 	if u.Scheme != "https" {

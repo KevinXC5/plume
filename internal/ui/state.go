@@ -2537,7 +2537,7 @@ func (m *MailModel) resolvedAIKey() string {
 }
 
 func isLocalAIBaseURL(raw string) bool {
-	return ai.IsLoopbackURL(raw)
+	return ai.IsLocalOrPrivateURL(raw)
 }
 
 func isKnownAIPresetURL(raw string) bool {
