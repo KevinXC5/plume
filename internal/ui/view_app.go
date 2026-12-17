@@ -262,6 +262,9 @@ func BuildAppView(m *MailModel) func() {
 		myui.Shortcut(myui.Cmd, myui.KeyA, func() {
 			m.SelectAllFiltered()
 		})
+		myui.Shortcut(myui.Cmd, myui.KeyBackspace, func() {
+			m.DeleteSelected()
+		})
 		myui.Shortcut(0, myui.KeyEscape, func() {
 			if m.IsMultiSelectActive() {
 				m.ClearMultiSelection()

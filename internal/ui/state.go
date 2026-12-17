@@ -2947,6 +2947,8 @@ func (m *MailModel) hasBlockingModalOpen() bool {
 		m.settingsOpen.Peek() ||
 		m.manageAccountsOpen.Peek() ||
 		m.contactDialogOpen.Peek() ||
+		m.folderDialogOpen.Peek() ||
+		m.ruleDialogOpen.Peek() ||
 		(m.contacts != nil && m.contacts.open.Peek()) ||
 		(m.palette != nil && m.palette.Open.Peek())
 }
@@ -5281,8 +5283,15 @@ func (m *MailModel) ArchiveSelected() {
 
 // DeleteSelected 将当前选中邮件（或已多选邮件）移入已删除。
 func (m *MailModel) DeleteSelected() {
+	if m.hasBlockingModalOpen() {
+		return
+	}
 	if cur := m.selectedMessage.Peek(); cur != nil {
 		m.DeleteMessages(*cur)
+		return
+	}
+	if batch := m.SelectedBatchMessages(); len(batch) > 0 {
+		m.DeleteMessages(batch[0])
 	}
 }
 
