@@ -5530,7 +5530,15 @@ func (m *MailModel) ShowNewMailPopup(ev mail.NewMailEvent) {
 			Account:    ev.Account,
 			ExtraCount: len(ev.Messages) - 1,
 		})
+		if m.win == nil {
+			return
+		}
 		time.AfterFunc(8*time.Second, func() {
+			select {
+			case <-m.stopCh:
+				return
+			default:
+			}
 			m.DismissNewMailPopup(seq)
 		})
 	})
@@ -7486,7 +7494,15 @@ func (m *MailModel) flashTransientMessage(sig *myui.Signal[string], msg string, 
 		return
 	}
 	sig.Set(msg)
+	if m.win == nil {
+		return
+	}
 	time.AfterFunc(hold, func() {
+		select {
+		case <-m.stopCh:
+			return
+		default:
+		}
 		m.dispatch(func() {
 			if sig.Peek() == msg {
 				sig.Set("")
@@ -7501,7 +7517,15 @@ func (m *MailModel) flashActionState(sig *myui.Signal[ActionBtnState], state Act
 		return
 	}
 	sig.Set(state)
+	if m.win == nil {
+		return
+	}
 	time.AfterFunc(hold, func() {
+		select {
+		case <-m.stopCh:
+			return
+		default:
+		}
 		m.dispatch(func() {
 			if sig.Peek() == state {
 				sig.Set(ActionIdle)
@@ -7516,7 +7540,15 @@ func (m *MailModel) flashExpandingConfirm(sig *myui.Signal[string], id string) {
 		return
 	}
 	sig.Set(id)
+	if m.win == nil {
+		return
+	}
 	time.AfterFunc(1100*time.Millisecond, func() {
+		select {
+		case <-m.stopCh:
+			return
+		default:
+		}
 		m.dispatch(func() {
 			if sig.Peek() == id {
 				sig.Set("")
