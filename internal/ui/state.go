@@ -2719,21 +2719,61 @@ func (m *MailModel) removeUnreadSticky(ids map[string]bool) {
 }
 
 func (m *MailModel) syncReadTargetsRemote(readTargets []mail.Message) {
-	if len(readTargets) == 0 || m.engine == nil {
+	m.syncReadTargetsRemoteState(readTargets, true)
+}
+
+// syncReadTargetsRemoteState 按账号聚合远程标识并异步批量同步已读/未读状态至云端。
+func (m *MailModel) syncReadTargetsRemoteState(targets []mail.Message, read bool) {
+	if len(targets) == 0 || m.engine == nil {
 		return
 	}
-	go func(items []mail.Message) {
-		for _, it := range items {
-			if it.Provider == mail.ProviderDemo {
-				continue
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-			if err := m.engine.SetRead(ctx, it.AccountID, it.RemoteID, true); err != nil {
-				log.Printf("[mail] 远端标记已读失败: %v", err)
+	byAcct := make(map[string][]string)
+	seen := make(map[string]bool, len(targets))
+	for _, it := range targets {
+		if it.Provider == mail.ProviderDemo || it.AccountID == "" || it.RemoteID == "" {
+			continue
+		}
+		k := it.AccountID + "\x00" + it.RemoteID
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		byAcct[it.AccountID] = append(byAcct[it.AccountID], it.RemoteID)
+	}
+	if len(byAcct) == 0 {
+		return
+	}
+	go func(groups map[string][]string, wantRead bool) {
+		for acctID, rids := range groups {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			var err error
+			if len(rids) == 1 {
+				err = m.engine.SetRead(ctx, acctID, rids[0], wantRead)
+			} else {
+				err = m.engine.SetReadBatch(ctx, acctID, rids, wantRead)
 			}
 			cancel()
+			if err != nil {
+				log.Printf("[mail] 远端同步已读状态失败 (account=%s count=%d read=%v): %v", acctID, len(rids), wantRead, err)
+			}
 		}
-	}(readTargets)
+	}(byAcct, read)
+}
+
+func (m *MailModel) setReadBatchLocalByAccount(targets []mail.Message, read bool) {
+	if m.engine == nil || len(targets) == 0 {
+		return
+	}
+	byAcct := make(map[string][]string)
+	for _, it := range targets {
+		if it.Provider == mail.ProviderDemo || it.AccountID == "" || it.RemoteID == "" {
+			continue
+		}
+		byAcct[it.AccountID] = append(byAcct[it.AccountID], it.RemoteID)
+	}
+	for acctID, rids := range byAcct {
+		m.engine.SetReadBatchLocal(acctID, rids, read)
+	}
 }
 
 // markMessageAndPeersRead 立即把目标邮件及其跨目录同 MessageID 副本（开启会话聚合且非发件人聚合时含同会话未读邮件）
@@ -3480,10 +3520,12 @@ func (m *MailModel) SelectAccountFolder(acctID, folderID, folderName string, _ m
 	m.ensureSelectionVisible()
 
 	// 若该远端文件夹尚未在冷却期内同步过（跨重启持久化生效），通过优先通道立即执行轻量 UID 增量同步；
-	// 切换标签时不中断已在后台拉取中的前一个目录，让其默默落库，下次切回即可 0ms 秒开。
+	// 若该子目录本地仍存在未读邮件，缩短冷却至 30 秒，确保跨设备已读状态切入即同步。
 	cooldown := 5 * time.Minute
 	if strings.EqualFold(strings.TrimSpace(folderID), "INBOX") {
 		cooldown = 2 * time.Minute
+	} else if m.sidebarBadges.Peek().folderUnread[acctFolderKey{acctID: acctID, folderID: folderID}] > 0 {
+		cooldown = 30 * time.Second
 	}
 	if m.engine != nil && !m.isDemoMode.Peek() && folderID != "" && !m.engine.RecentlySyncedFolder(acctID, folderID, cooldown) {
 		go m.syncSpecificFolder(acctID, folderID)
@@ -4290,29 +4332,13 @@ func (m *MailModel) MarkUnread(id string) {
 	}
 }
 
-// MarkRead 将指定邮件标记为已读并异步同步至远端服务器。
+// MarkRead 将指定邮件及其跨目录同 MessageID 副本标记为已读并异步同步至远端服务器。
 func (m *MailModel) MarkRead(id string) {
-	var target *mail.Message
-	if !m.mutateMessage(id, func(e *mail.Message) {
-		if !e.Unread {
-			return
-		}
-		e.Unread = false
-		cp := *e
-		target = &cp
-	}) {
+	readTargets := m.markSingleMessageAndCopiesRead(id)
+	if len(readTargets) == 0 {
 		return
 	}
-	if target != nil && m.engine != nil && target.Provider != mail.ProviderDemo {
-		m.engine.SetReadLocal(target.AccountID, target.RemoteID, true)
-		go func(acctID, remoteID string) {
-			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-			defer cancel()
-			if err := m.engine.SetRead(ctx, acctID, remoteID, true); err != nil {
-				log.Printf("[mail] 远端标记已读失败: %v", err)
-			}
-		}(target.AccountID, target.RemoteID)
-	}
+	m.syncReadTargetsRemote(readTargets)
 }
 
 // OpenMessageByID 按邮件 ID 定位并打开对应邮件阅读视图。
@@ -5535,18 +5561,15 @@ func (m *MailModel) OpenNewMailFromPopup(msg mail.Message) {
 // MarkNewMailReadFromPopup 在新邮件通知卡片上直接一键标为已读并收起卡片。
 func (m *MailModel) MarkNewMailReadFromPopup(msg mail.Message) {
 	m.newMailPopup.Set(nil)
-	m.mutateMessage(msg.ID, func(e *mail.Message) {
-		e.Unread = false
-	})
-	if m.engine != nil && msg.Provider != mail.ProviderDemo {
+	readTargets := m.markSingleMessageAndCopiesRead(msg.ID)
+	if len(readTargets) > 0 {
+		m.syncReadTargetsRemote(readTargets)
+		return
+	}
+	// 兜底：若该邮件尚未同步进前端列表信号，仍直接向引擎与远端提交已读状态
+	if m.engine != nil && msg.Provider != mail.ProviderDemo && msg.AccountID != "" && msg.RemoteID != "" {
 		m.engine.SetReadLocal(msg.AccountID, msg.RemoteID, true)
-		go func(acctID, remoteID string) {
-			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-			defer cancel()
-			if err := m.engine.SetRead(ctx, acctID, remoteID, true); err != nil {
-				log.Printf("[mail] 远端标记已读失败: %v", err)
-			}
-		}(msg.AccountID, msg.RemoteID)
+		m.syncReadTargetsRemote([]mail.Message{msg})
 	}
 }
 
@@ -5724,54 +5747,58 @@ func (m *MailModel) RemoveAccount(acctID string) {
 	m.Notify("已移除该邮箱账号")
 }
 
-// MarkAllCurrentRead 将当前列表中的所有未读邮件一键标记为已读，并异步同步到远端服务器。
+// MarkAllCurrentRead 将当前列表中的所有未读邮件（含聚合组内全部成员及跨目录同 MessageID 副本）
+// 一键标记为已读，并按账号聚合批量异步同步到远端服务器。
 func (m *MailModel) MarkAllCurrentRead() {
 	m.clearUnreadSticky()
-	visible := m.filteredMessages.Peek()
+	groups := m.filteredGroups.Peek()
+	type msgIDKey struct {
+		acctID string
+		msgID  string
+	}
+	targetIDs := make(map[string]bool)
+	targetMsgIDs := make(map[msgIDKey]bool)
+	for _, g := range groups {
+		for _, e := range g.Messages {
+			if e.Unread {
+				targetIDs[e.ID] = true
+				if mid := strings.TrimSpace(e.MessageID); mid != "" {
+					targetMsgIDs[msgIDKey{acctID: e.AccountID, msgID: mid}] = true
+				}
+			}
+		}
+	}
+	if len(targetIDs) == 0 {
+		m.Notify("当前列表没有未读邮件")
+		return
+	}
+
+	list := append([]mail.Message(nil), m.messages.Peek()...)
 	var targets []mail.Message
-	targetIDs := map[string]bool{}
-	for _, e := range visible {
-		if e.Unread {
-			targets = append(targets, e)
-			targetIDs[e.ID] = true
+	for i := range list {
+		if !list[i].Unread {
+			continue
+		}
+		match := targetIDs[list[i].ID]
+		if !match {
+			if mid := strings.TrimSpace(list[i].MessageID); mid != "" {
+				match = targetMsgIDs[msgIDKey{acctID: list[i].AccountID, msgID: mid}]
+			}
+		}
+		if match {
+			list[i].Unread = false
+			targets = append(targets, list[i])
 		}
 	}
 	if len(targets) == 0 {
 		m.Notify("当前列表没有未读邮件")
 		return
 	}
-
-	list := append([]mail.Message(nil), m.messages.Peek()...)
-	for i := range list {
-		if targetIDs[list[i].ID] {
-			list[i].Unread = false
-		}
-	}
 	m.messages.Set(list)
-	if m.engine != nil {
-		for _, it := range targets {
-			if it.Provider != mail.ProviderDemo {
-				m.engine.SetReadLocal(it.AccountID, it.RemoteID, true)
-			}
-		}
-	}
+	m.setReadBatchLocalByAccount(targets, true)
 	m.Notify(fmt.Sprintf("已将 %d 封邮件设为已读", len(targets)))
 	m.flashListToolbarConfirm("mark-read")
-
-	if m.engine != nil {
-		go func(items []mail.Message) {
-			for _, it := range items {
-				if it.Provider == mail.ProviderDemo {
-					continue
-				}
-				ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-				if err := m.engine.SetRead(ctx, it.AccountID, it.RemoteID, true); err != nil {
-					log.Printf("[mail] 远端批量标记已读失败: %v", err)
-				}
-				cancel()
-			}
-		}(targets)
-	}
+	m.syncReadTargetsRemoteState(targets, true)
 }
 
 // OpenReplyCompose 以标准邮件客户端撰写弹窗打开「回复 / 回复全部 / 转发」：
@@ -7663,47 +7690,51 @@ func (m *MailModel) ToggleReadByID(msg mail.Message) {
 	m.SetMessagesRead(targets, !nextUnread)
 }
 
-// SetMessagesRead 批量设置邮件已读或未读状态并异步同步云端。
+// SetMessagesRead 批量设置邮件（含跨目录同 MessageID 副本）的已读或未读状态并按账号批量异步同步云端。
 func (m *MailModel) SetMessagesRead(targets []mail.Message, read bool) {
 	if len(targets) == 0 {
 		return
 	}
+	type msgIDKey struct {
+		acctID string
+		msgID  string
+	}
 	idSet := make(map[string]bool, len(targets))
+	msgIDSet := make(map[msgIDKey]bool, len(targets))
 	for _, t := range targets {
 		idSet[t.ID] = true
+		if mid := strings.TrimSpace(t.MessageID); mid != "" {
+			msgIDSet[msgIDKey{acctID: t.AccountID, msgID: mid}] = true
+		}
 	}
 	cur := m.messages.Peek()
 	next := make([]mail.Message, len(cur))
 	copy(next, cur)
+	expandedTargets := make([]mail.Message, 0, len(targets))
+	matchedIDs := make(map[string]bool, len(targets))
+	wantUnread := !read
 	for i := range next {
-		if idSet[next[i].ID] {
-			next[i].Unread = !read
+		match := idSet[next[i].ID]
+		if !match {
+			if mid := strings.TrimSpace(next[i].MessageID); mid != "" {
+				match = msgIDSet[msgIDKey{acctID: next[i].AccountID, msgID: mid}]
+			}
+		}
+		if match {
+			next[i].Unread = wantUnread
+			matchedIDs[next[i].ID] = true
+			expandedTargets = append(expandedTargets, next[i])
 		}
 	}
 	m.messages.Set(next)
 	if read {
-		m.removeUnreadSticky(idSet)
+		m.removeUnreadSticky(matchedIDs)
 	}
-	if m.engine != nil {
-		for _, t := range targets {
-			if t.Provider != mail.ProviderDemo {
-				m.engine.SetReadLocal(t.AccountID, t.RemoteID, read)
-			}
-		}
-		cpTargets := append([]mail.Message(nil), targets...)
-		go func() {
-			for _, t := range cpTargets {
-				if t.Provider == mail.ProviderDemo {
-					continue
-				}
-				ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-				if err := m.engine.SetRead(ctx, t.AccountID, t.RemoteID, read); err != nil {
-					log.Printf("[mail] 远端切换已读状态失败: %v", err)
-				}
-				cancel()
-			}
-		}()
+	if len(expandedTargets) == 0 {
+		expandedTargets = targets
 	}
+	m.setReadBatchLocalByAccount(expandedTargets, read)
+	m.syncReadTargetsRemoteState(expandedTargets, read)
 	if len(targets) > 1 {
 		if read {
 			m.Notify(fmt.Sprintf("已将 %d 封邮件标记为已读", len(targets)))

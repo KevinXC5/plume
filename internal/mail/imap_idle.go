@@ -2,7 +2,11 @@ package mail
 
 import (
 	"context"
+	"encoding/binary"
+	"hash/fnv"
+	"io"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -103,10 +107,16 @@ func (p *IMAPProvider) runIdleSession(ctx context.Context, reconnected bool, onC
 		}
 	}
 
+	const (
+		// 轻量未读指纹探测覆盖收件箱最新 200 封序号，既能实时捕捉跨设备标已读/未读变化，又保持单次响应极小。
+		imapIdleUnseenProbeWindow uint32 = 200
+	)
 	var (
-		stateMu         sync.Mutex
-		lastNumMessages uint32
-		initialized     bool
+		stateMu          sync.Mutex
+		lastNumMessages  uint32
+		initialized      bool
+		hasUnseenDigest  bool
+		lastUnseenDigest uint64
 	)
 
 	handler := &imapclient.UnilateralDataHandler{
@@ -139,6 +149,37 @@ func (p *IMAPProvider) runIdleSession(ctx context.Context, reconnected bool, onC
 			}
 			stateMu.Unlock()
 			triggerNotify()
+		},
+		Fetch: func(msg *imapclient.FetchMessageData) {
+			if msg == nil {
+				return
+			}
+			// 完整消费单向 FETCH 数据项，既能立即捕捉他端标已读/标星推送，又不阻塞底层读循环。
+			sawFlags := false
+			for {
+				item := msg.Next()
+				if item == nil {
+					break
+				}
+				switch v := item.(type) {
+				case imapclient.FetchItemDataFlags:
+					sawFlags = true
+				case imapclient.FetchItemDataBodySection:
+					if v.Literal != nil {
+						_, _ = io.Copy(io.Discard, v.Literal)
+					}
+				case imapclient.FetchItemDataBinarySection:
+					if v.Literal != nil {
+						_, _ = io.Copy(io.Discard, v.Literal)
+					}
+				}
+			}
+			stateMu.Lock()
+			inited := initialized
+			stateMu.Unlock()
+			if inited && sawFlags {
+				triggerNotify()
+			}
 		},
 	}
 
@@ -218,12 +259,22 @@ func (p *IMAPProvider) runIdleSession(ctx context.Context, reconnected bool, onC
 		// 清空本轮 Select 响应期间可能产生的旧通道信号
 		drainSignal(notifyCh)
 
+		// 轻量探测最新 200 封未读 UID 指纹：兼顾 IDLE 4 分钟续期与不推送单向 FETCH FLAGS 的服务器。
+		unseenChanged := false
+		if digest, ok := probeRecentUnseenDigest(ctx, c, conn, sel.NumMessages, imapIdleUnseenProbeWindow); ok {
+			if hasUnseenDigest && digest != lastUnseenDigest {
+				unseenChanged = true
+			}
+			lastUnseenDigest = digest
+			hasUnseenDigest = true
+		}
+
 		if needReconnectSync {
 			needReconnectSync = false
 			if onChange != nil {
 				onChange()
 			}
-		} else if !firstSelect && sel.NumMessages != prevNum {
+		} else if !firstSelect && (sel.NumMessages != prevNum || unseenChanged) {
 			if onChange != nil {
 				onChange()
 			}
@@ -257,15 +308,32 @@ func (p *IMAPProvider) runIdleSession(ctx context.Context, reconnected bool, onC
 			if err != nil {
 				return stable, err
 			}
+			stateMu.Lock()
+			curNum := lastNumMessages
+			stateMu.Unlock()
+			noopChanged := false
 			select {
 			case <-notifyCh:
+				noopChanged = true
+			default:
+			}
+			// 若服务端在 NOOP 响应中未主动回推 FETCH FLAGS，通过极轻量的 UID SEARCH UNSEEN 指纹比对感知他端已读变化。
+			if !noopChanged {
+				if digest, ok := probeRecentUnseenDigest(ctx, c, conn, curNum, imapIdleUnseenProbeWindow); ok {
+					if hasUnseenDigest && digest != lastUnseenDigest {
+						noopChanged = true
+					}
+					lastUnseenDigest = digest
+					hasUnseenDigest = true
+				}
+			}
+			if noopChanged {
 				if onChange != nil {
 					onChange()
 				}
 				if !sleepWithContext(ctx, imapIdleDebounce) {
 					return stable, ctx.Err()
 				}
-			default:
 			}
 			continue
 		}
@@ -357,4 +425,54 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 	case <-t.C:
 		return true
 	}
+}
+
+// hashUnseenUIDs 将一组未读 UID 规范化排序后计算稳定指纹，用于快速检测跨设备已读/未读状态变更。
+func hashUnseenUIDs(uids []imap.UID) uint64 {
+	if len(uids) == 0 {
+		return 0
+	}
+	cp := make([]uint32, len(uids))
+	for i, u := range uids {
+		cp[i] = uint32(u)
+	}
+	sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
+	h := fnv.New64a()
+	var buf [4]byte
+	binary.LittleEndian.PutUint32(buf[:], uint32(len(cp)))
+	_, _ = h.Write(buf[:])
+	for _, u := range cp {
+		binary.LittleEndian.PutUint32(buf[:], u)
+		_, _ = h.Write(buf[:])
+	}
+	return h.Sum64()
+}
+
+// probeRecentUnseenDigest 在当前已 SELECT 的 INBOX 上执行轻量 UID SEARCH UNSEEN（仅覆盖最新 window 封），
+// 返回未读集合指纹；服务端不支持或命令失败时静默回退返回 false，绝不中断实时监听。
+func probeRecentUnseenDigest(ctx context.Context, c *imapclient.Client, conn deadlineCloser, numMessages, window uint32) (uint64, bool) {
+	if c == nil || ctx.Err() != nil {
+		return 0, false
+	}
+	if numMessages == 0 {
+		return 0, true
+	}
+	start := uint32(1)
+	if window > 0 && numMessages > window {
+		start = numMessages - window + 1
+	}
+	var seqSet imap.SeqSet
+	seqSet.AddRange(start, numMessages)
+	applyConnDeadline(ctx, conn, imapIdleCmdTimeout)
+	data, err := c.UIDSearch(&imap.SearchCriteria{
+		SeqNum:  []imap.SeqSet{seqSet},
+		NotFlag: []imap.Flag{imap.FlagSeen},
+	}, nil).Wait()
+	if conn != nil {
+		_ = conn.SetDeadline(time.Time{})
+	}
+	if err != nil || data == nil {
+		return 0, false
+	}
+	return hashUnseenUIDs(data.AllUIDs()), true
 }

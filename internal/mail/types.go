@@ -200,6 +200,7 @@ type SyncOptions struct {
 type SyncResult struct {
 	Folders       []Folder  `json:"folders"`
 	Messages      []Message `json:"messages"`
+	UpdatedOlder  []Message `json:"updatedOlder,omitempty"`  // 本次同步顺带校验更新状态的窗口外历史未读邮件（不改动分页游标）
 	NextPageToken string    `json:"nextPageToken,omitempty"`
 	SyncedAt      time.Time `json:"syncedAt"`
 	TotalMessages uint32    `json:"totalMessages,omitempty"` // 远端文件夹总邮件数

@@ -933,6 +933,10 @@ func Run(opts RunOptions) error {
 			// 绑定新邮件到达回调（由 IMAP IDLE 实时推送、后台定时同步与手动刷新统一去重触发）：
 			// 毫秒级刷新列表，并按窗口前后台状态智能分流应用内弹窗与系统桌面通知，避免双重提醒重叠
 			pushCtx, pushCancel := context.WithCancel(context.Background())
+			// 绑定实时推送通用数据变更回调（涵盖另一台设备标已读、标星、删信等无新未读邮件的场景）
+			engine.SetOnDataChanged(func() {
+				model.reloadFromEngine()
+			})
 			engine.SetOnNewMail(func(ev mail.NewMailEvent) {
 				model.reloadFromEngine()
 				if len(ev.Messages) == 0 {

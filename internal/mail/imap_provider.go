@@ -976,14 +976,37 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 					messages = make([]Message, 0, len(windowUIDs))
 					canUseCache := len(opts.CachedUIDs) > 0 &&
 						(opts.CachedUIDValidity == 0 || sel.UIDValidity == 0 || opts.CachedUIDValidity == sel.UIDValidity)
-					var missingUIDs []imap.UID
+					var (
+						missingUIDs   []imap.UID
+						cachedHitUIDs []imap.UID
+					)
 					if canUseCache {
 						for _, u := range windowUIDs {
-							if cached, ok := opts.CachedUIDs[uint32(u)]; ok {
-								messages = append(messages, cached)
-								reusedCount++
+							if _, ok := opts.CachedUIDs[uint32(u)]; ok {
+								cachedHitUIDs = append(cachedHitUIDs, u)
 							} else {
 								missingUIDs = append(missingUIDs, u)
+							}
+						}
+						if len(cachedHitUIDs) > 0 {
+							var hitSet imap.UIDSet
+							hitSet.AddNum(cachedHitUIDs...)
+							applyConnDeadline(ctx, conn, 15*time.Second)
+							flagMetas, ferr := collectFetchSafe(ctx, c.Fetch(hitSet, &imap.FetchOptions{
+								UID:   true,
+								Flags: true,
+							}))
+							var refreshed map[uint32]Message
+							if ferr == nil {
+								refreshed = applyFetchedFlagsToCached(flagMetas, opts.CachedUIDs, targetBox, folderRole)
+							}
+							for _, u := range cachedHitUIDs {
+								if upd, ok := refreshed[uint32(u)]; ok {
+									messages = append(messages, upd)
+								} else if cached, ok := opts.CachedUIDs[uint32(u)]; ok {
+									messages = append(messages, cached)
+								}
+								reusedCount++
 							}
 						}
 					} else {
@@ -1136,9 +1159,42 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 				oldestUID = minUIDInMessages(messages, targetBox)
 				hasMore = start > 1
 			}
+			var updatedOlder []Message
+			// 常规最新窗口同步时，顺带对窗口之外本地仍标记未读的历史 UID 发一次极轻量的 UID FETCH (UID FLAGS)，
+			// 确保即使今日收信超过单次同步上限，另一台设备标为已读的较早邮件也能准确同步。
+			if opts.BeforeSeq == 0 && opts.BeforeUID == 0 && oldestUID > 1 && len(opts.CachedUIDs) > 0 &&
+				(opts.CachedUIDValidity == 0 || sel.UIDValidity == 0 || opts.CachedUIDValidity == sel.UIDValidity) && ctx.Err() == nil {
+				olderUIDs := collectOlderUnreadUIDs(opts.CachedUIDs, oldestUID, 200)
+				for pos := 0; pos < len(olderUIDs) && ctx.Err() == nil; pos += imapBatchOpChunkSize {
+					endPos := min(pos+imapBatchOpChunkSize, len(olderUIDs))
+					var uidSet imap.UIDSet
+					uidSet.AddNum(olderUIDs[pos:endPos]...)
+					applyConnDeadline(ctx, conn, 15*time.Second)
+					flagMetas, ferr := collectFetchSafe(ctx, c.Fetch(uidSet, &imap.FetchOptions{
+						UID:   true,
+						Flags: true,
+					}))
+					if ferr != nil {
+						log.Printf("[mail] 校验窗口外历史未读标志失败 (folder=%q): %v", targetBox, ferr)
+						break
+					}
+					refreshed := applyFetchedFlagsToCached(flagMetas, opts.CachedUIDs, targetBox, folderRole)
+					for _, u := range olderUIDs[pos:endPos] {
+						upd, ok := refreshed[uint32(u)]
+						if !ok {
+							continue
+						}
+						prev := opts.CachedUIDs[uint32(u)]
+						if upd.Unread != prev.Unread || upd.Starred != prev.Starred {
+							updatedOlder = append(updatedOlder, upd)
+						}
+					}
+				}
+			}
 			result = &SyncResult{
 				Folders:       folders,
 				Messages:      messages,
+				UpdatedOlder:  updatedOlder,
 				SyncedAt:      time.Now(),
 				TotalMessages: sel.NumMessages,
 				OldestSeq:     oldestSeq,
@@ -1221,6 +1277,62 @@ func planIncrementalWindow(
 		}
 	}
 	return reused, missingSeqs
+}
+
+// collectOlderUnreadUIDs 收集处于当前最新同步窗口之外（UID < minWindowUID）且本地仍标记为未读的缓存 UID，
+// 按 UID 降序优先返回最新的最多 maxCount 条，供同步时顺带执行轻量 FLAGS 校验。
+func collectOlderUnreadUIDs(cachedUIDs map[uint32]Message, minWindowUID uint32, maxCount int) []imap.UID {
+	if len(cachedUIDs) == 0 || minWindowUID <= 1 || maxCount <= 0 {
+		return nil
+	}
+	uids := make([]uint32, 0)
+	for uid, msg := range cachedUIDs {
+		if uid > 0 && uid < minWindowUID && msg.Unread && !msg.Deleted {
+			uids = append(uids, uid)
+		}
+	}
+	if len(uids) == 0 {
+		return nil
+	}
+	sort.Slice(uids, func(i, j int) bool { return uids[i] > uids[j] })
+	if len(uids) > maxCount {
+		uids = uids[:maxCount]
+	}
+	out := make([]imap.UID, len(uids))
+	for i, u := range uids {
+		out[i] = imap.UID(u)
+	}
+	return out
+}
+
+// applyFetchedFlagsToCached 将服务端返回的最新 UID+FLAGS 合并到本地缓存邮件副本中，刷新已读与红旗状态。
+func applyFetchedFlagsToCached(
+	metas []*imapclient.FetchMessageBuffer,
+	cachedUIDs map[uint32]Message,
+	targetBox string,
+	folderRole FolderRole,
+) map[uint32]Message {
+	if len(metas) == 0 || len(cachedUIDs) == 0 {
+		return nil
+	}
+	out := make(map[uint32]Message, len(metas))
+	for _, item := range metas {
+		if item == nil || item.UID == 0 {
+			continue
+		}
+		cached, ok := cachedUIDs[uint32(item.UID)]
+		if !ok {
+			continue
+		}
+		cp := cached
+		cp.Unread = !slices.Contains(item.Flags, imap.FlagSeen)
+		cp.Starred = slices.Contains(item.Flags, imap.FlagFlagged) || folderRole == RoleStarred
+		if targetBox != "" && !slices.Contains(cp.FolderIDs, targetBox) {
+			cp.FolderIDs = append(append([]string(nil), cp.FolderIDs...), targetBox)
+		}
+		out[uint32(item.UID)] = cp
+	}
+	return out
 }
 
 // searchMailboxHeadersLocked 优先查询邮件头索引（Subject/From/To/Cc），在主流 IMAP 服务器上可毫秒级返回。
@@ -1756,7 +1868,9 @@ func (p *IMAPProvider) storeFlag(ctx context.Context, remoteID string, flag imap
 	if err != nil {
 		return err
 	}
-	return p.withPriorityClient(ctx, func(c *imapclient.Client) error {
+	// +FLAGS / -FLAGS 属于严格幂等操作，走 withPriorityReadConn 允许复用连接遇传输断连时自动重连重试一次。
+	return p.withPriorityReadConn(ctx, func(c *imapclient.Client, conn deadlineCloser) error {
+		applyConnDeadline(ctx, conn, 15*time.Second)
 		if _, err := c.Select(box, nil).Wait(); err != nil {
 			return err
 		}
@@ -1766,6 +1880,7 @@ func (p *IMAPProvider) storeFlag(ctx context.Context, remoteID string, flag imap
 		if add {
 			op = imap.StoreFlagsAdd
 		}
+		applyConnDeadline(ctx, conn, 15*time.Second)
 		return c.Store(uidSet, &imap.StoreFlags{
 			Op:     op,
 			Silent: true,
@@ -1776,6 +1891,89 @@ func (p *IMAPProvider) storeFlag(ctx context.Context, remoteID string, flag imap
 
 func (p *IMAPProvider) SetRead(ctx context.Context, remoteID string, read bool) error {
 	return p.storeFlag(ctx, remoteID, imap.FlagSeen, read)
+}
+
+// SetReadBatch 按文件夹聚合 UID，单次 SELECT 后按每批 100 封使用 UID STORE 批量标记已读/未读，
+// 返回本次已成功确认提交到远端的 remoteID 列表，大幅降低批量标已读的网络往返与丢单风险。
+func (p *IMAPProvider) SetReadBatch(ctx context.Context, remoteIDs []string, read bool) ([]string, error) {
+	if len(remoteIDs) == 0 {
+		return nil, nil
+	}
+	boxOrder, byBox, parseErr := groupRemoteIDsByBox(remoteIDs)
+	if len(boxOrder) == 0 {
+		return nil, parseErr
+	}
+	op := imap.StoreFlagsDel
+	if read {
+		op = imap.StoreFlagsAdd
+	}
+	doneSet := make(map[string]bool, len(remoteIDs))
+	succeeded := make([]string, 0, len(remoteIDs))
+	firstErr := parseErr
+	err := p.withPriorityReadConn(ctx, func(c *imapclient.Client, conn deadlineCloser) error {
+		for _, box := range boxOrder {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			// 若复用连接重试时该目录已全部处理完毕，直接跳过
+			items := byBox[box]
+			pending := make([]imapBoxUIDItem, 0, len(items))
+			for _, it := range items {
+				if !doneSet[it.remoteID] {
+					pending = append(pending, it)
+				}
+			}
+			if len(pending) == 0 {
+				continue
+			}
+			applyConnDeadline(ctx, conn, 15*time.Second)
+			if _, err := c.Select(box, nil).Wait(); err != nil {
+				if isRetryableIMAPErr(err) {
+					return err
+				}
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			for start := 0; start < len(pending); start += imapBatchOpChunkSize {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				end := min(start+imapBatchOpChunkSize, len(pending))
+				chunk := pending[start:end]
+				var uidSet imap.UIDSet
+				for _, it := range chunk {
+					uidSet.AddNum(it.uid)
+				}
+				applyConnDeadline(ctx, conn, 20*time.Second)
+				if err := c.Store(uidSet, &imap.StoreFlags{
+					Op:     op,
+					Silent: true,
+					Flags:  []imap.Flag{imap.FlagSeen},
+				}, nil).Close(); err != nil {
+					if isRetryableIMAPErr(err) {
+						return err
+					}
+					if firstErr == nil {
+						firstErr = err
+					}
+					continue
+				}
+				for _, it := range chunk {
+					if !doneSet[it.remoteID] {
+						doneSet[it.remoteID] = true
+						succeeded = append(succeeded, it.remoteID)
+					}
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return succeeded, err
+	}
+	return succeeded, firstErr
 }
 
 func (p *IMAPProvider) SetStarred(ctx context.Context, remoteID string, starred bool) error {

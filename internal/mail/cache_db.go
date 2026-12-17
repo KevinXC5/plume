@@ -244,6 +244,15 @@ func (m *MailDB) initSchema() error {
 			PRIMARY KEY (account_id, match_key)
 		);`,
 
+		`CREATE TABLE IF NOT EXISTS pending_read_ops (
+			account_id TEXT NOT NULL,
+			remote_id  TEXT NOT NULL,
+			read       INTEGER NOT NULL DEFAULT 1,
+			updated_at INTEGER NOT NULL DEFAULT 0,
+			retries    INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (account_id, remote_id)
+		);`,
+
 		`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 			message_id UNINDEXED,
 			account_id UNINDEXED,
@@ -1299,6 +1308,14 @@ func (m *MailDB) UpdateReadState(accountID, remoteID string, unread bool, update
 	if m == nil || accountID == "" || remoteID == "" {
 		return nil
 	}
+	return m.UpdateReadStates(accountID, []string{remoteID}, unread, updatedFolders)
+}
+
+// UpdateReadStates 在单个事务中批量更新多封邮件的已读状态及受影响文件夹的未读计数。
+func (m *MailDB) UpdateReadStates(accountID string, remoteIDs []string, unread bool, updatedFolders []Folder) error {
+	if m == nil || accountID == "" || len(remoteIDs) == 0 {
+		return nil
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed || m.db == nil {
@@ -1312,12 +1329,21 @@ func (m *MailDB) UpdateReadState(accountID, remoteID string, unread bool, update
 	defer func() { _ = tx.Rollback() }()
 
 	now := time.Now().UnixNano()
-	if _, err := tx.Exec(
-		`UPDATE messages SET unread = ?, updated_at = ? WHERE account_id = ? AND remote_id = ?`,
-		boolToInt(unread), now, accountID, remoteID,
-	); err != nil {
+	msgStmt, err := tx.Prepare(`UPDATE messages SET unread = ?, updated_at = ? WHERE account_id = ? AND remote_id = ?`)
+	if err != nil {
 		return err
 	}
+	unreadVal := boolToInt(unread)
+	for _, rid := range remoteIDs {
+		if rid == "" {
+			continue
+		}
+		if _, err := msgStmt.Exec(unreadVal, now, accountID, rid); err != nil {
+			_ = msgStmt.Close()
+			return err
+		}
+	}
+	_ = msgStmt.Close()
 	if len(updatedFolders) > 0 {
 		stmt, err := tx.Prepare(`UPDATE folders SET unread = ?, updated_at = ? WHERE account_id = ? AND id = ?`)
 		if err != nil {
@@ -1558,6 +1584,9 @@ func (m *MailDB) DeleteAccountData(accountID string) error {
 	if _, err := tx.Exec(`DELETE FROM trash_origins WHERE account_id = ?`, accountID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM pending_read_ops WHERE account_id = ?`, accountID); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -1615,6 +1644,7 @@ func (m *MailDB) ClearAll() error {
 		`DELETE FROM messages;`,
 		`DELETE FROM folders;`,
 		`DELETE FROM trash_origins;`,
+		`DELETE FROM pending_read_ops;`,
 	} {
 		if _, err := tx.Exec(q); err != nil {
 			_ = tx.Rollback()
@@ -1719,6 +1749,137 @@ func (m *MailDB) LoadTrashOrigins(accountID string) ([]TrashOriginRecord, error)
 			return nil, err
 		}
 		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// PendingReadRecord 表示持久化在本地 SQLite 中、待同步至远端 IMAP 的已读/未读变更记录。
+type PendingReadRecord struct {
+	AccountID string
+	RemoteID  string
+	Read      bool
+	UpdatedAt time.Time
+	Retries   int
+}
+
+// SavePendingReadOps 在单个事务中批量持久化待同步的已读/未读状态变更，避免断网或合盖重启后丢单。
+func (m *MailDB) SavePendingReadOps(ops []PendingReadRecord) error {
+	if m == nil || len(ops) == 0 {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.db == nil {
+		return sql.ErrConnDone
+	}
+	tx, err := m.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.Prepare(`
+		INSERT INTO pending_read_ops (account_id, remote_id, read, updated_at, retries)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(account_id, remote_id) DO UPDATE SET
+			read       = excluded.read,
+			updated_at = excluded.updated_at,
+			retries    = excluded.retries
+	`)
+	if err != nil {
+		return err
+	}
+	for _, op := range ops {
+		if op.AccountID == "" || op.RemoteID == "" {
+			continue
+		}
+		ts := op.UpdatedAt
+		if ts.IsZero() {
+			ts = time.Now()
+		}
+		if _, err := stmt.Exec(op.AccountID, op.RemoteID, boolToInt(op.Read), ts.UnixNano(), op.Retries); err != nil {
+			_ = stmt.Close()
+			return err
+		}
+	}
+	_ = stmt.Close()
+	return tx.Commit()
+}
+
+// DeletePendingReadOps 批量删除已确认同步至远端（或已过期放弃）的待同步已读记录。
+func (m *MailDB) DeletePendingReadOps(accountID string, remoteIDs []string) error {
+	if m == nil || accountID == "" || len(remoteIDs) == 0 {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.db == nil {
+		return sql.ErrConnDone
+	}
+	tx, err := m.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.Prepare(`DELETE FROM pending_read_ops WHERE account_id = ? AND remote_id = ?`)
+	if err != nil {
+		return err
+	}
+	for _, rid := range remoteIDs {
+		if rid == "" {
+			continue
+		}
+		if _, err := stmt.Exec(accountID, rid); err != nil {
+			_ = stmt.Close()
+			return err
+		}
+	}
+	_ = stmt.Close()
+	return tx.Commit()
+}
+
+// LoadPendingReadOps 读取指定账号尚未确认同步到远端的已读/未读记录。
+func (m *MailDB) LoadPendingReadOps(accountID string) ([]PendingReadRecord, error) {
+	if m == nil || accountID == "" {
+		return nil, nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.closed || m.db == nil {
+		return nil, sql.ErrConnDone
+	}
+	rows, err := m.db.Query(`
+		SELECT remote_id, read, updated_at, retries
+		FROM pending_read_ops
+		WHERE account_id = ?
+	`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PendingReadRecord
+	for rows.Next() {
+		var (
+			rid       string
+			readInt   int
+			updatedNs int64
+			retries   int
+		)
+		if err := rows.Scan(&rid, &readInt, &updatedNs, &retries); err != nil {
+			return nil, err
+		}
+		var ts time.Time
+		if updatedNs > 0 {
+			ts = time.Unix(0, updatedNs)
+		}
+		out = append(out, PendingReadRecord{
+			AccountID: accountID,
+			RemoteID:  rid,
+			Read:      readInt != 0,
+			UpdatedAt: ts,
+			Retries:   retries,
+		})
 	}
 	return out, rows.Err()
 }

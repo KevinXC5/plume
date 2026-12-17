@@ -30,6 +30,11 @@ type inboxWatcher interface {
 	WatchInbox(ctx context.Context, onChange func())
 }
 
+// readBatchProvider 由支持按目录批量 UID STORE 已读/未读状态的 Provider（如 IMAPProvider）实现。
+type readBatchProvider interface {
+	SetReadBatch(ctx context.Context, remoteIDs []string, read bool) ([]string, error)
+}
+
 type pushWatcherEntry struct {
 	gen    uint64
 	cancel context.CancelFunc
@@ -39,8 +44,8 @@ const (
 	defaultSyncLimitValue = 50
 	minSyncLimitValue     = 10
 	maxSyncLimitValue     = 500
-	pendingReadMaxRetries = 5
-	pendingReadRetryTTL   = 15 * time.Minute
+	pendingReadMaxRetries = 12
+	pendingReadRetryTTL   = 24 * time.Hour
 )
 
 // pendingReadOp 记录本地已乐观提交但远端尚未确认（或刚确认）的已读/未读状态，
@@ -117,6 +122,7 @@ type Engine struct {
 	pushGen           uint64
 	pushWatchers      map[string]pushWatcherEntry
 	onNewMail         func(NewMailEvent)
+	onDataChanged     func()
 	notifiedRemoteIDs map[string]map[string]struct{} // accountID -> 本次运行已触发过通知的邮件标识去重集
 
 	dataVersion atomic.Uint64 // 单调递增数据版本号，供 UI 拒绝乱序旧快照覆盖新状态
@@ -369,7 +375,37 @@ func (e *Engine) loadCaches() {
 				}
 			}
 		}
+		var expiredPendingIDs []string
+		if pendingOps, perr := e.db.LoadPendingReadOps(acct.ID); perr == nil && len(pendingOps) > 0 {
+			now := time.Now()
+			for _, rec := range pendingOps {
+				if rec.RemoteID == "" {
+					continue
+				}
+				ts := rec.UpdatedAt
+				if ts.IsZero() {
+					ts = now
+				}
+				if now.Sub(ts) > pendingReadRetryTTL || rec.Retries >= pendingReadMaxRetries {
+					expiredPendingIDs = append(expiredPendingIDs, rec.RemoteID)
+					continue
+				}
+				e.pendingReadSeq++
+				e.pendingRead[pendingReadKey(acct.ID, rec.RemoteID)] = pendingReadOp{
+					accountID: acct.ID,
+					remoteID:  rec.RemoteID,
+					read:      rec.Read,
+					seq:       e.pendingReadSeq,
+					updatedAt: ts,
+					failed:    true,
+					retries:   rec.Retries,
+				}
+			}
+		}
 		e.mu.Unlock()
+		if len(expiredPendingIDs) > 0 {
+			_ = e.db.DeletePendingReadOps(acct.ID, expiredPendingIDs)
+		}
 	}
 	if len(allCached) > 0 {
 		e.recordContactsFromMessages(allCached, false)
@@ -1186,32 +1222,48 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 	uidChanged := uidValidityReset.Load()
 
 	folderUnreadDelta := map[string]int{}
-	if syncOpts.Query == "" && len(res.Messages) > 0 {
+	if syncOpts.Query == "" && (len(res.Messages) > 0 || len(res.UpdatedOlder) > 0) {
 		e.mu.Lock()
 		if !e.accountExistsLocked(accountID) {
 			e.mu.Unlock()
 			return nil, context.Canceled
 		}
 		resolvedRes := res.Messages
-		if !uidChanged {
+		if !uidChanged && len(resolvedRes) > 0 {
 			resolvedRes = e.preserveExistingFullBodiesLocked(accountID, res.Messages)
 		}
-		mergeFolderUnreadDelta(folderUnreadDelta, e.applyPendingReadOverridesLocked(accountID, syncStartedAt, resolvedRes, false))
+		if len(resolvedRes) > 0 {
+			mergeFolderUnreadDelta(folderUnreadDelta, e.applyPendingReadOverridesLocked(accountID, syncStartedAt, resolvedRes, false))
+		}
+		resolvedOlder := res.UpdatedOlder
+		if !uidChanged && len(resolvedOlder) > 0 {
+			resolvedOlder = e.preserveExistingFullBodiesLocked(accountID, res.UpdatedOlder)
+			mergeFolderUnreadDelta(folderUnreadDelta, e.applyPendingReadOverridesLocked(accountID, syncStartedAt, resolvedOlder, false))
+		}
 		var changedIdxs []int
-		if uidChanged {
-			changedIdxs = make([]int, len(resolvedRes))
-			for i := range resolvedRes {
-				changedIdxs[i] = i
+		if len(resolvedRes) > 0 {
+			if uidChanged {
+				changedIdxs = make([]int, len(resolvedRes))
+				for i := range resolvedRes {
+					changedIdxs[i] = i
+				}
+			} else {
+				changedIdxs = diffChangedMessageIndices(e.messages[accountID], resolvedRes)
 			}
-		} else {
-			changedIdxs = diffChangedMessageIndices(e.messages[accountID], resolvedRes)
+		}
+		var olderChangedIdxs []int
+		if !uidChanged && len(resolvedOlder) > 0 {
+			olderChangedIdxs = diffChangedMessageIndices(e.messages[accountID], resolvedOlder)
 		}
 		newForContacts := e.filterNewMessagesLocked(accountID, resolvedRes)
 		e.mu.Unlock()
-		if e.db != nil && len(changedIdxs) > 0 {
-			toPersist := make([]Message, len(changedIdxs))
-			for i, idx := range changedIdxs {
-				toPersist[i] = resolvedRes[idx]
+		if e.db != nil && (len(changedIdxs) > 0 || len(olderChangedIdxs) > 0) {
+			toPersist := make([]Message, 0, len(changedIdxs)+len(olderChangedIdxs))
+			for _, idx := range changedIdxs {
+				toPersist = append(toPersist, resolvedRes[idx])
+			}
+			for _, idx := range olderChangedIdxs {
+				toPersist = append(toPersist, resolvedOlder[idx])
 			}
 			if err := e.db.UpsertMessages(toPersist); err != nil {
 				log.Printf("[mail] 写入 SQLite 邮件缓存失败 (account=%s): %v", accountID, err)
@@ -1219,12 +1271,17 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 				for i, idx := range changedIdxs {
 					resolvedRes[idx] = toPersist[i]
 				}
+				base := len(changedIdxs)
+				for i, idx := range olderChangedIdxs {
+					resolvedOlder[idx] = toPersist[base+i]
+				}
 				if len(newForContacts) > 0 {
 					e.recordContactsFromMessages(newForContacts, true)
 				}
 			}
 		}
 		res.Messages = resolvedRes
+		res.UpdatedOlder = resolvedOlder
 	}
 
 	var (
@@ -1238,9 +1295,16 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 		e.mu.Unlock()
 		return nil, context.Canceled
 	}
-	if syncOpts.Query == "" && len(res.Messages) > 0 {
+	if syncOpts.Query == "" && (len(res.Messages) > 0 || len(res.UpdatedOlder) > 0) {
 		prunePending := !isHistoryPaging
-		mergeFolderUnreadDelta(folderUnreadDelta, e.applyPendingReadOverridesLocked(accountID, syncStartedAt, res.Messages, prunePending))
+		if len(res.UpdatedOlder) > 0 && !uidChanged {
+			mergeFolderUnreadDelta(folderUnreadDelta, e.applyPendingReadOverridesLocked(accountID, syncStartedAt, res.UpdatedOlder, false))
+		}
+		if len(res.Messages) > 0 {
+			mergeFolderUnreadDelta(folderUnreadDelta, e.applyPendingReadOverridesLocked(accountID, syncStartedAt, res.Messages, prunePending))
+		} else if prunePending {
+			e.pruneCompletedPendingReadsLocked(accountID, syncStartedAt)
+		}
 	} else if syncOpts.Query == "" && !isHistoryPaging {
 		e.pruneCompletedPendingReadsLocked(accountID, syncStartedAt)
 	}
@@ -1308,6 +1372,9 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 				nextMsgs = mergeFolderMessages(cleared, res.Messages)
 			} else {
 				nextMsgs = replaceLatestFolderWindow(prevMsgs, targetBox, res.Messages, res.HasMore)
+				if len(res.UpdatedOlder) > 0 {
+					nextMsgs = applyOlderMessageFlagUpdates(nextMsgs, res.UpdatedOlder)
+				}
 				nextMsgs = e.reconcilePendingMovesLocked(accountID, targetBox, res.Messages, nextMsgs)
 			}
 			e.messages[accountID] = nextMsgs
@@ -1822,6 +1889,26 @@ func (e *Engine) SyncAllStream(ctx context.Context, onBatch func()) (syncedCount
 				syncedCount++
 			}
 			mu.Unlock()
+
+			// 若该账号本地存在含未读邮件的非收件箱活跃目录（如自动归类或服务端过滤的自定义文件夹），
+			// 顺带执行轻量增量同步，确保另一台设备标为已读后这些目录也能及时同步。
+			if err == nil && ctx.Err() == nil {
+				for _, fid := range e.activeUnreadNonInboxFolders(acctID, 8) {
+					if ctx.Err() != nil {
+						break
+					}
+					subCtx, subCancel := context.WithTimeout(ctx, 15*time.Second)
+					_, subErr := e.SyncAccount(subCtx, acctID, SyncOptions{
+						FolderID:   fid,
+						MaxResults: e.DefaultSyncLimit(),
+						OnBatch:    batchFn,
+					})
+					subCancel()
+					if subErr != nil && !errors.Is(subErr, context.Canceled) {
+						log.Printf("[mail] 顺带同步未读子目录失败 (account=%s folder=%q): %v", acctID, fid, subErr)
+					}
+				}
+			}
 		}()
 	}
 	wg.Wait()
@@ -2085,6 +2172,78 @@ func replaceLatestFolderWindow(existing []Message, folderID string, incoming []M
 	return mergeFolderMessages(kept, resolvedIncoming)
 }
 
+// applyOlderMessageFlagUpdates 将窗口外历史邮件的最新已读/红旗标志原地合入现有缓存，不改变列表成员集合与分页游标。
+func applyOlderMessageFlagUpdates(existing []Message, updates []Message) []Message {
+	if len(existing) == 0 || len(updates) == 0 {
+		return existing
+	}
+	byID := make(map[string]Message, len(updates))
+	for _, m := range updates {
+		byID[m.ID] = m
+	}
+	out := append([]Message(nil), existing...)
+	for i := range out {
+		if upd, ok := byID[out[i].ID]; ok {
+			out[i].Unread = upd.Unread
+			out[i].Starred = upd.Starred
+		}
+	}
+	return out
+}
+
+// activeUnreadNonInboxFolders 返回指定账号本地缓存中仍包含未读邮件的非收件箱活跃目录列表
+// （排除废纸篓、垃圾箱、已发送与草稿箱），供定时同步顺带核对这些目录的跨设备已读状态。
+func (e *Engine) activeUnreadNonInboxFolders(accountID string, maxFolders int) []string {
+	if accountID == "" || maxFolders <= 0 {
+		return nil
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	roleByID := make(map[string]FolderRole, len(e.folders[accountID]))
+	for _, f := range e.folders[accountID] {
+		roleByID[f.ID] = f.Role
+	}
+	unreadByFolder := make(map[string]int)
+	for _, m := range e.messages[accountID] {
+		if !m.Unread || m.Deleted {
+			continue
+		}
+		for _, fid := range m.FolderIDs {
+			fid = strings.TrimSpace(fid)
+			if fid == "" || strings.EqualFold(fid, "INBOX") {
+				continue
+			}
+			role := roleByID[fid]
+			if role == "" {
+				role = m.FolderRole
+			}
+			switch role {
+			case RoleInbox, RoleTrash, RoleSpam, RoleSent, RoleDrafts:
+				continue
+			}
+			unreadByFolder[fid]++
+		}
+	}
+	if len(unreadByFolder) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(unreadByFolder))
+	for fid := range unreadByFolder {
+		out = append(out, fid)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if unreadByFolder[out[i]] != unreadByFolder[out[j]] {
+			return unreadByFolder[out[i]] > unreadByFolder[out[j]]
+		}
+		return out[i] < out[j]
+	})
+	if len(out) > maxFolders {
+		out = out[:maxFolders]
+	}
+	return out
+}
+
 func mergeMessages(existing, incoming []Message) []Message {
 	return mergeFolderMessages(existing, incoming)
 }
@@ -2267,32 +2426,70 @@ func (e *Engine) pruneCompletedPendingReadsLocked(accountID string, syncStartedA
 }
 
 func (e *Engine) finishPendingRead(accountID, remoteID string, seq uint64, succeeded bool) {
-	key := pendingReadKey(accountID, remoteID)
+	e.finishPendingReads(accountID, map[string]uint64{remoteID: seq}, succeeded)
+}
+
+func (e *Engine) finishPendingReads(accountID string, seqByRemote map[string]uint64, succeeded bool) {
+	if accountID == "" || len(seqByRemote) == 0 {
+		return
+	}
+	var (
+		toDelete  []string
+		toPersist []PendingReadRecord
+	)
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	cur, ok := e.pendingRead[key]
-	if !ok || cur.seq != seq {
-		return
-	}
-	cur.inFlight = false
-	if succeeded {
-		cur.failed = false
-		cur.syncedAt = time.Now()
+	now := time.Now()
+	for remoteID, seq := range seqByRemote {
+		if remoteID == "" {
+			continue
+		}
+		key := pendingReadKey(accountID, remoteID)
+		cur, ok := e.pendingRead[key]
+		if !ok || cur.seq != seq {
+			continue
+		}
+		cur.inFlight = false
+		if succeeded {
+			cur.failed = false
+			cur.syncedAt = now
+			e.pendingRead[key] = cur
+			toDelete = append(toDelete, remoteID)
+			continue
+		}
+		cur.retries++
+		if cur.retries >= pendingReadMaxRetries {
+			delete(e.pendingRead, key)
+			toDelete = append(toDelete, remoteID)
+			continue
+		}
+		cur.failed = true
 		e.pendingRead[key] = cur
-		return
+		toPersist = append(toPersist, PendingReadRecord{
+			AccountID: cur.accountID,
+			RemoteID:  cur.remoteID,
+			Read:      cur.read,
+			UpdatedAt: cur.updatedAt,
+			Retries:   cur.retries,
+		})
 	}
-	cur.retries++
-	if cur.retries >= pendingReadMaxRetries {
-		delete(e.pendingRead, key)
-		return
+	e.mu.Unlock()
+
+	if e.db != nil {
+		if len(toDelete) > 0 {
+			_ = e.db.DeletePendingReadOps(accountID, toDelete)
+		}
+		if len(toPersist) > 0 {
+			_ = e.db.SavePendingReadOps(toPersist)
+		}
 	}
-	cur.failed = true
-	e.pendingRead[key] = cur
 }
 
 func (e *Engine) flushFailedPendingReads(ctx context.Context, accountID string, prov Provider) {
 	now := time.Now()
-	var ops []pendingReadOp
+	var (
+		ops       []pendingReadOp
+		expiredID []string
+	)
 	e.mu.Lock()
 	for key, op := range e.pendingRead {
 		if op.accountID != accountID || !op.failed || op.inFlight {
@@ -2300,6 +2497,7 @@ func (e *Engine) flushFailedPendingReads(ctx context.Context, accountID string, 
 		}
 		if now.Sub(op.updatedAt) > pendingReadRetryTTL || op.retries >= pendingReadMaxRetries {
 			delete(e.pendingRead, key)
+			expiredID = append(expiredID, op.remoteID)
 			continue
 		}
 		op.inFlight = true
@@ -2309,23 +2507,93 @@ func (e *Engine) flushFailedPendingReads(ctx context.Context, accountID string, 
 	}
 	e.mu.Unlock()
 
+	if e.db != nil && len(expiredID) > 0 {
+		_ = e.db.DeletePendingReadOps(accountID, expiredID)
+	}
 	if len(ops) == 0 {
+		return
+	}
+
+	restoreOnCancel := func(rem []pendingReadOp) {
+		e.mu.Lock()
+		for _, op := range rem {
+			key := pendingReadKey(op.accountID, op.remoteID)
+			if cur, ok := e.pendingRead[key]; ok && cur.seq == op.seq {
+				cur.inFlight = false
+				cur.failed = true
+				e.pendingRead[key] = cur
+			}
+		}
+		e.mu.Unlock()
+	}
+
+	// 若 Provider 支持批量 SetReadBatch，按目标状态分组一次批量补发，避免重启/断网恢复后逐条排队超时。
+	if batchProv, ok := prov.(readBatchProvider); ok && len(ops) > 1 {
+		var readOps, unreadOps []pendingReadOp
+		for _, op := range ops {
+			if op.read {
+				readOps = append(readOps, op)
+			} else {
+				unreadOps = append(unreadOps, op)
+			}
+		}
+		runGroup := func(group []pendingReadOp, read bool) bool {
+			if len(group) == 0 {
+				return true
+			}
+			if ctx.Err() != nil {
+				restoreOnCancel(group)
+				return false
+			}
+			rids := make([]string, len(group))
+			seqByRemote := make(map[string]uint64, len(group))
+			for i, op := range group {
+				rids[i] = op.remoteID
+				seqByRemote[op.remoteID] = op.seq
+			}
+			opCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			doneIDs, err := batchProv.SetReadBatch(opCtx, rids, read)
+			cancel()
+			if len(doneIDs) > 0 {
+				doneSeq := make(map[string]uint64, len(doneIDs))
+				for _, rid := range doneIDs {
+					if seq, exists := seqByRemote[rid]; exists {
+						doneSeq[rid] = seq
+						delete(seqByRemote, rid)
+					}
+				}
+				e.finishPendingReads(accountID, doneSeq, true)
+			}
+			if len(seqByRemote) > 0 {
+				if ctx.Err() != nil {
+					var rem []pendingReadOp
+					for _, op := range group {
+						if _, left := seqByRemote[op.remoteID]; left {
+							rem = append(rem, op)
+						}
+					}
+					restoreOnCancel(rem)
+					return false
+				}
+				if err != nil {
+					log.Printf("[mail] 同步前批量补发远端已读状态部分失败: %v", err)
+				}
+				e.finishPendingReads(accountID, seqByRemote, false)
+			}
+			return true
+		}
+		if !runGroup(readOps, true) {
+			restoreOnCancel(unreadOps)
+			return
+		}
+		runGroup(unreadOps, false)
 		return
 	}
 
 	for idx, op := range ops {
 		if ctx.Err() != nil {
 			// 外层同步已取消时，将剩余未补发的条目放回待重试队列且不消耗重试次数
-			e.mu.Lock()
-			for _, rem := range ops[idx:] {
-				key := pendingReadKey(rem.accountID, rem.remoteID)
-				if cur, ok := e.pendingRead[key]; ok && cur.seq == rem.seq {
-					cur.inFlight = false
-					cur.failed = true
-					e.pendingRead[key] = cur
-				}
-			}
-			e.mu.Unlock()
+			restoreOnCancel(ops[idx:])
 			return
 		}
 		opCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -2341,78 +2609,120 @@ func (e *Engine) flushFailedPendingReads(ctx context.Context, accountID string, 
 }
 
 // SetReadLocal 立即同步更新引擎内存与本地缓存中的已读状态及对应目录未读计数，
-// 并登记待同步保护，防止在远端 IMAP 标记完成前被补拉正文或后台同步回滚为未读。
+// 并登记持久化待同步保护，防止在远端 IMAP 标记完成前被补拉正文或后台同步回滚为未读。
 func (e *Engine) SetReadLocal(accountID, remoteID string, read bool) {
 	e.setReadLocal(accountID, remoteID, read)
+}
+
+// SetReadBatchLocal 批量乐观更新多封邮件的本地已读状态并单事务持久化待同步队列。
+func (e *Engine) SetReadBatchLocal(accountID string, remoteIDs []string, read bool) {
+	e.setReadBatchLocal(accountID, remoteIDs, read)
 }
 
 func (e *Engine) setReadLocal(accountID, remoteID string, read bool) uint64 {
 	if accountID == "" || remoteID == "" {
 		return 0
 	}
+	seqs := e.setReadBatchLocal(accountID, []string{remoteID}, read)
+	return seqs[remoteID]
+}
+
+func (e *Engine) setReadBatchLocal(accountID string, remoteIDs []string, read bool) map[string]uint64 {
+	if accountID == "" || len(remoteIDs) == 0 {
+		return nil
+	}
+	dedup := make([]string, 0, len(remoteIDs))
+	seen := make(map[string]bool, len(remoteIDs))
+	for _, rid := range remoteIDs {
+		if rid == "" || seen[rid] {
+			continue
+		}
+		seen[rid] = true
+		dedup = append(dedup, rid)
+	}
+	if len(dedup) == 0 {
+		return nil
+	}
+
+	now := time.Now()
+	seqs := make(map[string]uint64, len(dedup))
+	persistOps := make([]PendingReadRecord, 0, len(dedup))
+
 	e.mu.Lock()
-	e.pendingReadSeq++
-	opSeq := e.pendingReadSeq
-	key := pendingReadKey(accountID, remoteID)
-	e.pendingRead[key] = pendingReadOp{
-		accountID: accountID,
-		remoteID:  remoteID,
-		read:      read,
-		seq:       opSeq,
-		updatedAt: time.Now(),
-		inFlight:  true,
+	for _, rid := range dedup {
+		e.pendingReadSeq++
+		opSeq := e.pendingReadSeq
+		seqs[rid] = opSeq
+		key := pendingReadKey(accountID, rid)
+		e.pendingRead[key] = pendingReadOp{
+			accountID: accountID,
+			remoteID:  rid,
+			read:      read,
+			seq:       opSeq,
+			updatedAt: now,
+			inFlight:  true,
+		}
+		persistOps = append(persistOps, PendingReadRecord{
+			AccountID: accountID,
+			RemoteID:  rid,
+			Read:      read,
+			UpdatedAt: now,
+		})
 	}
 
 	list := e.messages[accountID]
 	changed := false
-	var affectedFolders []string
-	var delta int
+	folderDeltas := make(map[string]int)
+	wantUnread := !read
 	next := make([]Message, len(list))
 	copy(next, list)
 	for i := range next {
-		if next[i].RemoteID == remoteID {
-			wantUnread := !read
-			if next[i].Unread != wantUnread {
-				if wantUnread {
-					delta = 1
-				} else {
-					delta = -1
-				}
-				next[i].Unread = wantUnread
-				affectedFolders = append(affectedFolders, next[i].FolderIDs...)
-				changed = true
+		if !seen[next[i].RemoteID] {
+			continue
+		}
+		if next[i].Unread != wantUnread {
+			d := -1
+			if wantUnread {
+				d = 1
 			}
+			next[i].Unread = wantUnread
+			for _, fid := range next[i].FolderIDs {
+				folderDeltas[fid] += d
+			}
+			changed = true
 		}
 	}
-	if !changed {
-		e.mu.Unlock()
-		return opSeq
-	}
-	e.messages[accountID] = next
-	e.bumpDataVersion()
 	var updatedFolders []Folder
-	if delta != 0 && len(affectedFolders) > 0 {
-		folders := append([]Folder(nil), e.folders[accountID]...)
-		for i := range folders {
-			if slices.Contains(affectedFolders, folders[i].ID) {
-				folders[i].Unread += delta
-				if folders[i].Unread < 0 {
-					folders[i].Unread = 0
+	if changed {
+		e.messages[accountID] = next
+		e.bumpDataVersion()
+		if len(folderDeltas) > 0 {
+			folders := append([]Folder(nil), e.folders[accountID]...)
+			for i := range folders {
+				if d := folderDeltas[folders[i].ID]; d != 0 {
+					folders[i].Unread += d
+					if folders[i].Unread < 0 {
+						folders[i].Unread = 0
+					}
+					updatedFolders = append(updatedFolders, folders[i])
 				}
-				updatedFolders = append(updatedFolders, folders[i])
 			}
+			e.folders[accountID] = folders
 		}
-		e.folders[accountID] = folders
 	}
 	e.mu.Unlock()
+
 	if e.db != nil {
-		_ = e.db.UpdateReadState(accountID, remoteID, !read, updatedFolders)
+		if changed {
+			_ = e.db.UpdateReadStates(accountID, dedup, wantUnread, updatedFolders)
+		}
+		_ = e.db.SavePendingReadOps(persistOps)
 	}
-	return opSeq
+	return seqs
 }
 
 func (e *Engine) SetRead(ctx context.Context, accountID, remoteID string, read bool) error {
-	// 先乐观落入引擎缓存并登记在途保护，避免与并发补拉正文或后台同步产生竞态回滚
+	// 先乐观落入引擎缓存并登记持久化在途保护，避免与并发补拉正文或后台同步产生竞态回滚
 	opSeq := e.setReadLocal(accountID, remoteID, read)
 	prov, _, err := e.providerFor(accountID)
 	if err != nil {
@@ -2425,6 +2735,57 @@ func (e *Engine) SetRead(ctx context.Context, accountID, remoteID string, read b
 	}
 	e.finishPendingRead(accountID, remoteID, opSeq, true)
 	return nil
+}
+
+// SetReadBatch 批量标记指定账号下多封邮件的已读/未读状态：
+// 单事务完成本地乐观提交与持久化保护，远端优先走单次按目录聚合的 UID STORE，失败项自动进入持久化重试队列。
+func (e *Engine) SetReadBatch(ctx context.Context, accountID string, remoteIDs []string, read bool) error {
+	if accountID == "" || len(remoteIDs) == 0 {
+		return nil
+	}
+	seqByRemote := e.setReadBatchLocal(accountID, remoteIDs, read)
+	if len(seqByRemote) == 0 {
+		return nil
+	}
+	prov, _, err := e.providerFor(accountID)
+	if err != nil {
+		e.finishPendingReads(accountID, seqByRemote, false)
+		return err
+	}
+	if batchProv, ok := prov.(readBatchProvider); ok {
+		rids := make([]string, 0, len(seqByRemote))
+		for rid := range seqByRemote {
+			rids = append(rids, rid)
+		}
+		doneIDs, berr := batchProv.SetReadBatch(ctx, rids, read)
+		if len(doneIDs) > 0 {
+			doneSeq := make(map[string]uint64, len(doneIDs))
+			for _, rid := range doneIDs {
+				if seq, exists := seqByRemote[rid]; exists {
+					doneSeq[rid] = seq
+					delete(seqByRemote, rid)
+				}
+			}
+			e.finishPendingReads(accountID, doneSeq, true)
+		}
+		if len(seqByRemote) > 0 {
+			e.finishPendingReads(accountID, seqByRemote, false)
+		}
+		return berr
+	}
+
+	var firstErr error
+	for rid, seq := range seqByRemote {
+		if err := prov.SetRead(ctx, rid, read); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			e.finishPendingRead(accountID, rid, seq, false)
+			continue
+		}
+		e.finishPendingRead(accountID, rid, seq, true)
+	}
+	return firstErr
 }
 
 func (e *Engine) SetStarred(ctx context.Context, accountID, remoteID string, starred bool) error {
@@ -2858,6 +3219,22 @@ func (e *Engine) SetOnNewMail(fn func(NewMailEvent)) {
 	e.pushMu.Unlock()
 }
 
+// SetOnDataChanged 注册实时推送同步完成后的通用数据变更回调（涵盖他端标已读、标星、删信等无新未读邮件的场景）。
+func (e *Engine) SetOnDataChanged(fn func()) {
+	e.pushMu.Lock()
+	e.onDataChanged = fn
+	e.pushMu.Unlock()
+}
+
+func (e *Engine) emitDataChanged() {
+	e.pushMu.Lock()
+	cb := e.onDataChanged
+	e.pushMu.Unlock()
+	if cb != nil {
+		cb()
+	}
+}
+
 // StartRealtimePush 为全部已连接真实账号启动 IMAP IDLE 实时云端推送监听。
 // 重复调用会自动优雅关闭旧的监听集合后再拉起新集合；退出 ctx 取消时自动清理全部 goroutine。
 func (e *Engine) StartRealtimePush(ctx context.Context) {
@@ -2977,6 +3354,8 @@ func (e *Engine) handleRealtimeInboxChange(ctx context.Context, accountID string
 			return
 		}
 		if res != nil {
+			// 无论本次推送是否包含新到达未读邮件，均通知上层刷新（覆盖另一台设备标已读/删信/标星）
+			e.emitDataChanged()
 			return
 		}
 		// 若恰好撞上同文件夹正在同步（inFlight 去重返回 nil），稍等后补拉一次确保不漏新信
