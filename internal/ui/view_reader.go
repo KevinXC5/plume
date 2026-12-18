@@ -1611,7 +1611,16 @@ func renderMetaRow(label, value string) {
 	})
 }
 
-const metaContactsScrollMaxHeight float32 = 108
+const (
+	metaContactChipHeight       float32 = 22
+	metaContactRowGap           float32 = 5
+	metaContactsMaxVisibleRows  int     = 5
+	metaContactsScrollBottomPad float32 = 2
+	// 默认最大高度精确对齐整数行联系人标签，并预留底部 2px 阴影余量（距下一行顶部仍有 3px 安全空隙），避免截断或遮挡。
+	metaContactsScrollMaxHeight float32 = float32(metaContactsMaxVisibleRows)*metaContactChipHeight +
+		float32(metaContactsMaxVisibleRows-1)*metaContactRowGap +
+		metaContactsScrollBottomPad
+)
 
 func formatSenderMetaAddr(name, email string) string {
 	n := strings.TrimSpace(name)
@@ -1667,7 +1676,8 @@ func renderMetaContactRow(m *MailModel, label string, addrs []string) {
 			tip = raw
 		}
 		myui.Row().Style(
-			s.Padding(2, 7),
+			s.Height(metaContactChipHeight),
+			s.Padding(0, 7),
 			s.Align(s.Center),
 			s.Gap(2),
 			s.Cursor(s.CursorPointer),
@@ -1680,7 +1690,7 @@ func renderMetaContactRow(m *MailModel, label string, addrs []string) {
 			myui.Text(func() string {
 				name, _ := m.ResolveContactDisplay(rawName, raw)
 				return name
-			}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(textPriCol))
+			}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(textPriCol), s.SingleLine(true))
 			if emailAddr != "" {
 				showEmail := myui.NewMemo(func() bool {
 					name, resolvedEmail := m.ResolveContactDisplay(rawName, raw)
@@ -1698,7 +1708,7 @@ func renderMetaContactRow(m *MailModel, label string, addrs []string) {
 							addr = emailAddr
 						}
 						return "<" + addr + ">"
-					}).Style(s.FontSize(11.5), s.TextColor(textMutedCol))
+					}).Style(s.FontSize(11.5), s.TextColor(textMutedCol), s.SingleLine(true))
 				})
 			}
 		})
@@ -1717,7 +1727,13 @@ func renderMetaContactRow(m *MailModel, label string, addrs []string) {
 			s.MinWidth(0),
 			s.MaxHeight(metaContactsScrollMaxHeight),
 		).Children(func() {
-			myui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(5), s.Align(s.Center)).Children(func() {
+			myui.Row().Style(
+				s.Width(s.Fill),
+				s.Wrap(true),
+				s.Gap(metaContactRowGap),
+				s.Align(s.Center),
+				s.Padding(0, 0, metaContactsScrollBottomPad, 0),
+			).Children(func() {
 				for _, raw := range valid {
 					renderChip(raw)
 				}
