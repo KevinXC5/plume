@@ -56,6 +56,12 @@ func NormalizeUIStyle(style string) string {
 	}
 }
 
+// AIProviderConfig 按 AI 模型供应商独立持久化的接口地址与模型名称。
+type AIProviderConfig struct {
+	BaseURL string `json:"baseUrl,omitempty"`
+	Model   string `json:"model,omitempty"`
+}
+
 // Prefs 保存用户外观、布局、阅读/撰写、同步与 AI 配置。
 type Prefs struct {
 	ThemeMode           string                      `json:"themeMode"`         // "light" | "dark" | "system"
@@ -77,8 +83,9 @@ type Prefs struct {
 	SignatureText       string                      `json:"signatureText,omitempty"`
 	AccountSignatures   map[string]AccountSignature `json:"accountSignatures,omitempty"`
 	AIProvider          string                      `json:"aiProvider,omitempty"`
-	AIBaseURL           string          `json:"aiBaseUrl,omitempty"`
-	AIModel             string          `json:"aiModel,omitempty"`
+	AIBaseURL           string                      `json:"aiBaseUrl,omitempty"`
+	AIModel             string                      `json:"aiModel,omitempty"`
+	AIProviderConfigs   map[string]AIProviderConfig `json:"aiProviderConfigs,omitempty"`
 	SyncLimit           int             `json:"syncLimit,omitempty"`      // 单次默认同步封数（0/默认视为 50）
 	AILanguage          string          `json:"aiLanguage,omitempty"`     // "auto" | "zh" | "en"
 	AIStyle             string          `json:"aiStyle,omitempty"`        // "concise" | "detailed" | "action"

@@ -97,6 +97,12 @@ type MailModel struct {
 	aiTestCancel         context.CancelFunc
 	aiSummarySeq         uint64
 	aiSummaryCancel      context.CancelFunc
+	aiCfgMu              sync.Mutex
+	savedAIProvider      string
+	savedAIBaseURL       string
+	savedAIModel         string
+	aiProviderConfigs    map[string]store.AIProviderConfig
+	aiFetchedModels      map[string][]string
 	composeSessionID     uint64
 	stopCh               chan struct{}
 
@@ -596,6 +602,34 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 	if initAIModel == "" {
 		initAIModel = aiPreset.DefaultModel
 	}
+	initAIProviderConfigs := make(map[string]store.AIProviderConfig, len(prefs.AIProviderConfigs)+1)
+	for k, v := range prefs.AIProviderConfigs {
+		id := strings.TrimSpace(k)
+		if id == "" {
+			continue
+		}
+		baseURL := strings.TrimSpace(v.BaseURL)
+		model := strings.TrimSpace(v.Model)
+		if baseURL == "" && model == "" {
+			continue
+		}
+		initAIProviderConfigs[id] = store.AIProviderConfig{BaseURL: baseURL, Model: model}
+	}
+	// 兼容旧版仅保存顶层 AIProvider/AIBaseURL/AIModel 的配置，确保切走再切回时保留原模型与地址。
+	if curCfg, ok := initAIProviderConfigs[initAIProvider]; !ok || (curCfg.BaseURL == "" && curCfg.Model == "") {
+		initAIProviderConfigs[initAIProvider] = store.AIProviderConfig{
+			BaseURL: initAIBaseURL,
+			Model:   initAIModel,
+		}
+	} else {
+		if curCfg.BaseURL == "" {
+			curCfg.BaseURL = initAIBaseURL
+		}
+		if curCfg.Model == "" {
+			curCfg.Model = initAIModel
+		}
+		initAIProviderConfigs[initAIProvider] = curCfg
+	}
 
 	// 仅在显式 --demo 或单测 forceDemo 时进入演示模式；全新安装无账号时保持干净空态，绝不注入假示例数据。
 	demo := forceDemo
@@ -744,6 +778,11 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		winHasPos:              prefs.WindowHasPos,
 		winMaxed:               prefs.WindowMaximized,
 		aiSettingsSubTab:       myui.NewSignal("provider"),
+		savedAIProvider:        initAIProvider,
+		savedAIBaseURL:         initAIBaseURL,
+		savedAIModel:           initAIModel,
+		aiProviderConfigs:      initAIProviderConfigs,
+		aiFetchedModels:        map[string][]string{},
 		aiProvider:             myui.NewSignal(initAIProvider),
 		aiBaseURL:              myui.NewSignal(initAIBaseURL),
 		aiModel:                myui.NewSignal(initAIModel),
@@ -1624,6 +1663,7 @@ func (m *MailModel) SavePrefs() {
 	m.winGeomMu.Unlock()
 
 	proxyMode, proxyAddr, proxyUser, proxyBypass := m.proxyPrefsFields()
+	savedAIProv, savedAIURL, savedAIMod, savedAICfgs := m.snapshotSavedAIConfig()
 
 	_ = m.engine.Store().SavePrefs(store.Prefs{
 		ThemeMode:           mode,
@@ -1644,9 +1684,10 @@ func (m *MailModel) SavePrefs() {
 		SignatureEnabled:    m.signatureEnabled.Peek(),
 		SignatureText:       m.signatureText.Peek(),
 		AccountSignatures:   m.cloneAccountSignatures(),
-		AIProvider:          m.aiProvider.Peek(),
-		AIBaseURL:           strings.TrimSpace(m.aiBaseURL.Peek()),
-		AIModel:             strings.TrimSpace(m.aiModel.Peek()),
+		AIProvider:          savedAIProv,
+		AIBaseURL:           savedAIURL,
+		AIModel:             savedAIMod,
+		AIProviderConfigs:   savedAICfgs,
 		AILanguage:          m.aiLanguage.Peek(),
 		AIStyle:             m.aiStyle.Peek(),
 		AIAutoSummary:       m.aiAutoSummary.Peek(),
@@ -2136,21 +2177,95 @@ func (m *MailModel) SaveAICustomPrompt() {
 	m.Notify("已保存补充指令")
 }
 
-// SelectAIProvider 切换 AI 供应商预设并自动填入默认接口地址和模型名称，同时隔离旧供应商密钥状态。
+func aiModelCacheKey(provider, baseURL string) string {
+	return strings.ToLower(strings.TrimSpace(provider)) + "|" + strings.ToLower(strings.TrimRight(strings.TrimSpace(baseURL), "/"))
+}
+
+func (m *MailModel) savedAIProviderConfig(provider string) (store.AIProviderConfig, bool) {
+	m.aiCfgMu.Lock()
+	defer m.aiCfgMu.Unlock()
+	if m.aiProviderConfigs == nil {
+		return store.AIProviderConfig{}, false
+	}
+	cfg, ok := m.aiProviderConfigs[provider]
+	return cfg, ok
+}
+
+func (m *MailModel) setSavedAIConfig(provider, baseURL, model string) {
+	m.aiCfgMu.Lock()
+	defer m.aiCfgMu.Unlock()
+	m.savedAIProvider = provider
+	m.savedAIBaseURL = baseURL
+	m.savedAIModel = model
+	if m.aiProviderConfigs == nil {
+		m.aiProviderConfigs = make(map[string]store.AIProviderConfig)
+	}
+	m.aiProviderConfigs[provider] = store.AIProviderConfig{
+		BaseURL: baseURL,
+		Model:   model,
+	}
+}
+
+func (m *MailModel) snapshotSavedAIConfig() (provider, baseURL, model string, configs map[string]store.AIProviderConfig) {
+	m.aiCfgMu.Lock()
+	defer m.aiCfgMu.Unlock()
+	provider = m.savedAIProvider
+	baseURL = m.savedAIBaseURL
+	model = m.savedAIModel
+	if len(m.aiProviderConfigs) > 0 {
+		configs = make(map[string]store.AIProviderConfig, len(m.aiProviderConfigs))
+		for k, v := range m.aiProviderConfigs {
+			configs[k] = v
+		}
+	}
+	return provider, baseURL, model, configs
+}
+
+func (m *MailModel) cacheAIModels(provider, baseURL string, models []string) {
+	key := aiModelCacheKey(provider, baseURL)
+	m.aiCfgMu.Lock()
+	defer m.aiCfgMu.Unlock()
+	if m.aiFetchedModels == nil {
+		m.aiFetchedModels = make(map[string][]string)
+	}
+	m.aiFetchedModels[key] = slices.Clone(models)
+}
+
+func (m *MailModel) cachedAIModels(provider, baseURL string) []string {
+	key := aiModelCacheKey(provider, baseURL)
+	m.aiCfgMu.Lock()
+	defer m.aiCfgMu.Unlock()
+	if m.aiFetchedModels == nil {
+		return nil
+	}
+	return slices.Clone(m.aiFetchedModels[key])
+}
+
+// SelectAIProvider 切换 AI 供应商预设：优先恢复该供应商已保存的接口地址、模型与已拉取模型列表，未保存过再回退预设默认值，同时隔离旧供应商密钥状态。
 func (m *MailModel) SelectAIProvider(id string) {
 	preset := ai.PresetByID(id)
-	m.aiProvider.Set(preset.ID)
-	nextBaseURL := strings.TrimSpace(m.aiBaseURL.Peek())
-	if preset.BaseURL != "" {
-		nextBaseURL = preset.BaseURL
-		m.aiBaseURL.Set(preset.BaseURL)
-	} else if isKnownAIPresetURL(nextBaseURL) {
-		nextBaseURL = ""
-		m.aiBaseURL.Set("")
+	if preset.ID == m.aiProvider.Peek() {
+		return
 	}
-	if preset.DefaultModel != "" {
+	saved, _ := m.savedAIProviderConfig(preset.ID)
+	m.aiProvider.Set(preset.ID)
+	var nextBaseURL string
+	switch {
+	case saved.BaseURL != "":
+		nextBaseURL = saved.BaseURL
+	case preset.BaseURL != "":
+		nextBaseURL = preset.BaseURL
+	default:
+		nextBaseURL = ""
+	}
+	m.aiBaseURL.Set(nextBaseURL)
+
+	switch {
+	case saved.Model != "":
+		m.aiModel.Set(saved.Model)
+	case preset.DefaultModel != "":
 		m.aiModel.Set(preset.DefaultModel)
-	} else if isKnownAIPresetModel(m.aiModel.Peek()) {
+	default:
 		m.aiModel.Set("")
 	}
 	// 切换供应商后立即取消旧的拉取模型/连通性测试请求并递增代际，防止旧回调污染新供应商界面
@@ -2164,7 +2279,7 @@ func (m *MailModel) SelectAIProvider(id string) {
 		configured = loadSavedAIKeyFor(m.engine.Store(), preset.ID, nextBaseURL, false) != ""
 	}
 	m.aiKeyConfigured.Set(configured)
-	m.aiAvailableModels.Set(nil)
+	m.aiAvailableModels.Set(m.cachedAIModels(preset.ID, nextBaseURL))
 	m.aiModelsErr.Set("")
 	m.aiModelFilter.Set("")
 	m.aiTestMsg.Set("")
@@ -2244,6 +2359,7 @@ func (m *MailModel) FetchAIModels() {
 				m.flashActionState(m.aiModelsState, ActionError, 2200*time.Millisecond)
 				return
 			}
+			m.cacheAIModels(cfg.Provider, cfg.BaseURL, models)
 			m.flashTransientMessage(m.aiTestMsg, fmt.Sprintf("已获取 %d 个可用模型", len(models)), 3500*time.Millisecond)
 			m.flashActionState(m.aiModelsState, ActionSuccess, 1800*time.Millisecond)
 		})
@@ -2306,6 +2422,7 @@ func (m *MailModel) SaveAIConfig() {
 		m.aiKeyConfigured.Set(false)
 	}
 
+	m.setSavedAIConfig(provider, baseURL, model)
 	m.SavePrefs()
 	m.flashTransientMessage(m.aiTestMsg, "已保存 AI 配置", 3000*time.Millisecond)
 	m.flashActionState(m.aiSaveState, ActionSuccess, 1800*time.Millisecond)
@@ -2542,26 +2659,6 @@ func (m *MailModel) resolvedAIKey() string {
 
 func isLocalAIBaseURL(raw string) bool {
 	return ai.IsLocalOrPrivateURL(raw)
-}
-
-func isKnownAIPresetURL(raw string) bool {
-	trimmed := strings.TrimSpace(raw)
-	for _, p := range ai.AllPresets {
-		if p.BaseURL != "" && strings.EqualFold(trimmed, p.BaseURL) {
-			return true
-		}
-	}
-	return false
-}
-
-func isKnownAIPresetModel(raw string) bool {
-	trimmed := strings.TrimSpace(raw)
-	for _, p := range ai.AllPresets {
-		if p.DefaultModel != "" && strings.EqualFold(trimmed, p.DefaultModel) {
-			return true
-		}
-	}
-	return false
 }
 
 func (m *MailModel) SelectMessage(id string) {

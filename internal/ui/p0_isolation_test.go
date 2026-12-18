@@ -120,3 +120,86 @@ func TestCheckUpdateRedirectBlocksHTTPSDowngrade(t *testing.T) {
 		t.Fatal("unexpected scheme")
 	}
 }
+
+func TestAIProviderConfigPreservedAcrossSwitchAndRestart(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New failed: %v", err)
+	}
+	eng, err := mail.NewEngine(st)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	defer eng.Close()
+
+	m := NewMailModel(eng, false)
+	// 1. DeepSeek 选中 deepseek-flash 并保存（模拟拉取到模型后单选并保存）
+	m.aiAPIKeyInput.Set("sk-deepseek-flash-key")
+	m.aiAvailableModels.Set([]string{"deepseek-flash", "deepseek-v4-pro"})
+	m.cacheAIModels("deepseek", "https://api.deepseek.com/v1", []string{"deepseek-flash", "deepseek-v4-pro"})
+	m.aiModel.Set("deepseek-flash")
+	m.SaveAIConfig()
+
+	// 2. 重复点击当前供应商（deepseek）不应把模型重置回 deepseek-chat，也不应清空已拉取列表
+	m.SelectAIProvider("deepseek")
+	if got := m.aiModel.Peek(); got != "deepseek-flash" {
+		t.Fatalf("重复点击当前供应商不应重置模型: got=%q want=%q", got, "deepseek-flash")
+	}
+	if got := m.aiAvailableModels.Peek(); len(got) != 2 {
+		t.Fatalf("重复点击当前供应商不应清空已拉取模型列表: got=%+v", got)
+	}
+
+	// 3. 切到 OpenAI（未点击保存），即使触发其他 SavePrefs 也不应覆盖已保存的 DeepSeek 生效配置
+	m.SelectAIProvider("openai")
+	if got := m.aiModel.Peek(); got != "gpt-4o-mini" {
+		t.Fatalf("未保存过的 OpenAI 应回退默认模型: got=%q", got)
+	}
+	if len(m.aiAvailableModels.Peek()) != 0 {
+		t.Fatalf("切到未拉取模型的 OpenAI 不应混入 DeepSeek 模型列表: %+v", m.aiAvailableModels.Peek())
+	}
+	m.SavePrefs()
+	if p := st.LoadPrefs(); p.AIProvider != "deepseek" || p.AIModel != "deepseek-flash" {
+		t.Fatalf("未保存的供应商切换草稿不应覆盖持久化生效配置: provider=%q model=%q", p.AIProvider, p.AIModel)
+	}
+
+	// 4. 切回 DeepSeek 必须恢复已保存的 deepseek-flash、专属密钥与已拉取模型列表
+	m.SelectAIProvider("deepseek")
+	if got := m.aiModel.Peek(); got != "deepseek-flash" {
+		t.Fatalf("切回 DeepSeek 应恢复已保存模型 deepseek-flash，实际 got=%q", got)
+	}
+	if !m.aiKeyConfigured.Peek() || m.resolvedAIKey() != "sk-deepseek-flash-key" {
+		t.Fatal("切回 DeepSeek 应恢复专属密钥状态")
+	}
+	if got := m.aiAvailableModels.Peek(); len(got) != 2 || got[0] != "deepseek-flash" {
+		t.Fatalf("切回 DeepSeek 应恢复已缓存模型列表: got=%+v", got)
+	}
+
+	// 5. 切到未保存过的 custom 不应残留上一个供应商的非预设模型名；保存 custom 后再切走切回两边各自独立保留
+	m.SelectAIProvider("custom")
+	if m.aiBaseURL.Peek() != "" || m.aiModel.Peek() != "" {
+		t.Fatalf("未保存过的 custom 不应残留旧供应商地址或模型: url=%q model=%q", m.aiBaseURL.Peek(), m.aiModel.Peek())
+	}
+	m.aiBaseURL.Set("https://relay.example.com/v1")
+	m.aiModel.Set("my-custom-model")
+	m.aiAPIKeyInput.Set("sk-custom-key")
+	m.SaveAIConfig()
+
+	m.SelectAIProvider("deepseek")
+	if got := m.aiModel.Peek(); got != "deepseek-flash" {
+		t.Fatalf("保存 custom 后再切回 DeepSeek 仍应保留 deepseek-flash，实际 got=%q", got)
+	}
+	m.SelectAIProvider("custom")
+	if m.aiBaseURL.Peek() != "https://relay.example.com/v1" || m.aiModel.Peek() != "my-custom-model" {
+		t.Fatalf("切回 custom 应恢复已保存地址与模型: url=%q model=%q", m.aiBaseURL.Peek(), m.aiModel.Peek())
+	}
+
+	// 6. 模拟重启：重建 MailModel 后，当前生效为 custom，再切回 DeepSeek 依然精准恢复 deepseek-flash
+	m2 := NewMailModel(eng, false)
+	if m2.aiProvider.Peek() != "custom" || m2.aiModel.Peek() != "my-custom-model" {
+		t.Fatalf("重启后应恢复最后保存的生效配置: provider=%q model=%q", m2.aiProvider.Peek(), m2.aiModel.Peek())
+	}
+	m2.SelectAIProvider("deepseek")
+	if got := m2.aiModel.Peek(); got != "deepseek-flash" {
+		t.Fatalf("重启后切回 DeepSeek 仍应恢复 deepseek-flash，实际 got=%q", got)
+	}
+}
