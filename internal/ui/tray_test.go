@@ -222,6 +222,13 @@ func TestTrayPopoverViewZeroSignalViolations(t *testing.T) {
 	tt.Advance(200 * time.Millisecond)
 	assertZeroSignalViolations(t, tt)
 
+	if got := trayPopoverBackgroundColor(false); got != "light-dark(#FFFFFF, #1C1D22)" {
+		t.Fatalf("默认风格菜单栏弹窗背景色异常: got=%q", got)
+	}
+	if got := trayPopoverBackgroundColor(true); got != "light-dark(#FFFFFF, #25262A)" {
+		t.Fatalf("锤子风格菜单栏弹窗背景色异常: got=%q", got)
+	}
+
 	_, _, _, _, _, _ = openedID, markedID, composeClicked, syncClicked, showClicked, quitClicked
 }
 

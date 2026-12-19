@@ -26,17 +26,27 @@ type trayCallbacks struct {
 // trayController 统一管理 macOS 菜单栏与 Windows（及其他桌面平台）系统托盘，
 // 实时同步右上角未读角标、深浅外观、原生毛玻璃弹出卡片与系统 Dock/任务栏角标。
 type trayController struct {
-	mu           sync.Mutex
-	tray         *mygo.Tray
-	contextMenu  *mygo.Menu
-	unreadItem   *mygo.MenuItem
-	panel        *mygo.Window
-	panelState   *myui.Signal[trayPopoverSnapshot]
-	unread       int
-	initialized  bool
-	darkBar      bool
-	destroyed    bool
-	cb           trayCallbacks
+	mu             sync.Mutex
+	tray           *mygo.Tray
+	contextMenu    *mygo.Menu
+	unreadItem     *mygo.MenuItem
+	panel          *mygo.Window
+	panelState     *myui.Signal[trayPopoverSnapshot]
+	panelSmartisan bool
+	unread         int
+	initialized    bool
+	darkBar        bool
+	destroyed      bool
+	cb             trayCallbacks
+}
+
+// trayPopoverBackgroundColor 返回菜单栏弹出卡片的不透明自适应底色（浅/深色自动切换，
+// 在 macOS 上连同 NSPopover 顶部箭头一并填色，彻底杜绝背后亮色窗口透底导致的文字发灰）。
+func trayPopoverBackgroundColor(smartisan bool) string {
+	if smartisan {
+		return "light-dark(#FFFFFF, #25262A)"
+	}
+	return "light-dark(#FFFFFF, #1C1D22)"
 }
 
 // formatUnreadMenuItem 生成托盘快捷菜单顶部「未读邮件」状态项的清晰文案与徽章（不使用会退化为直角方块的背景徽标）。
@@ -280,20 +290,21 @@ func (tc *trayController) TogglePopover() {
 	}
 
 	panel := mygo.NewFlyout(mygo.FlyoutOptions{
-		Tray:       t,
-		Placement:  mygo.PlacementBottom,
-		Gap:        4,
-		Width:      trayPopoverWidth,
-		Height:     estimateTrayPopoverHeight(snap),
-		FitContent: true,
-		MinWidth:   trayPopoverWidth,
-		MaxWidth:   trayPopoverWidth,
-		MinHeight:  trayPopoverMinHeight,
-		MaxHeight:  trayPopoverMaxHeight,
-		Focusable:  true,
-		Shadow:     true,
-		Popover:    true,
-		Content:    myui.View(buildTrayPopoverView(state, actions)),
+		Tray:            t,
+		Placement:       mygo.PlacementBottom,
+		Gap:             4,
+		Width:           trayPopoverWidth,
+		Height:          estimateTrayPopoverHeight(snap),
+		FitContent:      true,
+		MinWidth:        trayPopoverWidth,
+		MaxWidth:        trayPopoverWidth,
+		MinHeight:       trayPopoverMinHeight,
+		MaxHeight:       trayPopoverMaxHeight,
+		Focusable:       true,
+		Shadow:          true,
+		Popover:         true,
+		BackgroundColor: trayPopoverBackgroundColor(snap.Smartisan),
+		Content:         myui.View(buildTrayPopoverView(state, actions)),
 	})
 
 	tc.mu.Lock()
@@ -304,6 +315,7 @@ func (tc *trayController) TogglePopover() {
 	}
 	tc.panel = panel
 	tc.panelState = state
+	tc.panelSmartisan = snap.Smartisan
 	tc.mu.Unlock()
 
 	panel.OnClosed(func() {
@@ -343,6 +355,7 @@ func (tc *trayController) RefreshPopover() {
 	}
 	panel := tc.panel
 	state := tc.panelState
+	prevSmartisan := tc.panelSmartisan
 	snapFn := tc.cb.Snapshot
 	tc.mu.Unlock()
 
@@ -350,6 +363,14 @@ func (tc *trayController) RefreshPopover() {
 		return
 	}
 	snap := snapFn()
+	if snap.Smartisan != prevSmartisan {
+		tc.mu.Lock()
+		if tc.panel == panel {
+			tc.panelSmartisan = snap.Smartisan
+		}
+		tc.mu.Unlock()
+		_ = panel.SetBackgroundColor(trayPopoverBackgroundColor(snap.Smartisan))
+	}
 	panel.Update(func() {
 		state.Set(snap)
 	})
