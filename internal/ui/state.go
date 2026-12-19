@@ -165,8 +165,9 @@ type MailModel struct {
 	fullSyncSeq             uint64
 
 	// 三栏宽度与侧栏账号展开映射
-	sidebarWidth *myui.Signal[float32]
-	listWidth    *myui.Signal[float32]
+	sidebarCollapsed *myui.Signal[bool]
+	sidebarWidth     *myui.Signal[float32]
+	listWidth        *myui.Signal[float32]
 	expandedAcct *myui.Signal[map[string]bool]
 
 	// 外观、阅读与邮箱偏好（themeMode: "system" | "light" | "dark"，uiStyle: "smartisan" | "classic"）
@@ -745,6 +746,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		fullSyncScopeKey:       myui.NewSignal(""),
 		fullSyncSynced:         myui.NewSignal(0),
 		fullSyncTotal:          myui.NewSignal(0),
+		sidebarCollapsed:       myui.NewSignal(false),
 		sidebarWidth:           myui.NewSignal(prefs.SidebarWidth),
 		listWidth:              myui.NewSignal(prefs.ListWidth),
 		expandedAcct:           myui.NewSignalFunc(initExpanded, nil),
@@ -7673,7 +7675,7 @@ func (m *MailModel) flashListToolbarConfirm(id string) {
 	m.flashExpandingConfirm(m.listToolbarConfirmID, id)
 }
 
-// flashSidebarConfirm 为左栏顶部刷新胶囊提供同步完成后的原地确认反馈（1.1s 自动收回）。
+// flashSidebarConfirm 在列表同步按钮上短暂显示刷新完成反馈。
 func (m *MailModel) flashSidebarConfirm(id string) {
 	m.flashExpandingConfirm(m.sidebarConfirmID, id)
 }

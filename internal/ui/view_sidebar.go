@@ -25,6 +25,22 @@ type sidebarFolderItem struct {
 	role      mail.FolderRole
 }
 
+func renderSidebarToggle(m *MailModel, collapsed bool) {
+	label := "收起侧边栏"
+	if collapsed {
+		label = "展开侧边栏"
+	}
+	myui.Row().Label(label).Tooltip(label).Style(
+		s.Width(30), s.Height(30), s.NoShrink(true), centerBoth,
+		s.Radius(8), s.Cursor(s.CursorPointer), s.Hover(s.Background(colSubtleBg)),
+		s.Pressed(s.Scale(0.94)), myui.Animate(trTactile),
+	).OnClick(func() {
+		m.sidebarCollapsed.Set(!collapsed)
+	}).Children(func() {
+		myui.Icon(icoSidebar).Style(s.Width(18), s.Height(18), s.TextColor(uiTextSecondaryCol()))
+	})
+}
+
 func renderSidebar(m *MailModel) {
 	smartisan := isSmartisanUI()
 	textPri := uiTextPrimaryCol()
@@ -36,24 +52,11 @@ func renderSidebar(m *MailModel) {
 		smCanvasAttr(smartisan),
 	).Children(func() {
 		// 顶部标题栏操作区（高 51px，与中栏/右栏顶栏视觉齐平）：
-		// - macOS：左侧避让红绿灯（76px），中间保留窗口拖拽区，右侧放置高对比「写邮件」胶囊 + 同源「同步」展开胶囊；
-		// - Windows/Linux：左侧保留轻量 Plume 标识，右侧对齐放置同样两个高频操作按钮。
 		composeHovered := myui.NewSignal(false)
-		refreshHovered := myui.NewSignal("")
-		refreshExpanded := myui.NewMemo(func() bool {
-			return refreshHovered.Get() == "refresh" || m.sidebarConfirmID.Get() == "refresh"
-		})
 		showComposeLabel := myui.NewMemo(func() bool {
 			w := m.sidebarWidth.Get()
 			if isDarwinUI() {
-				// 当右侧刷新胶囊展开且侧栏处于紧凑宽度时，写邮件胶囊丝滑让位成正圆图标，避免挤占红绿灯区域
-				if refreshExpanded.Get() && w < 252 {
-					return false
-				}
 				return w >= 210 || composeHovered.Get()
-			}
-			if refreshExpanded.Get() && w < 268 {
-				return false
 			}
 			return w >= 218 || composeHovered.Get()
 		})
@@ -157,181 +160,7 @@ func renderSidebar(m *MailModel) {
 					})
 				})
 
-				// 顶部可展开「同步」按钮（30px 高与左侧写邮件完全齐平；悬停平滑展宽浮现「同步」，点击有界 360° 旋转，完成后原地绿色勾选「已同步」）：
-				// 拟物风使用 8px 实体微凸物理键帽与翡翠绿浮雕确认铭牌；简约风保持原圆角胶囊。
-				refreshIsConfirm := myui.NewMemo(func() bool {
-					return m.sidebarConfirmID.Get() == "refresh"
-				})
-				var refreshSurface s.Attr
-				if smartisan {
-					smRefreshIdle := smButtonAttr(true, 8, false)
-					smRefreshHover := s.Of(
-						s.Radius(8),
-						myui.GradientFill(myui.LinearGradient{From: smBtnHoverFrom, To: smBtnHoverTo, Angle: 180}),
-						s.BorderWidth(1),
-						s.BorderColor(smInputBorder),
-						s.Shadow(
-							s.BoxShadow{X: 0, Y: 1.5, Blur: 3.5, Color: smCardShadow},
-							s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: smBtnHi, Inset: true},
-						),
-					)
-					smRefreshConfirm := s.Of(
-						s.Radius(8),
-						s.Background(colArcSuccessBg),
-						s.BorderWidth(1),
-						s.BorderColor(colArcSuccessBorder),
-						s.Shadow(
-							s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: smTagHi, Inset: true},
-							s.BoxShadow{X: 0, Y: 0.5, Blur: 1.5, Color: smCardShadow},
-						),
-					)
-					refreshSurface = s.Of(
-						s.Dynamic(func() s.Attr {
-							if refreshIsConfirm.Get() {
-								return smRefreshConfirm
-							}
-							if refreshExpanded.Get() {
-								return smRefreshHover
-							}
-							return smRefreshIdle
-						}),
-						s.Pressed(
-							s.Background(smPressBg),
-							s.Shadow(
-								s.BoxShadow{X: 0, Y: 1.5, Blur: 3, Color: smPressTopShd, Inset: true},
-								s.BoxShadow{X: 0, Y: -1, Blur: 0, Color: smPressBotHi, Inset: true},
-							),
-							s.Y(0.5),
-						),
-						myui.Animate(trExpandBtn),
-					)
-				} else {
-					refreshSurface = s.Of(
-						s.Radius(999),
-						s.Background(func() s.Color {
-							if refreshIsConfirm.Get() {
-								return colArcSuccessBg
-							}
-							if refreshExpanded.Get() {
-								return colExpandPillBg
-							}
-							return colSecBtnBg
-						}),
-						s.BorderWidth(1),
-						s.BorderColor(func() s.Color {
-							if refreshIsConfirm.Get() {
-								return colArcSuccessBorder
-							}
-							if refreshExpanded.Get() {
-								return colExpandPillBorder
-							}
-							return colBorder
-						}),
-						s.Shadow(func() s.BoxShadow {
-							if refreshIsConfirm.Get() {
-								return s.BoxShadow{}
-							}
-							if refreshExpanded.Get() {
-								return s.BoxShadow{X: 0, Y: 2, Blur: 6, Color: colSecBtnShadow}
-							}
-							return s.BoxShadow{X: 0, Y: 1, Blur: 2, Color: colSecBtnShadow}
-						}),
-						s.Hover(s.Y(-0.5)),
-						s.Pressed(s.Scale(0.93), s.Y(0.5)),
-						myui.Animate(trExpandBtn),
-					)
-				}
-				myui.Row().Label("同步").Style(
-					s.Height(30),
-					s.Width(func() s.Length {
-						if refreshIsConfirm.Get() {
-							return s.Px(75)
-						}
-						if refreshExpanded.Get() {
-							return s.Px(63)
-						}
-						return s.Px(30)
-					}),
-					s.Padding(0, 7),
-					s.Align(s.Center),
-					s.Justify(s.Start),
-					s.Overflow(s.Clip),
-					s.NoShrink(true),
-					s.Cursor(s.CursorPointer),
-					refreshSurface,
-				).OnHover(func(in bool) {
-					if in {
-						refreshHovered.Set("refresh")
-					} else if refreshHovered.Peek() == "refresh" {
-						refreshHovered.Set("")
-					}
-				}).OnClick(func() {
-					m.RefreshInbox()
-				}).Children(func() {
-					myui.Row().Style(s.Width(14), s.Height(14), centerBoth, s.NoShrink(true)).Children(func() {
-						myui.Icon(func() *myui.SVG {
-							if refreshIsConfirm.Get() {
-								return icoCheck
-							}
-							return icoRefresh
-						}).Style(
-							s.Width(13.5),
-							s.Height(13.5),
-							s.TextColor(func() s.Color {
-								if refreshIsConfirm.Get() {
-									return colArcSuccessIcon
-								}
-								if m.syncing.Get() {
-									if smartisan {
-										return smAccent
-									}
-									return colAccentIndigo
-								}
-								if refreshExpanded.Get() {
-									return textPri
-								}
-								return textSec
-							}),
-							s.Rotate(m.refreshAngle),
-							myui.Animate(trSpin),
-						)
-					})
-					myui.Box().Style(
-						s.Padding(0, 0, 0, 5),
-						s.NoShrink(true),
-						s.Opacity(func() float32 {
-							if refreshExpanded.Get() {
-								return 1
-							}
-							return 0
-						}),
-						s.X(func() float32 {
-							if refreshExpanded.Get() {
-								return 0
-							}
-							return -3
-						}),
-						myui.Animate(trExpandBtn),
-					).Children(func() {
-						myui.Text(func() string {
-							if refreshIsConfirm.Get() {
-								return "已同步"
-							}
-							return "同步"
-						}).Style(
-							s.FontSize(12),
-							s.FontWeight(s.Medium),
-							s.SingleLine(true),
-							s.NoShrink(true),
-							s.TextColor(func() s.Color {
-								if refreshIsConfirm.Get() {
-									return colArcSuccessFg
-								}
-								return textPri
-							}),
-						)
-					})
-				})
+				renderSidebarToggle(m, false)
 			})
 		}
 

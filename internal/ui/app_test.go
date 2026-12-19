@@ -129,6 +129,45 @@ func TestPlumeUIInteractionsAndZeroViolations(t *testing.T) {
 	m.moreMenuOpen.Set(false)
 	tt.Advance(200 * time.Millisecond)
 
+	width := m.sidebarWidth.Peek()
+	for _, label := range []string{"收起侧边栏", "展开侧边栏"} {
+		before, _ := tt.Find("同步")
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Advance(110 * time.Millisecond)
+		mid, _ := tt.Find("同步")
+		tt.Advance(140 * time.Millisecond)
+		after, _ := tt.Find("同步")
+		if mid.X <= min(before.X, after.X) || mid.X >= max(before.X, after.X) {
+			t.Fatalf("%s 未平滑移动: %v → %v → %v", label, before.X, mid.X, after.X)
+		}
+		if m.sidebarCollapsed.Peek() {
+			button, ok := tt.Find("展开侧边栏")
+			if !ok || button.Y+button.H/2 != after.Y+after.H/2 {
+				t.Fatalf("展开按钮与同步按钮未居中对齐: %v, %v", button, after)
+			}
+		}
+		if m.sidebarCollapsed.Peek() != (label == "收起侧边栏") || m.sidebarWidth.Peek() != width {
+			t.Fatalf("%s 后侧栏状态或宽度不正确", label)
+		}
+	}
+	angle := m.refreshAngle.Peek()
+	if err := tt.Hover("同步"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	if _, ok := tt.Find("同步全部"); !ok || m.refreshAngle.Peek() != angle {
+		t.Fatal("悬停应仅展开同步菜单")
+	}
+	if err := tt.Click("刷新"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	if _, ok := tt.Find("刷新"); ok || m.refreshAngle.Peek() != angle+360 {
+		t.Fatal("刷新应执行一次并关闭菜单")
+	}
+
 	// 5. 切换深色模式（零重建换肤）
 	m.ToggleDarkMode()
 	tt.SetDark(true)
