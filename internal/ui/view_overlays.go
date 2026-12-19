@@ -3025,6 +3025,32 @@ func renderSettingsGeneralTab(m *MailModel) {
 					renderSettingsSegmentOption("紧凑", func() bool { return m.listDensity.Get() == "compact" }, func() { m.SetListDensity("compact") })
 				})
 			})
+			renderSettingsDivider()
+			renderSettingsRow("发件人头像", "隐藏头像可为邮件标题和摘要留出更多空间", func() {
+				renderSettingsSegmentTrack(func() {
+					renderSettingsSegmentOption("显示", func() bool { return !m.hideListAvatars.Get() }, func() {
+						m.hideListAvatars.Set(false)
+						m.SavePrefs()
+					})
+					renderSettingsSegmentOption("隐藏", m.hideListAvatars.Get, func() {
+						m.hideListAvatars.Set(true)
+						m.SavePrefs()
+					})
+				})
+			})
+			renderSettingsDivider()
+			renderSettingsRow("邮箱标识", "在邮件列表右侧标明所属邮箱，悬停图标可查看地址", func() {
+				renderSettingsSegmentTrack(func() {
+					renderSettingsSegmentOption("颜色标签", func() bool { return !m.listServiceIcons.Get() }, func() {
+						m.listServiceIcons.Set(false)
+						m.SavePrefs()
+					})
+					renderSettingsSegmentOption("服务图标", m.listServiceIcons.Get, func() {
+						m.listServiceIcons.Set(true)
+						m.SavePrefs()
+					})
+				})
+			})
 		})
 
 		renderSettingsCard(func() {

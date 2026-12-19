@@ -36,6 +36,42 @@ func assertZeroSignalViolations(t *testing.T, tt *myui.Tester) {
 	}
 }
 
+func TestListAppearancePreferences(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := mail.NewEngine(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	m := NewMailModel(eng, true)
+	tt := myui.NewTester(BuildAppView(m), 1440, 900)
+	tt.Advance(400 * time.Millisecond)
+	if m.hideListAvatars.Peek() || m.listServiceIcons.Peek() {
+		t.Fatal("默认应显示头像和颜色标签")
+	}
+	m.OpenSettingsTab("general")
+	tt.Advance(400 * time.Millisecond)
+	for _, label := range []string{"隐藏", "服务图标"} {
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Advance(300 * time.Millisecond)
+	}
+	m.CloseSettings()
+	tt.Advance(400 * time.Millisecond)
+	if _, ok := tt.Find("所属邮箱"); !ok || !m.hideListAvatars.Peek() {
+		t.Fatal("列表外观未切换")
+	}
+	prefs := st.LoadPrefs()
+	if !prefs.HideListAvatars || !prefs.ListServiceIcons {
+		t.Fatal("列表偏好未保存")
+	}
+	assertZeroSignalViolations(t, tt)
+}
+
 func TestPlumeUIInteractionsAndZeroViolations(t *testing.T) {
 	m := NewMailModel(nil, true)
 	tt := myui.NewTester(BuildAppView(m), 1440, 900)

@@ -17,6 +17,33 @@ type segTab struct {
 	label string
 }
 
+func renderListServiceIcon(m *MailModel, msg mail.Message) {
+	type badge struct {
+		provider mail.ProviderType
+		address  string
+	}
+	myui.DynamicOn(func() badge {
+		for _, account := range m.accounts.Get() {
+			if account.ID == msg.AccountID {
+				return badge{account.Provider, account.Email}
+			}
+		}
+		return badge{msg.Provider, msg.AccountLabel}
+	}, func(b badge) {
+		if b.provider == mail.ProviderDemo {
+			switch msg.AccountID {
+			case "demo-personal":
+				b.provider = mail.Provider163
+			case "demo-icloud":
+				b.provider = mail.ProviderICloud
+			}
+		}
+		myui.Row().Label("所属邮箱").Tooltip(b.address).Style(s.NoShrink(true), centerBoth).Children(func() {
+			renderProviderBadge(b.provider, 17)
+		})
+	})
+}
+
 func renderEmailListPane(m *MailModel, collapse *myui.Animated) {
 	smartisan := isSmartisanUI()
 	textPri := uiTextPrimaryCol()
@@ -1476,7 +1503,9 @@ func renderEmailRow(m *MailModel, id string) {
 					}),
 				)
 			}
-			myui.Row().Style(
+			myui.Row().Hidden(func() bool {
+				return m.hideListAvatars.Get() && !isMultiChecked.Get()
+			}).Style(
 				s.Width(32),
 				s.Height(32),
 				s.Radius(16),
@@ -1599,7 +1628,10 @@ func renderEmailRow(m *MailModel, id string) {
 								)
 							})
 						})
-						myui.Show(hasAcctBadge, func() {
+						myui.Show(m.listServiceIcons, func() {
+							renderListServiceIcon(m, snap)
+						})
+						myui.Show(func() bool { return !m.listServiceIcons.Get() && hasAcctBadge.Get() }, func() {
 							var acctTagAttr s.Attr
 							if smartisan {
 								acctTagAttr = s.Dynamic(func() s.Attr {

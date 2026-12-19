@@ -175,6 +175,8 @@ type MailModel struct {
 	uiStyle             *myui.Signal[string]
 	darkMode            *myui.Signal[bool]
 	listDensity         *myui.Signal[string] // "comfortable" | "compact"
+	hideListAvatars     *myui.Signal[bool]
+	listServiceIcons    *myui.Signal[bool]
 	autoSyncMinutes     *myui.Signal[int]    // 0 / 1 / 3 / 5 / 15
 	syncLimit           *myui.Signal[int]    // 30 / 50 / 100 / 200（默认 50）
 	groupByThread       *myui.Signal[bool]
@@ -754,6 +756,8 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		uiStyle:                myui.NewSignal(initUIStyle),
 		darkMode:               myui.NewSignal(initDark),
 		listDensity:            myui.NewSignal(initDensity),
+		hideListAvatars:        myui.NewSignal(prefs.HideListAvatars),
+		listServiceIcons:       myui.NewSignal(prefs.ListServiceIcons),
 		autoSyncMinutes:        myui.NewSignal(initAutoSync),
 		syncLimit:              myui.NewSignal(initSyncLimit),
 		groupByThread:          myui.NewSignal(prefs.GroupByThread),
@@ -1678,6 +1682,8 @@ func (m *MailModel) SavePrefs() {
 		SyncLimit:           m.syncLimit.Peek(),
 		PreferPlainText:     m.preferPlainText.Peek(),
 		ListDensity:         density,
+		HideListAvatars:     m.hideListAvatars.Peek(),
+		ListServiceIcons:    m.listServiceIcons.Peek(),
 		GroupByThread:       m.groupByThread.Peek(),
 		MarkReadOnOpen:      m.markReadOnOpen.Peek(),
 		BlockRemoteImages:   m.blockRemoteImages.Peek(),
