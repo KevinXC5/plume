@@ -76,11 +76,14 @@ func Check(ctx context.Context, repo string, currentVersion string) (*CheckResul
 		"Accept":     githubAccept,
 	}
 
-	resp, err := doGetWithFallback(ctx, endpoint, headers, checkTimeout)
+	resp, closeIdle, err := doGetWithFallback(ctx, endpoint, headers, checkTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("请求 GitHub 更新接口失败: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+		closeIdle()
+	}()
 
 	if resp.StatusCode == http.StatusNotFound {
 		return &CheckResult{
@@ -381,13 +384,16 @@ func hasAnyKnownArch(lowerName string, tokens map[string]struct{}) bool {
 		strings.Contains(lowerName, "x86_64") || strings.Contains(lowerName, "x86-64")
 }
 
-func doGetWithFallback(ctx context.Context, rawURL string, headers map[string]string, headerTimeout time.Duration) (*http.Response, error) {
+func doGetWithFallback(ctx context.Context, rawURL string, headers map[string]string, headerTimeout time.Duration) (*http.Response, func(), error) {
 	transports := buildTransports(rawURL, headerTimeout)
 	var lastErr error
-	for _, tr := range transports {
+	for i, tr := range transports {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
-			return nil, err
+			for _, rem := range transports[i:] {
+				rem.CloseIdleConnections()
+			}
+			return nil, nil, err
 		}
 		for k, v := range headers {
 			req.Header.Set(k, v)
@@ -395,12 +401,17 @@ func doGetWithFallback(ctx context.Context, rawURL string, headers map[string]st
 		client := &http.Client{Transport: tr}
 		resp, err := client.Do(req)
 		if err != nil {
+			tr.CloseIdleConnections()
 			lastErr = err
 			continue
 		}
-		return resp, nil
+		for _, unused := range transports[i+1:] {
+			unused.CloseIdleConnections()
+		}
+		activeTr := tr
+		return resp, activeTr.CloseIdleConnections, nil
 	}
-	return nil, lastErr
+	return nil, nil, lastErr
 }
 
 func buildTransports(rawURL string, headerTimeout time.Duration) []*http.Transport {

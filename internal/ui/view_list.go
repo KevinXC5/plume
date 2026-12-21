@@ -660,11 +660,12 @@ func renderEmailListPane(m *MailModel) {
 				})
 			})
 
-			// 搜索输入框（本地全字段实时过滤 + 450ms 防抖自动云端搜索 + 回车立即检索）
+			// 搜索输入框（本地内存即时过滤 + 本地 SQLite FTS5 全文检索 + 防抖自动云端搜索 + 回车立即检索）
 			myui.Watch(m.searchQuery.Get, func(next, prev string) {
 				if next == prev {
 					return
 				}
+				m.ScheduleLocalSearch()
 				m.ScheduleRemoteSearch()
 			})
 			searchOuterPad := s.Padding(2, 14, 8, 14)
@@ -1476,20 +1477,42 @@ func renderEmailRow(m *MailModel, id string) {
 					})
 
 					myui.Row().Style(s.Align(s.Center), s.Gap(5), s.NoShrink(true)).Children(func() {
+						isSnoozedRow := myui.NewMemo(func() bool {
+							return !rowMsg.Get().SnoozedUntil.IsZero()
+						})
+						myui.Show(isSnoozedRow, func() {
+							myui.Row().Style(s.Align(s.Center), s.Gap(3), s.NoShrink(true)).Children(func() {
+								myui.Icon(icoClock).Style(s.Width(10.5), s.Height(10.5), s.TextColor(colAccentAmber))
+								myui.Text(func() string {
+									return FormatSnoozeBadge(rowMsg.Get().SnoozedUntil)
+								}).Style(s.FontSize(10.5), s.FontWeight(s.Medium), s.FontFeatures("tnum"), s.TextColor(colAccentAmber), s.SingleLine(true))
+							})
+						})
 						myui.Show(isStarred, func() {
 							myui.Icon(icoStarFilled).Style(s.Width(11), s.Height(11), s.TextColor(colAccentAmber))
 						})
-						myui.Text(func() string {
-							timeShort, _, _ := mail.FormatMessageTimes(rowMsg.Get().Date)
-							return timeShort
-						}).Style(s.FontSize(11), s.FontFeatures("tnum"), s.TextColor(uiTextMutedCol()), s.SingleLine(true))
+						myui.Show(func() bool { return !isSnoozedRow.Get() }, func() {
+							myui.Text(func() string {
+								timeShort, _, _ := mail.FormatMessageTimes(rowMsg.Get().Date)
+								return timeShort
+							}).Style(s.FontSize(11), s.FontFeatures("tnum"), s.TextColor(uiTextMutedCol()), s.SingleLine(true))
+						})
 					})
 				})
 
 				// 第 2 行：主题 + 附件图标 | 聚合数与账号标签靠最右严格垂直对齐
 				myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
 					myui.Row().Style(s.Align(s.Center), s.Gap(5), s.MinWidth(0), s.Grow(1)).Children(func() {
-						myui.Text(func() string { return rowMsg.Get().Subject }).Style(
+						myui.Text(func() string {
+							cur := rowMsg.Get()
+							if strings.TrimSpace(cur.Subject) == "" {
+								if IsDraftMessage(cur) {
+									return "（无主题草稿）"
+								}
+								return "（无主题）"
+							}
+							return cur.Subject
+						}).Style(
 							s.FontSize(12.5),
 							s.FontWeight(s.Medium),
 							s.TextColor(uiTextPrimaryCol()),

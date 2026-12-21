@@ -3,6 +3,7 @@ package ui
 import (
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -189,29 +190,72 @@ func renderReaderToolbar(m *MailModel) {
 		s.Justify(s.SpaceBetween),
 	).DragWindow().Children(func() {
 		myui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+			isDraftSelected := myui.NewMemo(func() bool {
+				cur := m.selectedMessage.Get()
+				return cur != nil && IsDraftMessage(*cur)
+			})
+			myui.Show(isDraftSelected, func() {
+				if smartisan {
+					btnFg := primaryBtnTextColor(true)
+					myui.Row().Label("继续编辑").Style(
+						smPrimaryButtonAttr(true, "accent", 7.5, true),
+						s.Height(30),
+						s.Padding(0, 12),
+						centerBoth,
+						s.Gap(6),
+						s.Cursor(s.CursorPointer),
+					).OnClick(func() {
+						if cur := m.selectedMessage.Peek(); cur != nil {
+							m.OpenDraftCompose(*cur)
+						}
+					}).Children(func() {
+						myui.Icon(icoCompose).Style(s.Width(13), s.Height(13), s.TextColor(btnFg))
+						myui.Text("继续编辑").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(btnFg))
+					})
+				} else {
+					renderArcActionButton(ArcActionButtonSpec{
+						Variant:   ArcBtnPrimary,
+						Height:    30,
+						PaddingX:  13,
+						FontSize:  12.5,
+						IconSize:  13,
+						IdleIcon:  icoCompose,
+						IdleLabel: "继续编辑",
+						OnClick: func() {
+							if cur := m.selectedMessage.Peek(); cur != nil {
+								m.OpenDraftCompose(*cur)
+							}
+						},
+					})
+				}
+			})
+
 			var snoozeBtn myui.Element
 			// Arc UI Expanding Button Group：悬停按当前字数精确展宽并顺滑推动右侧图标，支持原地绿色确认反馈
 			renderArcExpandingButtonGroup(m.toolbarHoveredID, m.toolbarConfirmID, []ArcExpandingAction{
 				{
-					ID:    "reply",
-					Icon:  icoReply,
-					Label: "回复",
+					ID:        "reply",
+					Icon:      icoReply,
+					Label:     "回复",
+					VisibleFn: func() bool { return !isDraftSelected.Get() },
 					OnClick: func() {
 						m.OpenReplyCompose("回复", "")
 					},
 				},
 				{
-					ID:    "reply-all",
-					Icon:  icoReplyAll,
-					Label: "回复全部",
+					ID:        "reply-all",
+					Icon:      icoReplyAll,
+					Label:     "回复全部",
+					VisibleFn: func() bool { return !isDraftSelected.Get() },
 					OnClick: func() {
 						m.OpenReplyCompose("回复全部", "")
 					},
 				},
 				{
-					ID:    "forward",
-					Icon:  icoForward,
-					Label: "转发",
+					ID:        "forward",
+					Icon:      icoForward,
+					Label:     "转发",
+					VisibleFn: func() bool { return !isDraftSelected.Get() },
 					OnClick: func() {
 						m.OpenReplyCompose("转发", "")
 					},
@@ -221,6 +265,7 @@ func renderReaderToolbar(m *MailModel) {
 					Icon:         icoArchive,
 					Label:        "归档",
 					ConfirmLabel: "已归档",
+					VisibleFn:    func() bool { return !isDraftSelected.Get() },
 					OnClick: func() {
 						if cur := m.selectedMessage.Peek(); cur != nil {
 							m.ArchiveMessage(cur.ID)
@@ -256,9 +301,22 @@ func renderReaderToolbar(m *MailModel) {
 					},
 				},
 				{
-					ID:                   "snooze",
-					Icon:                 icoClock,
-					Label:                "稍后",
+					ID:    "snooze",
+					Icon:  icoClock,
+					Label: "稍后",
+					IconColorFn: func() s.Color {
+						if cur := m.selectedMessage.Get(); cur != nil && !cur.SnoozedUntil.IsZero() {
+							return colAccentAmber
+						}
+						return colTextSecondary
+					},
+					LabelFn: func() string {
+						if cur := m.selectedMessage.Get(); cur != nil && !cur.SnoozedUntil.IsZero() {
+							return FormatSnoozeBadge(cur.SnoozedUntil)
+						}
+						return "稍后"
+					},
+					VisibleFn:            func() bool { return !isDraftSelected.Get() },
 					ActiveFn:             m.snoozeMenuOpen.Get,
 					KeepExpandedOnActive: true,
 					AnchorRef:            &snoozeBtn,
@@ -281,18 +339,29 @@ func renderReaderToolbar(m *MailModel) {
 				},
 			})
 			myui.Popover(snoozeBtn, m.snoozeMenuOpen, func(panel myui.Element) {
-				styleArcPopover(panel, 184)
-				renderPopoverItem(icoClock, "今天晚些", "18:00", func() {
-					m.snoozeMenuOpen.Set(false)
-					m.Notify("已设为今天 18:00 再次提醒")
-				})
-				renderPopoverItem(icoClock, "明天上午", "09:00", func() {
-					m.snoozeMenuOpen.Set(false)
-					m.Notify("已设为明天 09:00 再次提醒")
-				})
-				renderPopoverItem(icoClock, "下周一上午", "09:00", func() {
-					m.snoozeMenuOpen.Set(false)
-					m.Notify("已设为下周一 09:00 再次提醒")
+				styleArcPopover(panel, 212)
+				myui.DynamicOn(m.snoozeMenuOpen.Get, func(open bool) {
+					if !open {
+						return
+					}
+					cur := m.selectedMessage.Peek()
+					if cur != nil && !cur.SnoozedUntil.IsZero() {
+						renderPopoverItem(icoClose, "取消稍后提醒", FormatSnoozeBadge(cur.SnoozedUntil), func() {
+							m.snoozeMenuOpen.Set(false)
+							if target := m.selectedMessage.Peek(); target != nil {
+								m.UnsnoozeMessage(target.ID)
+							}
+						})
+					}
+					for _, opt := range BuildSnoozeMenuOptions(time.Now()) {
+						opt := opt
+						renderPopoverItem(icoClock, opt.Label, opt.TimeHint, func() {
+							m.snoozeMenuOpen.Set(false)
+							if target := m.selectedMessage.Peek(); target != nil {
+								m.SnoozeMessage(target.ID, opt.Target, opt.ToastDesc)
+							}
+						})
+					}
 				})
 			})
 
@@ -1345,7 +1414,7 @@ func renderEmailBodyContent(m *MailModel, email mail.Message) {
 			})
 		})
 	}, func() {
-		renderPlainTextBody(email.BodyText)
+		renderPlainTextBody(m.ResolveMessageText(email))
 	})
 }
 
@@ -1358,7 +1427,11 @@ func renderEmailBodyContentLive(m *MailModel, liveMsg *myui.Memo[mail.Message]) 
 		return liveMsg.Get().HasHTML() && (m.htmlViewCapable || m.htmlView.Get() != nil) && !m.preferPlainText.Get()
 	})
 	plainBody := myui.NewMemo(func() string {
-		return liveMsg.Get().BodyText
+		cur := liveMsg.Get()
+		if useHTML.Get() {
+			return ""
+		}
+		return m.ResolveMessageText(cur)
 	})
 	myui.Show(useHTML, func() {
 		myui.Box().Style(

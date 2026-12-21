@@ -18,13 +18,15 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 )
 
 const (
-	mailDBSchemaVersion        = 4
+	mailDBSchemaVersion        = 5
 	sqliteBodyRefPrefix        = "sqlite:"
+	sqliteTextRefPrefix        = "sqlite-txt:"
 	InlineImageRefPrefix       = "plume-img://"
 	InlineImageURLPathPrefix   = "/inline-img/"
 	inlineImageRefPrefix       = InlineImageRefPrefix
@@ -44,12 +46,17 @@ type inlineImageBlob struct {
 }
 
 type preparedHTMLBody struct {
-	hasNewHTML   bool
-	hasHTML      bool
-	rawBytes     int
-	payload      []byte
-	compressType int
-	images       []inlineImageBlob
+	hasNewHTML       bool
+	hasHTML          bool
+	rawBytes         int
+	payload          []byte
+	compressType     int
+	images           []inlineImageBlob
+	hasNewText       bool
+	hasText          bool
+	textRawBytes     int
+	textPayload      []byte
+	textCompressType int
 }
 
 // MailDB 基于纯 Go SQLite（modernc.org/sqlite，WAL 模式）持久化各账号的文件夹、邮件元数据、
@@ -152,6 +159,10 @@ func (m *MailDB) initSchema() error {
 		_, _ = m.db.Exec(`DROP TABLE IF EXISTS message_images;`)
 		_, _ = m.db.Exec(`DROP TABLE IF EXISTS message_bodies;`)
 	}
+	if curVersion > 0 && curVersion < 5 {
+		// v5 起全文索引升级为 rowid 对齐的 trigram 分词器（消除 UNINDEXED 全表扫描并原生加速中英文子串检索）。
+		_, _ = m.db.Exec(`DROP TABLE IF EXISTS messages_fts;`)
+	}
 
 	ddl := []string{
 		`CREATE TABLE IF NOT EXISTS folders (
@@ -177,6 +188,9 @@ func (m *MailDB) initSchema() error {
 			remote_id          TEXT NOT NULL,
 			thread_id          TEXT NOT NULL DEFAULT '',
 			message_id         TEXT NOT NULL DEFAULT '',
+			in_reply_to        TEXT NOT NULL DEFAULT '',
+			references_json    TEXT NOT NULL DEFAULT '[]',
+			snoozed_until      INTEGER NOT NULL DEFAULT 0,
 			account_label      TEXT NOT NULL DEFAULT '',
 			account_color_hex  TEXT NOT NULL DEFAULT '',
 			provider           TEXT NOT NULL DEFAULT '',
@@ -187,6 +201,8 @@ func (m *MailDB) initSchema() error {
 			subject            TEXT NOT NULL DEFAULT '',
 			snippet            TEXT NOT NULL DEFAULT '',
 			body_text          TEXT NOT NULL DEFAULT '',
+			has_text           INTEGER NOT NULL DEFAULT 0,
+			body_text_bytes    INTEGER NOT NULL DEFAULT 0,
 			has_html           INTEGER NOT NULL DEFAULT 0,
 			body_html_bytes    INTEGER NOT NULL DEFAULT 0,
 			body_truncated     INTEGER NOT NULL DEFAULT 0,
@@ -218,11 +234,14 @@ func (m *MailDB) initSchema() error {
 			ON messages (account_id, thread_id);`,
 
 		`CREATE TABLE IF NOT EXISTS message_bodies (
-			message_id    TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
-			body_html     BLOB NOT NULL DEFAULT X'',
-			compress_type INTEGER NOT NULL DEFAULT 0,
-			raw_bytes     INTEGER NOT NULL DEFAULT 0,
-			updated_at    INTEGER NOT NULL DEFAULT 0
+			message_id         TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+			body_html          BLOB NOT NULL DEFAULT X'',
+			compress_type      INTEGER NOT NULL DEFAULT 0,
+			raw_bytes          INTEGER NOT NULL DEFAULT 0,
+			body_text          BLOB NOT NULL DEFAULT X'',
+			text_compress_type INTEGER NOT NULL DEFAULT 0,
+			text_raw_bytes     INTEGER NOT NULL DEFAULT 0,
+			updated_at         INTEGER NOT NULL DEFAULT 0
 		);`,
 
 		`CREATE TABLE IF NOT EXISTS message_images (
@@ -254,17 +273,13 @@ func (m *MailDB) initSchema() error {
 		);`,
 
 		`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-			message_id UNINDEXED,
-			account_id UNINDEXED,
 			subject,
 			from_name,
 			from_email,
 			snippet,
 			body_text,
-			tokenize = 'unicode61'
+			tokenize = 'trigram'
 		);`,
-
-		fmt.Sprintf(`PRAGMA user_version = %d;`, mailDBSchemaVersion),
 	}
 
 	for _, stmt := range ddl {
@@ -272,15 +287,230 @@ func (m *MailDB) initSchema() error {
 			return fmt.Errorf("初始化 SQLite 表结构失败: %w", err)
 		}
 	}
-	// 无损迁移旧版 folders 表：补充 uid_validity 与 last_synced_at 列，不丢失任何已缓存邮件。
+	// 无损迁移旧版表结构：补充缺失列，不丢失任何已缓存邮件。
 	if err := m.ensureTableColumn("folders", "uid_validity", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
 	if err := m.ensureTableColumn("folders", "last_synced_at", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
+	if err := m.ensureTableColumn("messages", "has_text", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := m.ensureTableColumn("messages", "body_text_bytes", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := m.ensureTableColumn("messages", "in_reply_to", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := m.ensureTableColumn("messages", "references_json", "TEXT NOT NULL DEFAULT '[]'"); err != nil {
+		return err
+	}
+	if err := m.ensureTableColumn("messages", "snoozed_until", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := m.ensureTableColumn("message_bodies", "body_text", "BLOB NOT NULL DEFAULT X''"); err != nil {
+		return err
+	}
+	if err := m.ensureTableColumn("message_bodies", "text_compress_type", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := m.ensureTableColumn("message_bodies", "text_raw_bytes", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := m.migrateToV5(curVersion); err != nil {
+		return err
+	}
+	if _, err := m.db.Exec(fmt.Sprintf(`PRAGMA user_version = %d;`, mailDBSchemaVersion)); err != nil {
+		return fmt.Errorf("更新 SQLite schema 版本失败: %w", err)
+	}
 	if err := m.initContactsSchema(); err != nil {
 		return err
+	}
+	return nil
+}
+
+// migrateToV5 将旧版驻留于 messages 主表的明文 body_text 分批压缩迁入 message_bodies，
+// 并在升级到 v5 时按整数 rowid 重建 trigram 全文检索索引，全程流式分批避免大库占满内存。
+func (m *MailDB) migrateToV5(prevVersion int) error {
+	var hasInlineText int
+	_ = m.db.QueryRow(`SELECT 1 FROM messages WHERE body_text != '' LIMIT 1`).Scan(&hasInlineText)
+	needRebuildFTS := (prevVersion > 0 && prevVersion < 5) || hasInlineText == 1
+	if hasInlineText == 0 && !needRebuildFTS {
+		return nil
+	}
+
+	const batchSize = 250
+	now := time.Now().UnixNano()
+
+	if hasInlineText == 1 {
+		type legacyTextRow struct {
+			id   string
+			text string
+		}
+		for {
+			rows, err := m.db.Query(`SELECT id, body_text FROM messages WHERE body_text != '' LIMIT ?`, batchSize)
+			if err != nil {
+				return fmt.Errorf("读取待迁移旧纯文本正文失败: %w", err)
+			}
+			batch := make([]legacyTextRow, 0, batchSize)
+			for rows.Next() {
+				var r legacyTextRow
+				if err := rows.Scan(&r.id, &r.text); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				batch = append(batch, r)
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			_ = rows.Close()
+			if len(batch) == 0 {
+				break
+			}
+
+			tx, err := m.db.Begin()
+			if err != nil {
+				return err
+			}
+			upBody, err := tx.Prepare(`
+				INSERT INTO message_bodies (message_id, body_text, text_compress_type, text_raw_bytes, updated_at)
+				VALUES (?, ?, ?, ?, ?)
+				ON CONFLICT(message_id) DO UPDATE SET
+					body_text          = excluded.body_text,
+					text_compress_type = excluded.text_compress_type,
+					text_raw_bytes     = excluded.text_raw_bytes,
+					updated_at         = excluded.updated_at
+			`)
+			if err != nil {
+				_ = tx.Rollback()
+				return err
+			}
+			upMsg, err := tx.Prepare(`UPDATE messages SET body_text = '', has_text = 1, body_text_bytes = ? WHERE id = ?`)
+			if err != nil {
+				_ = upBody.Close()
+				_ = tx.Rollback()
+				return err
+			}
+			for _, item := range batch {
+				payload, cType := compressHTMLPayload(item.text)
+				rawLen := len(item.text)
+				if _, err := upBody.Exec(item.id, payload, cType, rawLen, now); err != nil {
+					_ = upMsg.Close()
+					_ = upBody.Close()
+					_ = tx.Rollback()
+					return err
+				}
+				if _, err := upMsg.Exec(rawLen, item.id); err != nil {
+					_ = upMsg.Close()
+					_ = upBody.Close()
+					_ = tx.Rollback()
+					return err
+				}
+			}
+			_ = upMsg.Close()
+			_ = upBody.Close()
+			if err := tx.Commit(); err != nil {
+				return err
+			}
+		}
+	}
+
+	if needRebuildFTS {
+		type ftsSeedRow struct {
+			rowID     int64
+			subject   string
+			fromName  string
+			fromEmail string
+			snippet   string
+			bodyText  string
+		}
+		var lastRowID int64
+		for {
+			rows, err := m.db.Query(`
+				SELECT m.rowid, m.subject, m.from_name, m.from_email, m.snippet, m.body_text,
+				       COALESCE(b.body_text, X''), COALESCE(b.text_compress_type, 0)
+				FROM messages m
+				LEFT JOIN message_bodies b ON b.message_id = m.id
+				WHERE m.rowid > ?
+				ORDER BY m.rowid ASC
+				LIMIT ?
+			`, lastRowID, batchSize)
+			if err != nil {
+				return fmt.Errorf("读取全文索引重建数据失败: %w", err)
+			}
+			batch := make([]ftsSeedRow, 0, batchSize)
+			for rows.Next() {
+				var (
+					r          ftsSeedRow
+					inlineText string
+					extPayload []byte
+					extComp    int
+				)
+				if err := rows.Scan(&r.rowID, &r.subject, &r.fromName, &r.fromEmail, &r.snippet, &inlineText, &extPayload, &extComp); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				if len(extPayload) > 0 {
+					if dec, dErr := decompressHTMLPayload(extPayload, extComp); dErr == nil {
+						r.bodyText = dec
+					}
+				}
+				if r.bodyText == "" {
+					r.bodyText = inlineText
+				}
+				lastRowID = r.rowID
+				batch = append(batch, r)
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			_ = rows.Close()
+			if len(batch) == 0 {
+				break
+			}
+
+			tx, err := m.db.Begin()
+			if err != nil {
+				return err
+			}
+			delStmt, err := tx.Prepare(`DELETE FROM messages_fts WHERE rowid = ?`)
+			if err != nil {
+				_ = tx.Rollback()
+				return err
+			}
+			insStmt, err := tx.Prepare(`
+				INSERT INTO messages_fts (rowid, subject, from_name, from_email, snippet, body_text)
+				VALUES (?, ?, ?, ?, ?, ?)
+			`)
+			if err != nil {
+				_ = delStmt.Close()
+				_ = tx.Rollback()
+				return err
+			}
+			for _, r := range batch {
+				if _, err := delStmt.Exec(r.rowID); err != nil {
+					_ = insStmt.Close()
+					_ = delStmt.Close()
+					_ = tx.Rollback()
+					return err
+				}
+				if _, err := insStmt.Exec(r.rowID, r.subject, r.fromName, r.fromEmail, r.snippet, r.bodyText); err != nil {
+					_ = insStmt.Close()
+					_ = delStmt.Close()
+					_ = tx.Rollback()
+					return err
+				}
+			}
+			_ = insStmt.Close()
+			_ = delStmt.Close()
+			if err := tx.Commit(); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -332,6 +562,27 @@ func parseSQLiteBodyRef(ref string) string {
 		return ""
 	}
 	rest := strings.TrimPrefix(trimmed, sqliteBodyRefPrefix)
+	if idx := strings.LastIndexByte(rest, '#'); idx > 0 {
+		rest = rest[:idx]
+	}
+	return rest
+}
+
+// formatSQLiteTextRef 构造外置 SQLite 纯文本引用标识，附带字节长度便于体积统计与变更感知。
+func formatSQLiteTextRef(msgID string, textBytes int) string {
+	if msgID == "" || textBytes <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s%s#%d", sqliteTextRefPrefix, msgID, textBytes)
+}
+
+// parseSQLiteTextRef 从 BodyTextRef 解析出对应的 message_id。
+func parseSQLiteTextRef(ref string) string {
+	trimmed := strings.TrimSpace(ref)
+	if !strings.HasPrefix(trimmed, sqliteTextRefPrefix) {
+		return ""
+	}
+	rest := strings.TrimPrefix(trimmed, sqliteTextRefPrefix)
 	if idx := strings.LastIndexByte(rest, '#'); idx > 0 {
 		rest = rest[:idx]
 	}
@@ -556,10 +807,21 @@ func (m *MailDB) prepareHTMLBodies(msgs []Message) ([]preparedHTMLBody, []string
 				images:       blobs,
 			}
 		} else if msg.BodyHTMLRef != "" {
-			prepared[i] = preparedHTMLBody{
-				hasHTML:  true,
-				rawBytes: msg.BodyHTMLBytes,
-			}
+			prepared[i].hasHTML = true
+			prepared[i].rawBytes = msg.BodyHTMLBytes
+		}
+
+		rawText := msg.BodyText
+		if rawText != "" {
+			tPayload, tType := compressHTMLPayload(rawText)
+			prepared[i].hasNewText = true
+			prepared[i].hasText = true
+			prepared[i].textRawBytes = len(rawText)
+			prepared[i].textPayload = tPayload
+			prepared[i].textCompressType = tType
+		} else if msg.BodyTextRef != "" {
+			prepared[i].hasText = true
+			prepared[i].textRawBytes = msg.BodyTextBytes
 		}
 	}
 	return prepared, pinned, release, nil
@@ -613,9 +875,10 @@ func (m *MailDB) LoadAccountCache(accountID string) ([]Folder, []Message, error)
 	mRows, err := m.db.Query(`
 		SELECT
 			id, account_id, remote_id, thread_id, message_id,
+			in_reply_to, references_json, snoozed_until,
 			account_label, account_color_hex, provider,
 			from_name, from_email, to_json, cc_json,
-			subject, snippet, body_text,
+			subject, snippet, body_text, has_text, body_text_bytes,
 			has_html, body_html_bytes, body_truncated, body_full_loaded,
 			date_unix_ns, unread, starred, archived, deleted,
 			folder_role, folder_ids_json, attachments_json, has_attach,
@@ -636,6 +899,7 @@ func (m *MailDB) LoadAccountCache(accountID string) ([]Folder, []Message, error)
 			msg              Message
 			provider         string
 			folderRole       string
+			referencesJSON   string
 			toJSON           string
 			ccJSON           string
 			folderIDsJSON    string
@@ -643,7 +907,10 @@ func (m *MailDB) LoadAccountCache(accountID string) ([]Folder, []Message, error)
 			heroJSON         string
 			aiSummaryJSON    string
 			quickRepliesJSON string
+			inlineText       string
+			snoozedUnixNs    int64
 			dateUnixNs       int64
+			hasText          int
 			hasHTML          int
 			bodyTruncated    int
 			bodyFullLoaded   int
@@ -655,9 +922,10 @@ func (m *MailDB) LoadAccountCache(accountID string) ([]Folder, []Message, error)
 		)
 		err := mRows.Scan(
 			&msg.ID, &msg.AccountID, &msg.RemoteID, &msg.ThreadID, &msg.MessageID,
+			&msg.InReplyTo, &referencesJSON, &snoozedUnixNs,
 			&msg.AccountLabel, &msg.AccountColorHex, &provider,
 			&msg.FromName, &msg.FromEmail, &toJSON, &ccJSON,
-			&msg.Subject, &msg.Snippet, &msg.BodyText,
+			&msg.Subject, &msg.Snippet, &inlineText, &hasText, &msg.BodyTextBytes,
 			&hasHTML, &msg.BodyHTMLBytes, &bodyTruncated, &bodyFullLoaded,
 			&dateUnixNs, &unread, &starred, &archived, &deleted,
 			&folderRole, &folderIDsJSON, &attachmentsJSON, &hasAttach,
@@ -669,6 +937,9 @@ func (m *MailDB) LoadAccountCache(accountID string) ([]Folder, []Message, error)
 		}
 		msg.Provider = ProviderType(provider)
 		msg.FolderRole = FolderRole(folderRole)
+		if snoozedUnixNs > 0 {
+			msg.SnoozedUntil = time.Unix(0, snoozedUnixNs)
+		}
 		if dateUnixNs != 0 {
 			msg.Date = time.Unix(0, dateUnixNs)
 		}
@@ -679,6 +950,17 @@ func (m *MailDB) LoadAccountCache(accountID string) ([]Folder, []Message, error)
 		msg.Archived = archived != 0
 		msg.Deleted = deleted != 0
 		msg.HasAttach = hasAttach != 0
+		if hasText != 0 || inlineText != "" {
+			sizeHint := msg.BodyTextBytes
+			if sizeHint <= 0 {
+				sizeHint = len(inlineText)
+			}
+			if sizeHint <= 0 {
+				sizeHint = 1
+			}
+			msg.BodyTextBytes = sizeHint
+			msg.BodyTextRef = formatSQLiteTextRef(msg.ID, sizeHint)
+		}
 		if hasHTML != 0 {
 			sizeHint := msg.BodyHTMLBytes
 			if sizeHint <= 0 {
@@ -686,6 +968,7 @@ func (m *MailDB) LoadAccountCache(accountID string) ([]Folder, []Message, error)
 			}
 			msg.BodyHTMLRef = formatSQLiteBodyRef(msg.ID, sizeHint)
 		}
+		unmarshalJSONString(referencesJSON, &msg.References)
 		unmarshalJSONString(toJSON, &msg.To)
 		unmarshalJSONString(ccJSON, &msg.Cc)
 		unmarshalJSONString(folderIDsJSON, &msg.FolderIDs)
@@ -941,9 +1224,10 @@ func upsertMessagesTx(tx *sql.Tx, msgs []Message, prepared []preparedHTMLBody, n
 	msgStmt, err := tx.Prepare(`
 		INSERT INTO messages (
 			id, account_id, remote_id, thread_id, message_id,
+			in_reply_to, references_json, snoozed_until,
 			account_label, account_color_hex, provider,
 			from_name, from_email, to_json, cc_json,
-			subject, snippet, body_text,
+			subject, snippet, body_text, has_text, body_text_bytes,
 			has_html, body_html_bytes, body_truncated, body_full_loaded,
 			date_unix_ns, unread, starred, archived, deleted,
 			folder_role, folder_ids_json, attachments_json, has_attach,
@@ -952,8 +1236,9 @@ func upsertMessagesTx(tx *sql.Tx, msgs []Message, prepared []preparedHTMLBody, n
 		) VALUES (
 			?, ?, ?, ?, ?,
 			?, ?, ?,
-			?, ?, ?, ?,
 			?, ?, ?,
+			?, ?, ?, ?,
+			?, ?, '', ?, ?,
 			?, ?, ?, ?,
 			?, ?, ?, ?, ?,
 			?, ?, ?, ?,
@@ -965,6 +1250,9 @@ func upsertMessagesTx(tx *sql.Tx, msgs []Message, prepared []preparedHTMLBody, n
 			remote_id          = excluded.remote_id,
 			thread_id          = excluded.thread_id,
 			message_id         = excluded.message_id,
+			in_reply_to        = CASE WHEN excluded.in_reply_to != '' THEN excluded.in_reply_to ELSE messages.in_reply_to END,
+			references_json    = CASE WHEN excluded.references_json != '[]' THEN excluded.references_json ELSE messages.references_json END,
+			snoozed_until      = CASE WHEN excluded.snoozed_until > 0 THEN excluded.snoozed_until ELSE messages.snoozed_until END,
 			account_label      = excluded.account_label,
 			account_color_hex  = excluded.account_color_hex,
 			provider           = excluded.provider,
@@ -974,7 +1262,9 @@ func upsertMessagesTx(tx *sql.Tx, msgs []Message, prepared []preparedHTMLBody, n
 			cc_json            = excluded.cc_json,
 			subject            = excluded.subject,
 			snippet            = excluded.snippet,
-			body_text          = excluded.body_text,
+			body_text          = '',
+			has_text           = excluded.has_text,
+			body_text_bytes    = excluded.body_text_bytes,
 			has_html           = excluded.has_html,
 			body_html_bytes    = excluded.body_html_bytes,
 			body_truncated     = excluded.body_truncated,
@@ -1001,7 +1291,13 @@ func upsertMessagesTx(tx *sql.Tx, msgs []Message, prepared []preparedHTMLBody, n
 	}
 	defer msgStmt.Close()
 
-	bodyUpsertStmt, err := tx.Prepare(`
+	rowIDStmt, err := tx.Prepare(`SELECT rowid FROM messages WHERE id = ?`)
+	if err != nil {
+		return nil, err
+	}
+	defer rowIDStmt.Close()
+
+	bodyHTMLUpsertStmt, err := tx.Prepare(`
 		INSERT INTO message_bodies (message_id, body_html, compress_type, raw_bytes, updated_at)
 		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(message_id) DO UPDATE SET
@@ -1013,7 +1309,47 @@ func upsertMessagesTx(tx *sql.Tx, msgs []Message, prepared []preparedHTMLBody, n
 	if err != nil {
 		return nil, err
 	}
-	defer bodyUpsertStmt.Close()
+	defer bodyHTMLUpsertStmt.Close()
+
+	bodyHTMLClearStmt, err := tx.Prepare(`
+		UPDATE message_bodies
+		SET body_html = X'', compress_type = 0, raw_bytes = 0, updated_at = ?
+		WHERE message_id = ?
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer bodyHTMLClearStmt.Close()
+
+	bodyTextUpsertStmt, err := tx.Prepare(`
+		INSERT INTO message_bodies (message_id, body_text, text_compress_type, text_raw_bytes, updated_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(message_id) DO UPDATE SET
+			body_text          = excluded.body_text,
+			text_compress_type = excluded.text_compress_type,
+			text_raw_bytes     = excluded.text_raw_bytes,
+			updated_at         = excluded.updated_at
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer bodyTextUpsertStmt.Close()
+
+	bodyTextClearStmt, err := tx.Prepare(`
+		UPDATE message_bodies
+		SET body_text = X'', text_compress_type = 0, text_raw_bytes = 0, updated_at = ?
+		WHERE message_id = ?
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer bodyTextClearStmt.Close()
+
+	bodyTextReadStmt, err := tx.Prepare(`SELECT body_text, text_compress_type FROM message_bodies WHERE message_id = ?`)
+	if err != nil {
+		return nil, err
+	}
+	defer bodyTextReadStmt.Close()
 
 	bodyDeleteStmt, err := tx.Prepare(`DELETE FROM message_bodies WHERE message_id = ?`)
 	if err != nil {
@@ -1042,15 +1378,15 @@ func upsertMessagesTx(tx *sql.Tx, msgs []Message, prepared []preparedHTMLBody, n
 	}
 	defer imgInsertStmt.Close()
 
-	ftsDeleteStmt, err := tx.Prepare(`DELETE FROM messages_fts WHERE message_id = ?`)
+	ftsDeleteStmt, err := tx.Prepare(`DELETE FROM messages_fts WHERE rowid = ?`)
 	if err != nil {
 		return nil, err
 	}
 	defer ftsDeleteStmt.Close()
 
 	ftsInsertStmt, err := tx.Prepare(`
-		INSERT INTO messages_fts (message_id, account_id, subject, from_name, from_email, snippet, body_text)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO messages_fts (rowid, subject, from_name, from_email, snippet, body_text)
+		VALUES (?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
 		return nil, err
@@ -1078,7 +1414,12 @@ func upsertMessagesTx(tx *sql.Tx, msgs []Message, prepared []preparedHTMLBody, n
 			continue
 		}
 		prep := prepared[i]
+		ftsBodyText := msg.BodyText
 
+		var snoozedUnixNs int64
+		if !msg.SnoozedUntil.IsZero() {
+			snoozedUnixNs = msg.SnoozedUntil.UnixNano()
+		}
 		var dateUnixNs int64
 		if !msg.Date.IsZero() {
 			dateUnixNs = msg.Date.UnixNano()
@@ -1092,9 +1433,10 @@ func upsertMessagesTx(tx *sql.Tx, msgs []Message, prepared []preparedHTMLBody, n
 
 		if _, err := msgStmt.Exec(
 			msg.ID, msg.AccountID, msg.RemoteID, msg.ThreadID, msg.MessageID,
+			msg.InReplyTo, marshalJSONString(msg.References, "[]"), snoozedUnixNs,
 			msg.AccountLabel, msg.AccountColorHex, string(msg.Provider),
 			msg.FromName, msg.FromEmail, marshalJSONString(msg.To, "[]"), marshalJSONString(msg.Cc, "[]"),
-			msg.Subject, msg.Snippet, msg.BodyText,
+			msg.Subject, msg.Snippet, boolToInt(prep.hasText), prep.textRawBytes,
 			boolToInt(prep.hasHTML), prep.rawBytes, boolToInt(msg.BodyTruncated), boolToInt(msg.BodyFullLoaded),
 			dateUnixNs, boolToInt(msg.Unread), boolToInt(msg.Starred), boolToInt(msg.Archived), boolToInt(msg.Deleted),
 			string(msg.FolderRole), marshalJSONString(msg.FolderIDs, "[]"), marshalJSONString(msg.Attachments, "[]"), boolToInt(msg.HasAttach),
@@ -1104,24 +1446,7 @@ func upsertMessagesTx(tx *sql.Tx, msgs []Message, prepared []preparedHTMLBody, n
 			return nil, err
 		}
 
-		// 正文分离存储：有新 HTML 时写入压缩正文与去重图片索引；仅有 BodyHTMLRef 时保留已有完整正文；无 HTML 则清理。
-		if prep.hasNewHTML {
-			collectOldImageHashes(msg.ID)
-			if _, err := bodyUpsertStmt.Exec(msg.ID, prep.payload, prep.compressType, prep.rawBytes, now); err != nil {
-				return nil, err
-			}
-			if _, err := imgDeleteStmt.Exec(msg.ID); err != nil {
-				return nil, err
-			}
-			for _, img := range prep.images {
-				if _, err := imgInsertStmt.Exec(msg.ID, img.hash, img.contentType, len(img.data)); err != nil {
-					return nil, err
-				}
-			}
-			msg.BodyHTMLBytes = prep.rawBytes
-			msg.BodyHTMLRef = formatSQLiteBodyRef(msg.ID, prep.rawBytes)
-			msg.BodyHTML = ""
-		} else if !prep.hasHTML {
+		if !prep.hasHTML && !prep.hasText {
 			collectOldImageHashes(msg.ID)
 			if _, err := bodyDeleteStmt.Exec(msg.ID); err != nil {
 				return nil, err
@@ -1129,13 +1454,80 @@ func upsertMessagesTx(tx *sql.Tx, msgs []Message, prepared []preparedHTMLBody, n
 			if _, err := imgDeleteStmt.Exec(msg.ID); err != nil {
 				return nil, err
 			}
+			msg.BodyHTML = ""
+			msg.BodyHTMLRef = ""
+			msg.BodyHTMLBytes = 0
+			msg.BodyText = ""
+			msg.BodyTextRef = ""
+			msg.BodyTextBytes = 0
+		} else {
+			// HTML 正文分离存储：有新 HTML 时写入压缩正文与去重图片索引；仅有 BodyHTMLRef 时保留已有完整正文；无 HTML 则清理该列。
+			if prep.hasNewHTML {
+				collectOldImageHashes(msg.ID)
+				if _, err := bodyHTMLUpsertStmt.Exec(msg.ID, prep.payload, prep.compressType, prep.rawBytes, now); err != nil {
+					return nil, err
+				}
+				if _, err := imgDeleteStmt.Exec(msg.ID); err != nil {
+					return nil, err
+				}
+				for _, img := range prep.images {
+					if _, err := imgInsertStmt.Exec(msg.ID, img.hash, img.contentType, len(img.data)); err != nil {
+						return nil, err
+					}
+				}
+				msg.BodyHTMLBytes = prep.rawBytes
+				msg.BodyHTMLRef = formatSQLiteBodyRef(msg.ID, prep.rawBytes)
+				msg.BodyHTML = ""
+			} else if !prep.hasHTML {
+				collectOldImageHashes(msg.ID)
+				if _, err := bodyHTMLClearStmt.Exec(now, msg.ID); err != nil {
+					return nil, err
+				}
+				if _, err := imgDeleteStmt.Exec(msg.ID); err != nil {
+					return nil, err
+				}
+				msg.BodyHTML = ""
+				msg.BodyHTMLRef = ""
+				msg.BodyHTMLBytes = 0
+			}
+
+			// 纯文本正文分离压缩存储：写入后立即清空内存中的 BodyText 并转为 BodyTextRef，消除常驻堆膨胀。
+			if prep.hasNewText {
+				if _, err := bodyTextUpsertStmt.Exec(msg.ID, prep.textPayload, prep.textCompressType, prep.textRawBytes, now); err != nil {
+					return nil, err
+				}
+				msg.BodyTextBytes = prep.textRawBytes
+				msg.BodyTextRef = formatSQLiteTextRef(msg.ID, prep.textRawBytes)
+				msg.BodyText = ""
+			} else if !prep.hasText {
+				if _, err := bodyTextClearStmt.Exec(now, msg.ID); err != nil {
+					return nil, err
+				}
+				msg.BodyText = ""
+				msg.BodyTextRef = ""
+				msg.BodyTextBytes = 0
+			} else if ftsBodyText == "" {
+				var (
+					extPayload []byte
+					extComp    int
+				)
+				if rErr := bodyTextReadStmt.QueryRow(msg.ID).Scan(&extPayload, &extComp); rErr == nil && len(extPayload) > 0 {
+					if dec, dErr := decompressHTMLPayload(extPayload, extComp); dErr == nil {
+						ftsBodyText = dec
+					}
+				}
+			}
 		}
 
-		if _, err := ftsDeleteStmt.Exec(msg.ID); err != nil {
+		var rowID int64
+		if err := rowIDStmt.QueryRow(msg.ID).Scan(&rowID); err != nil {
+			return nil, err
+		}
+		if _, err := ftsDeleteStmt.Exec(rowID); err != nil {
 			return nil, err
 		}
 		if _, err := ftsInsertStmt.Exec(
-			msg.ID, msg.AccountID, msg.Subject, msg.FromName, msg.FromEmail, msg.Snippet, msg.BodyText,
+			rowID, msg.Subject, msg.FromName, msg.FromEmail, msg.Snippet, ftsBodyText,
 		); err != nil {
 			return nil, err
 		}
@@ -1290,6 +1682,55 @@ func (m *MailDB) ExpandInlineImages(htmlStr string) string {
 	return strings.NewReplacer(replacements...).Replace(htmlStr)
 }
 
+// LoadBodyText 按需从 message_bodies 表读取并透明解压单封邮件的完整纯文本正文。
+func (m *MailDB) LoadBodyText(messageIDOrRef string) (string, error) {
+	if m == nil {
+		return "", os.ErrNotExist
+	}
+	msgID := parseSQLiteTextRef(messageIDOrRef)
+	if msgID == "" {
+		msgID = strings.TrimSpace(messageIDOrRef)
+	}
+	if msgID == "" {
+		return "", os.ErrNotExist
+	}
+
+	m.mu.RLock()
+	if m.closed || m.db == nil {
+		m.mu.RUnlock()
+		return "", sql.ErrConnDone
+	}
+
+	var (
+		payload      []byte
+		compressType int
+		rawBytes     int
+	)
+	err := m.db.QueryRow(
+		`SELECT body_text, text_compress_type, text_raw_bytes FROM message_bodies WHERE message_id = ?`,
+		msgID,
+	).Scan(&payload, &compressType, &rawBytes)
+	if err == nil && (len(payload) > 0 || rawBytes > 0) {
+		m.mu.RUnlock()
+		return decompressHTMLPayload(payload, compressType)
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		m.mu.RUnlock()
+		return "", err
+	}
+
+	var legacyText string
+	lErr := m.db.QueryRow(`SELECT body_text FROM messages WHERE id = ?`, msgID).Scan(&legacyText)
+	m.mu.RUnlock()
+	if errors.Is(lErr, sql.ErrNoRows) {
+		return "", os.ErrNotExist
+	}
+	if lErr != nil {
+		return "", lErr
+	}
+	return legacyText, nil
+}
+
 // LoadBodyHTML 按需从 message_bodies 表读取并透明解压单封邮件的完整 HTML，
 // 若正文含拆存内嵌图占位符（plume-img://<hash>），自动从 256 桶二进制文件按需还原为 data URI。
 func (m *MailDB) LoadBodyHTML(messageIDOrRef string) (string, error) {
@@ -1356,6 +1797,50 @@ func (m *MailDB) UpdateReadStates(accountID string, remoteIDs []string, unread b
 			}
 		}
 		_ = stmt.Close()
+	}
+	return tx.Commit()
+}
+
+// UpdateMessagesSnooze 在单事务内精准更新一组邮件的「稍后提醒」到期时间戳（until 为零值表示取消/到期清除），
+// markUnread 为 true 时顺带将已到期唤醒的邮件置为未读以便在收件箱醒目呈现。
+func (m *MailDB) UpdateMessagesSnooze(ids []string, until time.Time, markUnread bool) error {
+	if m == nil || len(ids) == 0 {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.db == nil {
+		return sql.ErrConnDone
+	}
+
+	tx, err := m.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	query := `UPDATE messages SET snoozed_until = ?, updated_at = ? WHERE id = ?`
+	if markUnread {
+		query = `UPDATE messages SET snoozed_until = ?, unread = 1, updated_at = ? WHERE id = ?`
+	}
+	stmt, err := tx.Prepare(query)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	var untilNs int64
+	if !until.IsZero() {
+		untilNs = until.UnixNano()
+	}
+	now := time.Now().UnixNano()
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if _, err := stmt.Exec(untilNs, now, id); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -1503,13 +1988,19 @@ func deleteMessagesByIDsTx(tx *sql.Tx, ids []string) ([]string, error) {
 	}
 	defer imgQuery.Close()
 
+	rowIDQuery, err := tx.Prepare(`SELECT rowid FROM messages WHERE id = ?`)
+	if err != nil {
+		return nil, err
+	}
+	defer rowIDQuery.Close()
+
 	delMsg, err := tx.Prepare(`DELETE FROM messages WHERE id = ?`)
 	if err != nil {
 		return nil, err
 	}
 	defer delMsg.Close()
 
-	delFTS, err := tx.Prepare(`DELETE FROM messages_fts WHERE message_id = ?`)
+	delFTS, err := tx.Prepare(`DELETE FROM messages_fts WHERE rowid = ?`)
 	if err != nil {
 		return nil, err
 	}
@@ -1529,10 +2020,13 @@ func deleteMessagesByIDsTx(tx *sql.Tx, ids []string) ([]string, error) {
 			}
 			_ = rows.Close()
 		}
-		if _, err := delMsg.Exec(id); err != nil {
-			return nil, err
+		var rowID int64
+		if rErr := rowIDQuery.QueryRow(id).Scan(&rowID); rErr == nil {
+			if _, err := delFTS.Exec(rowID); err != nil {
+				return nil, err
+			}
 		}
-		if _, err := delFTS.Exec(id); err != nil {
+		if _, err := delMsg.Exec(id); err != nil {
 			return nil, err
 		}
 	}
@@ -1572,7 +2066,7 @@ func (m *MailDB) DeleteAccountData(accountID string) error {
 		_ = rows.Close()
 	}
 
-	if _, err := tx.Exec(`DELETE FROM messages_fts WHERE account_id = ?`, accountID); err != nil {
+	if _, err := tx.Exec(`DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE account_id = ?)`, accountID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM messages WHERE account_id = ?`, accountID); err != nil {
@@ -1884,8 +2378,8 @@ func (m *MailDB) LoadPendingReadOps(accountID string) ([]PendingReadRecord, erro
 	return out, rows.Err()
 }
 
-// SearchLocalIDs 基于 SQLite 索引与 FTS5 执行本地毫秒级搜索，返回按时间倒序排列的邮件 ID 列表。
-// 优先尝试 FTS5，对中文子串或短词自动回退至大小写不敏感的 LIKE 匹配，确保中英文都能准确命中。
+// SearchLocalIDs 基于 SQLite rowid 对齐的 FTS5 trigram 索引执行本地毫秒级全文搜索，返回按时间倒序排列的邮件 ID 列表。
+// 3 字符及以上的中英文任意子串直走 trigram 倒排索引；1~2 字符短词在 messages_fts 上叠加 LIKE 过滤，完整覆盖外置压缩正文。
 func (m *MailDB) SearchLocalIDs(accountID, query string, limit int) ([]string, error) {
 	if m == nil {
 		return nil, nil
@@ -1904,79 +2398,39 @@ func (m *MailDB) SearchLocalIDs(accountID, query string, limit int) ([]string, e
 		return nil, sql.ErrConnDone
 	}
 
-	// 含 CJK 字符时直接用 LIKE 保证任意中文子串命中；纯拉丁词组优先走 FTS5 索引。
-	if !containsCJK(q) {
-		if ftsQuery := buildFTSQuery(q); ftsQuery != "" {
-			var (
-				rows *sql.Rows
-				err  error
-			)
-			if accountID != "" {
-				rows, err = m.db.Query(`
-					SELECT m.id
-					FROM messages_fts f
-					JOIN messages m ON m.id = f.message_id
-					WHERE f.account_id = ? AND messages_fts MATCH ?
-					ORDER BY m.date_unix_ns DESC, m.id DESC
-					LIMIT ?
-				`, accountID, ftsQuery, limit)
-			} else {
-				rows, err = m.db.Query(`
-					SELECT m.id
-					FROM messages_fts f
-					JOIN messages m ON m.id = f.message_id
-					WHERE messages_fts MATCH ?
-					ORDER BY m.date_unix_ns DESC, m.id DESC
-					LIMIT ?
-				`, ftsQuery, limit)
-			}
-			if err == nil {
-				var ids []string
-				for rows.Next() {
-					var id string
-					if scanErr := rows.Scan(&id); scanErr == nil {
-						ids = append(ids, id)
-					}
-				}
-				_ = rows.Close()
-				if len(ids) > 0 {
-					return ids, nil
-				}
-			}
-		}
-	}
-
-	pattern := "%" + escapeLike(strings.ToLower(q)) + "%"
+	ftsQuery, shortTokens := splitTrigramAndShortTokens(q)
 	var (
-		rows *sql.Rows
-		err  error
+		sqlBuf strings.Builder
+		args   []any
 	)
+	sqlBuf.WriteString(`
+		SELECT m.id
+		FROM messages_fts f
+		JOIN messages m ON m.rowid = f.rowid
+		WHERE 1 = 1`)
 	if accountID != "" {
-		rows, err = m.db.Query(`
-			SELECT id FROM messages
-			WHERE account_id = ? AND (
-				lower(subject) LIKE ? ESCAPE '\' OR
-				lower(from_name) LIKE ? ESCAPE '\' OR
-				lower(from_email) LIKE ? ESCAPE '\' OR
-				lower(snippet) LIKE ? ESCAPE '\' OR
-				lower(body_text) LIKE ? ESCAPE '\'
-			)
-			ORDER BY date_unix_ns DESC, id DESC
-			LIMIT ?
-		`, accountID, pattern, pattern, pattern, pattern, pattern, limit)
-	} else {
-		rows, err = m.db.Query(`
-			SELECT id FROM messages
-			WHERE
-				lower(subject) LIKE ? ESCAPE '\' OR
-				lower(from_name) LIKE ? ESCAPE '\' OR
-				lower(from_email) LIKE ? ESCAPE '\' OR
-				lower(snippet) LIKE ? ESCAPE '\' OR
-				lower(body_text) LIKE ? ESCAPE '\'
-			ORDER BY date_unix_ns DESC, id DESC
-			LIMIT ?
-		`, pattern, pattern, pattern, pattern, pattern, limit)
+		sqlBuf.WriteString(` AND m.account_id = ?`)
+		args = append(args, accountID)
 	}
+	if ftsQuery != "" {
+		sqlBuf.WriteString(` AND messages_fts MATCH ?`)
+		args = append(args, ftsQuery)
+	}
+	for _, tok := range shortTokens {
+		pat := "%" + escapeLike(strings.ToLower(tok)) + "%"
+		sqlBuf.WriteString(` AND (
+			lower(f.subject) LIKE ? ESCAPE '\' OR
+			lower(f.from_name) LIKE ? ESCAPE '\' OR
+			lower(f.from_email) LIKE ? ESCAPE '\' OR
+			lower(f.snippet) LIKE ? ESCAPE '\' OR
+			lower(f.body_text) LIKE ? ESCAPE '\'
+		)`)
+		args = append(args, pat, pat, pat, pat, pat)
+	}
+	sqlBuf.WriteString(` ORDER BY m.date_unix_ns DESC, m.id DESC LIMIT ?`)
+	args = append(args, limit)
+
+	rows, err := m.db.Query(sqlBuf.String(), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1993,31 +2447,24 @@ func (m *MailDB) SearchLocalIDs(accountID, query string, limit int) ([]string, e
 	return ids, rows.Err()
 }
 
-func buildFTSQuery(raw string) string {
+// splitTrigramAndShortTokens 将搜索串拆分为 >=3 字符的 FTS5 trigram 短语查询与 1~2 字符的短词列表。
+func splitTrigramAndShortTokens(raw string) (ftsQuery string, shortTokens []string) {
 	fields := strings.Fields(raw)
 	if len(fields) == 0 {
-		return ""
+		return "", nil
 	}
-	parts := make([]string, 0, len(fields))
+	var ftsParts []string
 	for _, f := range fields {
-		cleaned := strings.ReplaceAll(f, `"`, `""`)
-		if cleaned != "" {
-			parts = append(parts, `"`+cleaned+`"*`)
+		if utf8.RuneCountInString(f) >= 3 {
+			cleaned := strings.ReplaceAll(f, `"`, `""`)
+			if cleaned != "" {
+				ftsParts = append(ftsParts, `"`+cleaned+`"`)
+			}
+		} else if f != "" {
+			shortTokens = append(shortTokens, f)
 		}
 	}
-	return strings.Join(parts, " AND ")
-}
-
-func containsCJK(s string) bool {
-	for _, r := range s {
-		if (r >= 0x4E00 && r <= 0x9FFF) ||
-			(r >= 0x3400 && r <= 0x4DBF) ||
-			(r >= 0x3040 && r <= 0x30FF) ||
-			(r >= 0xAC00 && r <= 0xD7AF) {
-			return true
-		}
-	}
-	return false
+	return strings.Join(ftsParts, " AND "), shortTokens
 }
 
 func escapeLike(s string) string {

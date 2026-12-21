@@ -162,7 +162,10 @@ func TestSaveDraftPersistsAcrossEngineRestart(t *testing.T) {
 	if found == nil {
 		t.Fatalf("重启后草稿丢失，期望找到 id=%s", saved.ID)
 	}
-	if found.FolderRole != RoleDrafts || found.BodyText != "第一版草稿正文" || len(found.Attachments) != 1 || found.Attachments[0].Filename != "spec.pdf" {
+	if found.BodyText != "" || !found.HasText() {
+		t.Fatalf("重启后内存 BodyText 应保持外置懒加载，实际 BodyText=%q Ref=%q", found.BodyText, found.BodyTextRef)
+	}
+	if found.FolderRole != RoleDrafts || eng2.LoadMessageText(*found) != "第一版草稿正文" || len(found.Attachments) != 1 || found.Attachments[0].Filename != "spec.pdf" {
 		t.Fatalf("重启后草稿内容不完整: %+v", found)
 	}
 }

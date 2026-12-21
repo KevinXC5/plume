@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/url"
 	"os"
@@ -40,6 +41,7 @@ const (
 	ViewAllInbox  QuickViewID = "all-inbox"
 	ViewAllUnread QuickViewID = "all-unread"
 	ViewFlagged   QuickViewID = "flagged"
+	ViewSnoozed   QuickViewID = "snoozed"
 	ViewSent      QuickViewID = "sent"
 	ViewDrafts    QuickViewID = "drafts"
 	ViewArchive   QuickViewID = "archive"
@@ -117,6 +119,8 @@ type MailModel struct {
 	activeFolderID  *myui.Signal[string] // ScopeAccountFolder 时表示具体某账号的远端文件夹 ID
 	activeFolderTxt *myui.Signal[string]
 	searchQuery       *myui.Signal[string]
+	localSearchQuery  *myui.Signal[string]
+	localSearchHits   *myui.Signal[map[string]bool]
 	remoteSearchBusy  *myui.Signal[bool]
 	remoteSearchQuery *myui.Signal[string]
 	remoteSearchHits  *myui.Signal[map[string]bool]
@@ -321,6 +325,7 @@ type MailModel struct {
 	composeSigEnabled  *myui.Signal[bool]
 	composeSigText     *myui.Signal[string]
 	composeAttachments *myui.Signal[[]mail.OutgoingAttachment]
+	composeDraftSource *mail.Message
 
 	// 邮箱账号管理大弹窗（左侧账号列表 + 右侧编辑/新建配置）
 	manageAccountsOpen *myui.Signal[bool]
@@ -410,20 +415,34 @@ type MailModel struct {
 	onExecComposeEditorCmd      func(cmd, value string)
 	onApplyComposeEditorMention func(mention string)
 	onReadComposeEditorSnapshot func(ctx context.Context) (string, string, bool)
+	onSnoozeWakeNotify          func(mail.NewMailEvent)
 	onMenuSync                  func()
 
 	// 联系人往来邮件弹窗与独立通讯录管理
-	contactDialogOpen   *myui.Signal[bool]
-	contactDialogName   *myui.Signal[string]
-	contactDialogEmail  *myui.Signal[string]
-	contactDialogSearch *myui.Signal[string]
-	contacts            *contactsState
+	contactDialogOpen      *myui.Signal[bool]
+	contactDialogName      *myui.Signal[string]
+	contactDialogEmail     *myui.Signal[string]
+	contactDialogSearch    *myui.Signal[string]
+	contactSearchQuery     *myui.Signal[string]
+	contactSearchHits      *myui.Signal[map[string]bool]
+	contacts               *contactsState
 
-	// 云端搜索防抖与并发取消控制（仅在用户输入/回车搜索时临时运行，零常驻轮询）
+	// 本地 FTS5 搜索与云端搜索防抖及并发取消控制（仅在用户输入/回车搜索时临时运行，零常驻轮询）
+	localSearchMu       sync.Mutex
+	localSearchSeq      uint64
+	localSearchTimer    *time.Timer
+	contactSearchMu     sync.Mutex
+	contactSearchSeq    uint64
+	contactSearchTimer  *time.Timer
 	searchOpMu          sync.Mutex
 	searchOpSeq         uint64
 	searchOpCancel      context.CancelFunc
 	searchDebounceTimer *time.Timer
+
+	// 稍后提醒零轮询单次定时器控制（仅指向全局最早到期邮件，无待提醒邮件时零定时器运行）
+	snoozeMu    sync.Mutex
+	snoozeTimer *time.Timer
+	snoozeSeq   uint64
 
 	// 主窗口上次大小、位置与最大化状态记忆（重启后精确还原）
 	winGeomMu   sync.Mutex
@@ -447,6 +466,7 @@ type MailModel struct {
 	inboxCount          *myui.Memo[int]
 	unreadCount         *myui.Memo[int]
 	flaggedCount        *myui.Memo[int]
+	snoozedCount        *myui.Memo[int]
 	draftsCount         *myui.Memo[int]
 	selectedGroup       *myui.Memo[*MessageGroup]
 	expandedReaderID    *myui.Memo[string]
@@ -466,6 +486,7 @@ type sidebarBadgeIndex struct {
 	inboxUnread  int
 	allUnread    int
 	flaggedCount int
+	snoozedCount int
 	draftsCount  int
 	acctUnread   map[string]int
 	folderUnread map[acctFolderKey]int
@@ -715,6 +736,8 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		activeFolderID:         myui.NewSignal(""),
 		activeFolderTxt:        myui.NewSignal(""),
 		searchQuery:            myui.NewSignal(""),
+		localSearchQuery:       myui.NewSignal(""),
+		localSearchHits:        myui.NewSignalFunc(map[string]bool{}, nil),
 		remoteSearchBusy:       myui.NewSignal(false),
 		remoteSearchQuery:      myui.NewSignal(""),
 		remoteSearchHits:       myui.NewSignalFunc(map[string]bool{}, nil),
@@ -947,12 +970,15 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		contactDialogName:      myui.NewSignal(""),
 		contactDialogEmail:     myui.NewSignal(""),
 		contactDialogSearch:    myui.NewSignal(""),
+		contactSearchQuery:     myui.NewSignal(""),
+		contactSearchHits:      myui.NewSignalFunc(map[string]bool{}, nil),
 	}
 
 	m.initProxyState(prefs)
 	m.initContactsState(engine, demo)
 	m.initMemos()
 	m.refreshBgSnapshot()
+	m.ProcessDueSnoozes(time.Now())
 	return m
 }
 
@@ -1069,10 +1095,11 @@ func (m *MailModel) initMemos() {
 		return idx
 	}, nil)
 
-	// 所有收件箱 / 未读 / 红旗 / 草稿徽章均直接 O(1) 复用单趟扫描结果
+	// 所有收件箱 / 未读 / 红旗 / 稍后处理 / 草稿徽章均直接 O(1) 复用单趟扫描结果
 	m.inboxCount = myui.NewMemo(func() int { return m.sidebarBadges.Get().inboxUnread })
 	m.unreadCount = myui.NewMemo(func() int { return m.sidebarBadges.Get().allUnread })
 	m.flaggedCount = myui.NewMemo(func() int { return m.sidebarBadges.Get().flaggedCount })
+	m.snoozedCount = myui.NewMemo(func() int { return m.sidebarBadges.Get().snoozedCount })
 	m.draftsCount = myui.NewMemo(func() int { return m.sidebarBadges.Get().draftsCount })
 
 	m.activeFilterN = myui.NewMemo(func() int {
@@ -1095,6 +1122,8 @@ func (m *MailModel) initMemos() {
 		acctID := m.activeAccountID.Get()
 		folderID := m.activeFolderID.Get()
 		q := strings.ToLower(strings.TrimSpace(m.searchQuery.Get()))
+		localQ := m.localSearchQuery.Get()
+		localHits := m.localSearchHits.Get()
 		remoteQ := m.remoteSearchQuery.Get()
 		remoteHits := m.remoteSearchHits.Get()
 		onlyUnread := m.filterOnlyUnread.Get()
@@ -1131,6 +1160,10 @@ func (m *MailModel) initMemos() {
 				if !matchAccountFolder(*e, folderID, activeFolderRole) {
 					continue
 				}
+				// 常规收件箱文件夹默认暂隐尚未到期的「稍后提醒」邮件（主动搜索时依然可检索命中）
+				if q == "" && activeFolderRole == mail.RoleInbox && !e.SnoozedUntil.IsZero() {
+					continue
+				}
 			} else {
 				// 在「所有收件箱」输入搜索词时，跨目录检索全部非废纸篓/非垃圾邮件（含收件箱、已发送、归档等）
 				if q != "" && view == ViewAllInbox {
@@ -1160,18 +1193,23 @@ func (m *MailModel) initMemos() {
 				continue
 			}
 			if q != "" {
+				matchedLocalFTS := localQ == q && localHits[e.ID]
 				matchedRemote := remoteQ == q && remoteHits[e.ID]
-				if !matchedRemote && !messageMatchesQuery(*e, q) {
+				if !matchedLocalFTS && !matchedRemote && !messageMatchesQuery(*e, q) {
 					continue
 				}
 			}
 			out = append(out, *e)
 		}
 
-		// 按发件人聚合优先于按主题会话聚合；组内统一按时间降序排列（最新一封置顶）
+		// 按发件人聚合优先于按引用链会话聚合；组内统一按时间降序排列（最新一封置顶）
 		groups := make([]MessageGroup, 0, len(out))
 		groupIdx := make(map[string]int, len(out))
 		hasAggSenders := len(aggSenders) > 0
+		var threadKeys []string
+		if groupThread && len(out) > 1 {
+			threadKeys = computeThreadGroupKeys(out)
+		}
 		for i := range out {
 			e := &out[i]
 			var sKey string
@@ -1184,11 +1222,9 @@ func (m *MailModel) initMemos() {
 					key = "sender\x00" + e.AccountID + "\x00" + sKey
 				}
 			}
-			if kind == GroupNone && groupThread {
-				if norm := normalizeThreadSubject(e.Subject); norm != "" {
-					kind = GroupThread
-					key = "thread\x00" + e.AccountID + "\x00" + norm
-				}
+			if kind == GroupNone && groupThread && i < len(threadKeys) && threadKeys[i] != "" {
+				kind = GroupThread
+				key = threadKeys[i]
 			}
 
 			if idx, ok := groupIdx[key]; ok {
@@ -1259,16 +1295,28 @@ func (m *MailModel) initMemos() {
 			}
 		}
 
-		// 组间按最新一封时间降序，保证聚合后整体时间线与单封列表完全一致
-		slices.SortFunc(groups, func(a, b MessageGroup) int {
-			if a.Lead.Date.After(b.Lead.Date) {
-				return -1
-			}
-			if b.Lead.Date.After(a.Lead.Date) {
-				return 1
-			}
-			return strings.Compare(b.LeadID, a.LeadID)
-		})
+		// 「稍后处理」视图默认按最近即将提醒的时间升序排列；其余视图按最新一封时间降序排列
+		if scope == ScopeQuick && view == ViewSnoozed {
+			slices.SortFunc(groups, func(a, b MessageGroup) int {
+				if !a.Lead.SnoozedUntil.Equal(b.Lead.SnoozedUntil) {
+					if a.Lead.SnoozedUntil.Before(b.Lead.SnoozedUntil) {
+						return -1
+					}
+					return 1
+				}
+				return strings.Compare(a.LeadID, b.LeadID)
+			})
+		} else {
+			slices.SortFunc(groups, func(a, b MessageGroup) int {
+				if a.Lead.Date.After(b.Lead.Date) {
+					return -1
+				}
+				if b.Lead.Date.After(a.Lead.Date) {
+					return 1
+				}
+				return strings.Compare(b.LeadID, a.LeadID)
+			})
+		}
 
 		switch sortMode {
 		case "oldest":
@@ -1565,8 +1613,11 @@ func matchQuickView(e mail.Message, v QuickViewID) bool {
 		return !e.Deleted && e.FolderRole == mail.RoleDrafts
 	case ViewSent:
 		return !e.Deleted && e.FolderRole == mail.RoleSent
+	case ViewSnoozed:
+		return !e.Deleted && !e.SnoozedUntil.IsZero()
 	case ViewAllUnread:
 		return !e.Archived && !e.Deleted && e.Unread &&
+			e.SnoozedUntil.IsZero() &&
 			e.FolderRole != mail.RoleSpam &&
 			e.FolderRole != mail.RoleTrash &&
 			e.FolderRole != mail.RoleSent &&
@@ -1574,7 +1625,7 @@ func matchQuickView(e mail.Message, v QuickViewID) bool {
 	case ViewFlagged:
 		return !e.Deleted && e.Starred
 	default: // ViewAllInbox
-		return !e.Archived && !e.Deleted && e.FolderRole == mail.RoleInbox
+		return !e.Archived && !e.Deleted && e.SnoozedUntil.IsZero() && e.FolderRole == mail.RoleInbox
 	}
 }
 
@@ -1606,6 +1657,8 @@ func (m *MailModel) currentPaneTitle() string {
 		return "所有未读"
 	case ViewFlagged:
 		return "红旗邮件"
+	case ViewSnoozed:
+		return "稍后处理"
 	case ViewDrafts:
 		return "草稿箱"
 	case ViewSent:
@@ -2519,7 +2572,7 @@ func (m *MailModel) fetchAISummaryForSelected(force bool) {
 		return
 	}
 
-	body := strings.TrimSpace(cur.BodyText)
+	body := strings.TrimSpace(m.ResolveMessageText(*cur))
 	if body == "" && cur.HasHTML() {
 		if rawHTML := m.ResolveMessageHTMLForRender(*cur); rawHTML != "" {
 			body = mail.HTMLToPlainText(rawHTML)
@@ -2893,9 +2946,9 @@ func (m *MailModel) markMessageAndPeersRead(id string) []mail.Message {
 	senderGrouped := isSenderAggregated(m.aggregatedSenders.Peek(), *primary)
 	groupThread := m.groupByThread.Peek() && !senderGrouped
 	primaryMsgID := strings.TrimSpace(primary.MessageID)
-	primaryNormSub := ""
+	var threadPeers map[string]bool
 	if groupThread {
-		primaryNormSub = normalizeThreadSubject(primary.Subject)
+		threadPeers = sameThreadPeerIDs(cur, id)
 	}
 
 	next := make([]mail.Message, len(cur))
@@ -2910,10 +2963,9 @@ func (m *MailModel) markMessageAndPeersRead(id string) []mail.Message {
 		if !match && primaryMsgID != "" && e.AccountID == primary.AccountID && strings.TrimSpace(e.MessageID) == primaryMsgID {
 			match = true
 		}
-		if !match && groupThread && primaryNormSub != "" &&
+		if !match && groupThread && threadPeers[e.ID] &&
 			e.AccountID == primary.AccountID &&
-			!e.Deleted && e.FolderRole != mail.RoleTrash && e.FolderRole != mail.RoleSpam &&
-			normalizeThreadSubject(e.Subject) == primaryNormSub {
+			!e.Deleted && e.FolderRole != mail.RoleTrash && e.FolderRole != mail.RoleSpam {
 			match = true
 		}
 		if match {
@@ -4866,6 +4918,17 @@ func (m *MailModel) RefreshInbox() {
 	}()
 }
 
+// ResolveMessageText 按需获取单封邮件的完整纯文本正文（优先内存字段，外置存储时从 SQLite 透明解压加载）。
+func (m *MailModel) ResolveMessageText(msg mail.Message) string {
+	if msg.BodyText != "" {
+		return msg.BodyText
+	}
+	if m.engine != nil && (msg.BodyTextRef != "" || msg.ID != "") {
+		return m.engine.LoadMessageText(msg)
+	}
+	return ""
+}
+
 // ResolveMessageHTML 按需获取当前阅读邮件的自包含完整 HTML（含 data URI 内嵌图）。
 func (m *MailModel) ResolveMessageHTML(msg mail.Message) string {
 	if msg.BodyHTML != "" {
@@ -4959,6 +5022,154 @@ func messageMatchesQuery(e mail.Message, q string) bool {
 	return false
 }
 
+// ScheduleLocalSearch 使用本地 SQLite FTS5 trigram 全文索引检索外置压缩正文与元数据：
+// 真机窗口下走 35ms 轻量防抖 + 后台查询 + win.Update 批处理提交，打字 0.0ms 零阻塞；
+// 无窗口测试态直接同步更新，避免异步写信号触发 OwnedWrites。
+func (m *MailModel) ScheduleLocalSearch() {
+	rawQ := strings.TrimSpace(m.searchQuery.Peek())
+	qLower := strings.ToLower(rawQ)
+
+	m.localSearchMu.Lock()
+	if m.localSearchTimer != nil {
+		m.localSearchTimer.Stop()
+		m.localSearchTimer = nil
+	}
+	m.localSearchSeq++
+	seq := m.localSearchSeq
+	m.localSearchMu.Unlock()
+
+	if qLower == "" || m.engine == nil || m.isDemoMode.Peek() {
+		if m.localSearchQuery.Peek() != "" {
+			m.localSearchQuery.Set("")
+			m.localSearchHits.Set(map[string]bool{})
+		}
+		return
+	}
+
+	runQuery := func() map[string]bool {
+		ids, err := m.engine.SearchLocalIDs("", rawQ, 500)
+		if err != nil || len(ids) == 0 {
+			return map[string]bool{}
+		}
+		hits := make(map[string]bool, len(ids))
+		for _, id := range ids {
+			hits[id] = true
+		}
+		return hits
+	}
+
+	if m.win == nil {
+		hits := runQuery()
+		m.localSearchQuery.Set(qLower)
+		m.localSearchHits.Set(hits)
+		return
+	}
+
+	m.localSearchMu.Lock()
+	if m.localSearchSeq != seq {
+		m.localSearchMu.Unlock()
+		return
+	}
+	m.localSearchTimer = time.AfterFunc(35*time.Millisecond, func() {
+		select {
+		case <-m.stopCh:
+			return
+		default:
+		}
+		m.localSearchMu.Lock()
+		stale := m.localSearchSeq != seq
+		m.localSearchMu.Unlock()
+		if stale {
+			return
+		}
+		hits := runQuery()
+		m.dispatch(func() {
+			m.localSearchMu.Lock()
+			stillCurrent := m.localSearchSeq == seq
+			m.localSearchMu.Unlock()
+			if !stillCurrent || strings.ToLower(strings.TrimSpace(m.searchQuery.Peek())) != qLower {
+				return
+			}
+			m.localSearchQuery.Set(qLower)
+			m.localSearchHits.Set(hits)
+		})
+	})
+	m.localSearchMu.Unlock()
+}
+
+// ScheduleContactLocalSearch 为联系人往来邮件弹窗提供本地 SQLite FTS5 正文检索支持。
+func (m *MailModel) ScheduleContactLocalSearch() {
+	rawQ := strings.TrimSpace(m.contactDialogSearch.Peek())
+	qLower := strings.ToLower(rawQ)
+
+	m.contactSearchMu.Lock()
+	if m.contactSearchTimer != nil {
+		m.contactSearchTimer.Stop()
+		m.contactSearchTimer = nil
+	}
+	m.contactSearchSeq++
+	seq := m.contactSearchSeq
+	m.contactSearchMu.Unlock()
+
+	if qLower == "" || m.engine == nil || m.isDemoMode.Peek() {
+		if m.contactSearchQuery.Peek() != "" {
+			m.contactSearchQuery.Set("")
+			m.contactSearchHits.Set(map[string]bool{})
+		}
+		return
+	}
+
+	runQuery := func() map[string]bool {
+		ids, err := m.engine.SearchLocalIDs("", rawQ, 500)
+		if err != nil || len(ids) == 0 {
+			return map[string]bool{}
+		}
+		hits := make(map[string]bool, len(ids))
+		for _, id := range ids {
+			hits[id] = true
+		}
+		return hits
+	}
+
+	if m.win == nil {
+		hits := runQuery()
+		m.contactSearchQuery.Set(qLower)
+		m.contactSearchHits.Set(hits)
+		return
+	}
+
+	m.contactSearchMu.Lock()
+	if m.contactSearchSeq != seq {
+		m.contactSearchMu.Unlock()
+		return
+	}
+	m.contactSearchTimer = time.AfterFunc(35*time.Millisecond, func() {
+		select {
+		case <-m.stopCh:
+			return
+		default:
+		}
+		m.contactSearchMu.Lock()
+		stale := m.contactSearchSeq != seq
+		m.contactSearchMu.Unlock()
+		if stale {
+			return
+		}
+		hits := runQuery()
+		m.dispatch(func() {
+			m.contactSearchMu.Lock()
+			stillCurrent := m.contactSearchSeq == seq
+			m.contactSearchMu.Unlock()
+			if !stillCurrent || strings.ToLower(strings.TrimSpace(m.contactDialogSearch.Peek())) != qLower {
+				return
+			}
+			m.contactSearchQuery.Set(qLower)
+			m.contactSearchHits.Set(hits)
+		})
+	})
+	m.contactSearchMu.Unlock()
+}
+
 // ScheduleRemoteSearch 在搜索框内容变化时做 260ms 防抖自动触发云端搜索；清空时立即取消在途搜索并复位。
 func (m *MailModel) ScheduleRemoteSearch() {
 	q := strings.TrimSpace(m.searchQuery.Peek())
@@ -4992,7 +5203,7 @@ func (m *MailModel) ScheduleRemoteSearch() {
 		m.searchOpMu.Unlock()
 		return
 	}
-	if m.engine == nil || m.isDemoMode.Peek() {
+	if m.engine == nil || m.isDemoMode.Peek() || m.win == nil {
 		m.searchOpMu.Unlock()
 		return
 	}
@@ -5223,6 +5434,7 @@ func (m *MailModel) reloadFromEngine() {
 		if msgsChanged {
 			m.messages.Set(msgs)
 		}
+		m.rescheduleSnoozeTimer()
 		if curSigAcct := m.sigEditAccountID.Peek(); curSigAcct == "" || !hasAccountID(accts, curSigAcct) {
 			m.SelectSignatureAccount(accts[0].ID)
 		}
@@ -5626,30 +5838,7 @@ func (m *MailModel) SubmitIMAPAccount() {
 
 // ShowNewMailPopup 在窗口右上角优雅弹出实时新邮件通知卡片（8 秒后自动收敛关闭，零轮询）。
 func (m *MailModel) ShowNewMailPopup(ev mail.NewMailEvent) {
-	if len(ev.Messages) == 0 {
-		return
-	}
-	m.dispatch(func() {
-		m.newMailSeq++
-		seq := m.newMailSeq
-		m.newMailPopup.Set(&NewMailPopupItem{
-			Seq:        seq,
-			Message:    ev.Messages[0],
-			Account:    ev.Account,
-			ExtraCount: len(ev.Messages) - 1,
-		})
-		if m.win == nil {
-			return
-		}
-		time.AfterFunc(8*time.Second, func() {
-			select {
-			case <-m.stopCh:
-				return
-			default:
-			}
-			m.DismissNewMailPopup(seq)
-		})
-	})
+	m.showMailPopupWithKind(ev, false)
 }
 
 // DismissNewMailPopup 关闭右上角新邮件通知卡片（seq == 0 表示无条件关闭）。
@@ -5924,6 +6113,7 @@ func (m *MailModel) MarkAllCurrentRead() {
 // OpenReplyCompose 以标准邮件客户端撰写弹窗打开「回复 / 回复全部 / 转发」：
 // 自动填充收件人、抄送地址、主题前缀、对应发件账号及标准引用原文，光标聚焦顶部写正文。
 func (m *MailModel) OpenReplyCompose(mode, presetBody string) {
+	m.composeDraftSource = nil
 	cur := m.selectedMessage.Peek()
 	if cur == nil {
 		m.OpenCompose("", "", presetBody)
@@ -5981,7 +6171,7 @@ func (m *MailModel) OpenReplyCompose(mode, presetBody string) {
 	if cur.HasHTML() {
 		rawHTML = strings.TrimSpace(m.ResolveMessageHTMLForRender(*cur))
 	}
-	rawBody := strings.TrimSpace(cur.BodyText)
+	rawBody := strings.TrimSpace(m.ResolveMessageText(*cur))
 	if rawBody == "" && rawHTML != "" {
 		rawBody = mail.HTMLToPlainText(rawHTML)
 	}
@@ -6656,6 +6846,7 @@ func (m *MailModel) resolveDefaultAccountSignature(acctID string) (string, bool)
 }
 
 func (m *MailModel) OpenCompose(to, subject, body string) {
+	m.composeDraftSource = nil
 	m.confirmSendPending.Set(false)
 	m.composeTitle.Set("新建邮件")
 	fromID := m.resolveComposeFromID("")
@@ -6850,6 +7041,7 @@ func (m *MailModel) sendComposedEmailNow(asDraft bool) {
 		fromAcct = accts[0]
 	}
 
+	prevDraft := m.composeDraftSource
 	if m.engine == nil || m.isDemoMode.Peek() || fromAcct.Provider == mail.ProviderDemo {
 		role := mail.RoleSent
 		msgTxt := "邮件已发送至 " + strings.Join(toList, ", ")
@@ -6858,6 +7050,9 @@ func (m *MailModel) sendComposedEmailNow(asDraft bool) {
 			msgTxt = "已保存至草稿箱"
 		}
 		m.appendLocalSent(fromAcct.ID, fromAcct.Label, fromAcct.ColorHex, toList, sub, body, bodyHTML, role)
+		if prevDraft != nil {
+			m.removeReplacedDraft(prevDraft, "")
+		}
 		if !asDraft {
 			m.recordDemoSentContacts(toList, ccList)
 		}
@@ -6899,11 +7094,14 @@ func (m *MailModel) sendComposedEmailNow(asDraft bool) {
 			ThreadID:    threadID,
 			Attachments: attachments,
 		}
-		var err error
+		var (
+			savedMsg *mail.Message
+			err      error
+		)
 		if asDraft {
-			_, err = m.engine.SaveDraft(ctx, req)
+			savedMsg, err = m.engine.SaveDraft(ctx, req)
 		} else {
-			_, err = m.engine.Send(ctx, req)
+			savedMsg, err = m.engine.Send(ctx, req)
 		}
 		if err != nil {
 			m.dispatch(func() {
@@ -6919,6 +7117,15 @@ func (m *MailModel) sendComposedEmailNow(asDraft bool) {
 				m.Notify("操作失败：" + err.Error())
 			})
 			return
+		}
+		if prevDraft != nil {
+			keepID := ""
+			if savedMsg != nil {
+				keepID = savedMsg.ID
+			}
+			if prevDraft.ID != "" && prevDraft.ID != keepID {
+				_ = m.engine.DeleteDraftMessage(ctx, *prevDraft)
+			}
 		}
 		m.reloadFromEngine()
 		m.dispatch(func() {
@@ -7090,15 +7297,54 @@ func (m *MailModel) attachmentCacheDir(msg mail.Message, att mail.Attachment) st
 	return base
 }
 
-// ensureAttachmentCached 下载并缓存附件到本地，已命中同大小有效缓存时直接复用，避免重复拉取大附件。
-func (m *MailModel) ensureAttachmentCached(ctx context.Context, msg mail.Message, att mail.Attachment) (string, error) {
+// lookupCachedAttachmentPath 返回已存在且大小匹配的本地缓存附件路径，未命中返回空字符串。
+func (m *MailModel) lookupCachedAttachmentPath(msg mail.Message, att mail.Attachment) string {
 	safeName := sanitizeAttachmentFilename(att.Filename)
-	cacheDir := m.attachmentCacheDir(msg, att)
-	cachePath := filepath.Join(cacheDir, safeName)
+	cachePath := filepath.Join(m.attachmentCacheDir(msg, att), safeName)
 	if info, err := os.Stat(cachePath); err == nil && !info.IsDir() {
 		if att.Size <= 0 || info.Size() == att.Size {
-			return cachePath, nil
+			return cachePath
 		}
+	}
+	return ""
+}
+
+// copyAttachmentFile 流式复制附件到目标路径，避免大文件整块读入内存；源与目标为同一文件时直接跳过。
+func copyAttachmentFile(src, dst string) error {
+	if srcInfo, err := os.Stat(src); err == nil {
+		if dstInfo, err := os.Stat(dst); err == nil && os.SameFile(srcInfo, dstInfo) {
+			return nil
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(dst)
+		return err
+	}
+	return nil
+}
+
+// ensureAttachmentCached 下载并缓存附件到本地，已命中同大小有效缓存时直接复用，避免重复拉取大附件。
+// 仅用于「打开」「复制」等无明确目标路径的操作。
+func (m *MailModel) ensureAttachmentCached(ctx context.Context, msg mail.Message, att mail.Attachment) (string, error) {
+	if cached := m.lookupCachedAttachmentPath(msg, att); cached != "" {
+		return cached, nil
 	}
 	if m.engine == nil || msg.Provider == mail.ProviderDemo {
 		return "", errors.New("演示模式暂不支持下载真实附件")
@@ -7107,13 +7353,44 @@ func (m *MailModel) ensureAttachmentCached(ctx context.Context, msg mail.Message
 	if err != nil {
 		return "", err
 	}
+	cacheDir := m.attachmentCacheDir(msg, att)
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		return "", err
 	}
+	cachePath := filepath.Join(cacheDir, sanitizeAttachmentFilename(att.Filename))
 	if err := os.WriteFile(cachePath, data, 0o644); err != nil {
 		return "", err
 	}
 	return cachePath, nil
+}
+
+// saveAttachmentToFile 将附件直接保存到 resolveTarget 返回的目标路径，不在缓存目录留存额外副本。
+// 若此前因预览/打开已命中有效本地缓存，则直接复用缓存文件复制过去，避免重复拉取。
+func (m *MailModel) saveAttachmentToFile(ctx context.Context, msg mail.Message, att mail.Attachment, resolveTarget func() string) (string, error) {
+	if cached := m.lookupCachedAttachmentPath(msg, att); cached != "" {
+		target := resolveTarget()
+		if err := copyAttachmentFile(cached, target); err != nil {
+			return "", fmt.Errorf("保存附件失败：%w", err)
+		}
+		m.recordSavedAttachmentPath(msg, att, target)
+		return target, nil
+	}
+	if m.engine == nil || msg.Provider == mail.ProviderDemo {
+		return "", errors.New("演示模式暂不支持下载真实附件")
+	}
+	data, err := m.engine.DownloadAttachment(ctx, msg.AccountID, msg.RemoteID, att.ID)
+	if err != nil {
+		return "", fmt.Errorf("下载附件失败：%w", err)
+	}
+	target := resolveTarget()
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return "", fmt.Errorf("保存附件失败：%w", err)
+	}
+	if err := os.WriteFile(target, data, 0o644); err != nil {
+		return "", fmt.Errorf("保存附件失败：%w", err)
+	}
+	m.recordSavedAttachmentPath(msg, att, target)
+	return target, nil
 }
 
 // SaveAttachmentAs 弹出系统原生「另存为」对话框选择目标位置并保存附件（默认点击行为）。
@@ -7144,25 +7421,15 @@ func (m *MailModel) SaveAttachmentAs(msg mail.Message, att mail.Attachment) {
 		m.dispatch(func() { m.Notify("正在保存附件：" + safeName) })
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
-		cached, err := m.ensureAttachmentCached(ctx, msg, att)
+		savedPath, err := m.saveAttachmentToFile(ctx, msg, att, func() string { return target })
 		if err != nil {
-			m.dispatch(func() { m.Notify("下载附件失败：" + err.Error()) })
+			m.dispatch(func() { m.Notify(err.Error()) })
 			return
 		}
-		data, err := os.ReadFile(cached)
-		if err != nil {
-			m.dispatch(func() { m.Notify("读取附件缓存失败：" + err.Error()) })
-			return
-		}
-		if err := os.WriteFile(target, data, 0o644); err != nil {
-			m.dispatch(func() { m.Notify("保存附件失败：" + err.Error()) })
-			return
-		}
-		m.recordSavedAttachmentPath(msg, att, target)
-		savedBase := filepath.Base(target)
+		savedBase := filepath.Base(savedPath)
 		m.dispatch(func() {
 			m.NotifyWithAction("已保存附件："+savedBase, "打开", func() {
-				go func() { _ = mygo.Shell.OpenPath(target) }()
+				go func() { _ = mygo.Shell.OpenPath(savedPath) }()
 			})
 		})
 	}()
@@ -7179,26 +7446,17 @@ func (m *MailModel) SaveAttachmentToDownloads(msg mail.Message, att mail.Attachm
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
-		cached, err := m.ensureAttachmentCached(ctx, msg, att)
+		savedPath, err := m.saveAttachmentToFile(ctx, msg, att, func() string {
+			return uniqueFilePath(defaultDownloadsDir(), safeName)
+		})
 		if err != nil {
-			m.dispatch(func() { m.Notify("下载附件失败：" + err.Error()) })
+			m.dispatch(func() { m.Notify(err.Error()) })
 			return
 		}
-		data, err := os.ReadFile(cached)
-		if err != nil {
-			m.dispatch(func() { m.Notify("读取附件缓存失败：" + err.Error()) })
-			return
-		}
-		target := uniqueFilePath(defaultDownloadsDir(), safeName)
-		if err := os.WriteFile(target, data, 0o644); err != nil {
-			m.dispatch(func() { m.Notify("保存附件失败：" + err.Error()) })
-			return
-		}
-		m.recordSavedAttachmentPath(msg, att, target)
-		savedBase := filepath.Base(target)
+		savedBase := filepath.Base(savedPath)
 		m.dispatch(func() {
 			m.NotifyWithAction("已保存至「下载」："+savedBase, "打开", func() {
-				go func() { _ = mygo.Shell.OpenPath(target) }()
+				go func() { _ = mygo.Shell.OpenPath(savedPath) }()
 			})
 		})
 	}()
@@ -7273,22 +7531,13 @@ func (m *MailModel) RevealAttachmentInFolder(msg mail.Message, att mail.Attachme
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
-		cached, err := m.ensureAttachmentCached(ctx, msg, att)
+		target, err := m.saveAttachmentToFile(ctx, msg, att, func() string {
+			return uniqueFilePath(defaultDownloadsDir(), safeName)
+		})
 		if err != nil {
-			m.dispatch(func() { m.Notify("下载附件失败：" + err.Error()) })
+			m.dispatch(func() { m.Notify(err.Error()) })
 			return
 		}
-		data, err := os.ReadFile(cached)
-		if err != nil {
-			m.dispatch(func() { m.Notify("读取附件缓存失败：" + err.Error()) })
-			return
-		}
-		target := uniqueFilePath(defaultDownloadsDir(), safeName)
-		if err := os.WriteFile(target, data, 0o644); err != nil {
-			m.dispatch(func() { m.Notify("保存附件失败：" + err.Error()) })
-			return
-		}
-		m.recordSavedAttachmentPath(msg, att, target)
 		mygo.Shell.ShowItemInFolder(target)
 	}()
 }
@@ -7589,6 +7838,7 @@ func (m *MailModel) hasSupersedingUpdate() bool {
 
 func (m *MailModel) resetComposeFields() {
 	m.composeSessionID++
+	m.composeDraftSource = nil
 	m.composeSending.Set(false)
 	m.composeTo.Set("")
 	m.composeCc.Set("")
@@ -7920,17 +8170,18 @@ func (m *MailModel) ToggleStarByID(msg mail.Message) {
 	}
 	m.messages.Set(next)
 	if m.engine != nil {
-		cpTargets := append([]mail.Message(nil), targets...)
-		go func() {
-			for _, t := range cpTargets {
-				if t.Provider == mail.ProviderDemo {
-					continue
+		byAcct := groupBatchRemoteIDsByAccount(targets)
+		if len(byAcct) > 0 {
+			go func() {
+				for acctID, rids := range byAcct {
+					ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+					if err := m.engine.SetStarredBatch(ctx, acctID, rids, nextStar); err != nil {
+						log.Printf("[mail] 批量同步远端红旗状态失败 (account=%s count=%d): %v", acctID, len(rids), err)
+					}
+					cancel()
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				_ = m.engine.SetStarred(ctx, t.AccountID, t.RemoteID, nextStar)
-				cancel()
-			}
-		}()
+			}()
+		}
 	}
 	if len(targets) > 1 {
 		if nextStar {
@@ -7972,19 +8223,34 @@ func (m *MailModel) ArchiveMessages(primary mail.Message) {
 	m.ClearMultiSelection()
 	m.ensureSelectionVisible()
 	if m.engine != nil {
-		cpTargets := append([]mail.Message(nil), targets...)
-		go func() {
-			for _, t := range cpTargets {
-				if t.Provider == mail.ProviderDemo {
-					continue
+		byAcct := groupBatchRemoteIDsByAccount(targets)
+		if len(byAcct) > 0 {
+			go func() {
+				for acctID, rids := range byAcct {
+					ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+					if err := m.engine.ArchiveBatch(ctx, acctID, rids); err != nil {
+						log.Printf("[mail] 批量归档远端同步失败 (account=%s count=%d): %v", acctID, len(rids), err)
+					}
+					cancel()
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				_ = m.engine.Archive(ctx, t.AccountID, t.RemoteID)
-				cancel()
-			}
-		}()
+			}()
+		}
 	}
 	m.Notify(fmt.Sprintf("已归档 %d 封邮件", len(targets)))
+}
+
+func groupBatchRemoteIDsByAccount(targets []mail.Message) map[string][]string {
+	var byAcct map[string][]string
+	for _, t := range targets {
+		if t.Provider == mail.ProviderDemo || t.AccountID == "" || t.RemoteID == "" {
+			continue
+		}
+		if byAcct == nil {
+			byAcct = make(map[string][]string)
+		}
+		byAcct[t.AccountID] = append(byAcct[t.AccountID], t.RemoteID)
+	}
+	return byAcct
 }
 
 // DeleteMessages 将单封或当前多选的全部邮件移至废纸篓。
@@ -8718,6 +8984,8 @@ func messagesEqual(a, b []mail.Message) bool {
 		if x.ID != y.ID ||
 			x.RemoteID != y.RemoteID ||
 			x.ThreadID != y.ThreadID ||
+			x.InReplyTo != y.InReplyTo ||
+			!x.SnoozedUntil.Equal(y.SnoozedUntil) ||
 			x.AccountID != y.AccountID ||
 			x.AccountLabel != y.AccountLabel ||
 			x.AccountColorHex != y.AccountColorHex ||
@@ -8725,6 +8993,8 @@ func messagesEqual(a, b []mail.Message) bool {
 			x.FromEmail != y.FromEmail ||
 			x.Subject != y.Subject ||
 			x.Snippet != y.Snippet ||
+			x.BodyTextRef != y.BodyTextRef ||
+			x.BodyTextBytes != y.BodyTextBytes ||
 			x.BodyHTMLRef != y.BodyHTMLRef ||
 			x.BodyHTMLBytes != y.BodyHTMLBytes ||
 			x.BodyTruncated != y.BodyTruncated ||
@@ -8741,6 +9011,7 @@ func messagesEqual(a, b []mail.Message) bool {
 			len(x.BodyHTML) != len(y.BodyHTML) ||
 			len(x.Attachments) != len(y.Attachments) ||
 			!slices.Equal(x.FolderIDs, y.FolderIDs) ||
+			!slices.Equal(x.References, y.References) ||
 			!slices.Equal(x.To, y.To) ||
 			!slices.Equal(x.Cc, y.Cc) ||
 			x.BodyText != y.BodyText ||
@@ -8770,5 +9041,6 @@ func messageRowVisualEqual(a, b mail.Message) bool {
 		a.Unread == b.Unread &&
 		a.Starred == b.Starred &&
 		a.HasAttach == b.HasAttach &&
+		a.SnoozedUntil.Equal(b.SnoozedUntil) &&
 		a.Date.Equal(b.Date)
 }

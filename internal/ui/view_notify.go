@@ -11,12 +11,13 @@ import (
 	"github.com/KevinXC5/plume/internal/mail"
 )
 
-// NewMailPopupItem 描述右上角新邮件实时推送悬浮通知卡片的展示数据。
+// NewMailPopupItem 描述右上角新邮件实时推送（或稍后提醒到期）悬浮通知卡片的展示数据。
 type NewMailPopupItem struct {
-	Seq        uint64
-	Message    mail.Message
-	Account    mail.AccountConfig
-	ExtraCount int
+	Seq          uint64
+	Message      mail.Message
+	Account      mail.AccountConfig
+	ExtraCount   int
+	IsSnoozeWake bool
 }
 
 // newMailBannerBottomAnchored 返回应用内新邮件弹窗是否应锚定在窗口右下角。
@@ -184,8 +185,12 @@ func renderNewMailBannerCard(
 		).Children(func() {
 			myui.Row().Style(s.Align(s.Center), s.Gap(7), s.MinWidth(0), s.Grow(1)).Children(func() {
 				renderProviderBadge(provider, 15)
+				bannerKind := "新邮件"
+				if ev.IsSnoozeWake {
+					bannerKind = "稍后提醒"
+				}
 				if smartisan {
-					myui.Text("新邮件").Style(
+					myui.Text(bannerKind).Style(
 						s.FontSize(11.5),
 						s.FontWeight(s.Semibold),
 						s.TextColor(textSecCol),
@@ -212,9 +217,9 @@ func renderNewMailBannerCard(
 						})
 					}
 				} else {
-					headerText := "新邮件"
+					headerText := bannerKind
 					if acctLabel != "" {
-						headerText = "新邮件 · " + acctLabel
+						headerText = bannerKind + " · " + acctLabel
 					}
 					myui.Text(headerText).Style(
 						s.FontSize(11.5),
@@ -378,7 +383,11 @@ func renderNewMailBannerCard(
 					if smartisan {
 						renderStatusLed(colAccentGreen, 5.5, true)
 					}
-					myui.Text("实时推送已送达").Style(
+					footerStatus := "实时推送已送达"
+					if ev.IsSnoozeWake {
+						footerStatus = "定时提醒已到期"
+					}
+					myui.Text(footerStatus).Style(
 						s.FontSize(11),
 						s.TextColor(textMutedCol),
 					)

@@ -128,6 +128,13 @@ func renderOverlays(m *MailModel) {
 		func() { m.DismissNewMailPopup(0) },
 	)
 	renderMailContextMenuOverlay(m.contextMenu, MailContextMenuActions{
+		OnEditDraft: func(msg mail.Message) {
+			m.SelectMessage(msg.ID)
+			m.OpenDraftCompose(msg)
+		},
+		OnCancelSnooze: func(msg mail.Message) {
+			m.UnsnoozeMessage(msg.ID)
+		},
 		OnReply: func(msg mail.Message) {
 			m.SelectMessage(msg.ID)
 			m.OpenReplyCompose("回复", "")
@@ -1425,15 +1432,25 @@ func renderContactHistoryDialog(m *MailModel) {
 	renderAdaptiveDialog(m.contactDialogOpen, 68, 120, func(panel myui.Element) {
 		smartisan := isSmartisanUI()
 
+		myui.Watch(m.contactDialogSearch.Get, func(next, prev string) {
+			if next == prev {
+				return
+			}
+			m.ScheduleContactLocalSearch()
+		})
+
 		history := myui.NewMemoFunc(func() []mail.Message {
 			all := m.MessagesWithContact(m.contactDialogEmail.Get())
 			q := strings.ToLower(strings.TrimSpace(m.contactDialogSearch.Get()))
 			if q == "" {
 				return all
 			}
+			ftsQ := m.contactSearchQuery.Get()
+			ftsHits := m.contactSearchHits.Get()
 			filtered := make([]mail.Message, 0, len(all))
 			for _, msg := range all {
-				if strings.Contains(strings.ToLower(msg.Subject), q) ||
+				if (ftsQ == q && ftsHits[msg.ID]) ||
+					strings.Contains(strings.ToLower(msg.Subject), q) ||
 					strings.Contains(strings.ToLower(msg.Snippet), q) ||
 					strings.Contains(strings.ToLower(msg.BodyText), q) {
 					filtered = append(filtered, msg)
