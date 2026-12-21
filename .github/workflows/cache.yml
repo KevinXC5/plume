@@ -8,6 +8,17 @@ on:
       - "go.sum"
       - ".github/workflows/cache.yml"
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: macOS 预热运行器
+        required: false
+        default: macos-26
+        type: choice
+        options:
+          - macos-26
+          - macos-26-intel
+          - macos-15
+          - macos-15-intel
 
 permissions:
   contents: read
@@ -24,7 +35,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-26]
+        os:
+          - ubuntu-latest
+          - ${{ github.event.inputs.macos_runner || 'macos-26' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
