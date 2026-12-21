@@ -15,7 +15,7 @@ BASE_LDFLAGS := \
 BIN_DIR := bin
 DIST_DIR := dist
 
-.PHONY: build run test vet build-local build-macos build-win app win release-local icons clean
+.PHONY: build run test test-e2e vet check screenshots build-local build-macos build-win app win release-local icons clean
 
 build:
 	@mkdir -p $(BIN_DIR)
@@ -27,11 +27,23 @@ run:
 test:
 	CGO_ENABLED=0 go test -v ./internal/... ./cmd/...
 
+# 在真实系统 WebView 中运行端到端测试。
+test-e2e:
+	PLUME_WEBVIEW_E2E=1 CGO_ENABLED=0 go test -tags e2e -count=1 -v -run TestRealWKWebView ./internal/ui
+
 vet:
 	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./internal/... ./cmd/...
 	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go vet ./internal/... ./cmd/...
 	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./internal/... ./cmd/...
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet -tags e2e ./internal/... ./cmd/...
 	CGO_ENABLED=0 go tool mygo vet .
+
+# 完整校验入口：依次执行静态检查、单元测试与真机 WebView 端到端测试。
+check: vet test test-e2e
+
+# 刷新 docs/screenshots/ 下的脱敏演示预览截图。
+screenshots:
+	PLUME_GEN_SHOTS=1 CGO_ENABLED=0 go test -run TestGenerateDemoScreenshots ./internal/ui
 
 # 使用 MyGo 构建本机当前架构应用（跳过 DMG、安装包与公证，便于本地快速验证）。
 build-local:
