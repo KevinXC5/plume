@@ -59,11 +59,21 @@ jobs:
             ${{ steps.gocache.outputs.prefix }}${{ hashFiles('go.sum') }}-
             ${{ steps.gocache.outputs.prefix }}
 
-      - name: 预热模块与工具链缓存
+      - name: 预热模块与多平台编译缓存
         timeout-minutes: 15
         run: |
           CGO_ENABLED=0 go mod download
-          CGO_ENABLED=0 go tool mygo vet .
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            # 预热三平台静态检查、Linux 单测编译与 Windows 交叉构建缓存，大幅缩短发布时 check 与 Windows 构建耗时
+            make vet
+            CGO_ENABLED=0 go test -run=^$ ./internal/... ./cmd/...
+            CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/plume
+          else
+            # 预热 macOS 工具链与 Apple Silicon / Intel 双架构编译缓存
+            CGO_ENABLED=0 go tool mygo vet .
+            CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/plume
+            CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -o /dev/null ./cmd/plume
+          fi
 
       - name: 清理同平台旧缓存
         if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}

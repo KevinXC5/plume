@@ -161,7 +161,7 @@ jobs:
         run: make vet && make test
 
   build:
-    needs: [prepare, check]
+    needs: prepare
     if: needs.prepare.outputs.published != 'true'
     permissions:
       contents: write
