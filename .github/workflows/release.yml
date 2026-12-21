@@ -105,7 +105,7 @@ jobs:
 
           提交说明：
           $commits"
-          # 缺少密钥、调用失败或返回空内容时停止发布（与 flyshadow-bar 保持一致）
+          # 缺少密钥、调用失败或返回空内容时停止发布
           notes=$(curl -fsS --max-time 300 https://api.deepseek.com/chat/completions \
             -H "Content-Type: application/json" \
             -H "Authorization: Bearer $DEEPSEEK_API_KEY" \
@@ -138,14 +138,26 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: 运行单元测试与三平台静态检查
+          cache: false
+      - name: 读取 Go 缓存路径
+        id: gocache
         run: |
-          CGO_ENABLED=0 go test -v ./internal/... ./cmd/...
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./internal/... ./cmd/...
-          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go vet ./internal/... ./cmd/...
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./internal/... ./cmd/...
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet -tags e2e ./internal/... ./cmd/...
-          CGO_ENABLED=0 go tool mygo vet .
+          {
+            echo "build=$(go env GOCACHE)"
+            echo "mod=$(go env GOMODCACHE)"
+          } >> "$GITHUB_OUTPUT"
+      - name: 从 main 分支恢复 Go 缓存
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ steps.gocache.outputs.build }}
+            ${{ steps.gocache.outputs.mod }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum') }}-
+            go-${{ runner.os }}-${{ runner.arch }}-
+      - name: 运行单元测试与三平台静态检查
+        run: make vet && make test
 
   build:
     needs: [prepare, check]
@@ -158,7 +170,7 @@ jobs:
       matrix:
         include:
           - { name: macOS, os: "${{ github.event.inputs.macos_runner || 'macos-15' }}", platform: "darwin/arm64,darwin/amd64" }
-          - { name: Windows, os: ubuntu-24.04, platform: "windows/amd64" }
+          - { name: Windows, os: ubuntu-latest, platform: "windows/amd64" }
     steps:
       - uses: actions/checkout@v7
         with:
@@ -166,9 +178,36 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache: false
+      - name: 读取 Go 缓存路径
+        id: gocache
+        run: |
+          {
+            echo "build=$(go env GOCACHE)"
+            echo "mod=$(go env GOMODCACHE)"
+          } >> "$GITHUB_OUTPUT"
+      - name: 从 main 分支恢复 Go 缓存
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ steps.gocache.outputs.build }}
+            ${{ steps.gocache.outputs.mod }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum') }}-
+            go-${{ runner.os }}-${{ runner.arch }}-
       - name: 安装 Windows 打包工具
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y nsis
+        timeout-minutes: 10
+        run: |
+          for try in 1 2 3; do
+            sudo timeout 300 apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30 &&
+              sudo timeout 300 apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=60 -o Acquire::Retries=3 -o Acquire::http::Timeout=30 nsis &&
+              exit 0
+            [ "$try" -eq 3 ] && exit 1
+            echo "::warning::安装 nsis 失败（第 $try 次），等待 $((try * 10))s 后重试"
+            sleep $((try * 10))
+          done
       - name: 构建签名增量更新产物并上传草稿
         env:
           GH_TOKEN: ${{ github.token }}
@@ -205,7 +244,7 @@ jobs:
           go tool mygo build -platform "${{ matrix.platform }}" -skip-notarize
 
           python3 - <<'PY'
-          import os, pathlib, subprocess
+          import os, pathlib, subprocess, time
 
           tag = os.environ['TAG']
           repo = os.environ['GITHUB_REPOSITORY']
@@ -222,10 +261,19 @@ jobs:
           )
           assert packages and manifests, f"缺少构建产物: packages={packages}, manifests={manifests}"
           for batch in [packages, manifests]:
-              subprocess.run(
-                  ['gh', 'release', 'upload', tag, *batch, '--repo', repo, '--clobber'],
-                  check=True,
-              )
+              for attempt in range(1, 4):
+                  try:
+                      subprocess.run(
+                          ['gh', 'release', 'upload', tag, *batch, '--repo', repo, '--clobber'],
+                          check=True,
+                      )
+                      break
+                  except subprocess.CalledProcessError:
+                      if attempt == 3:
+                          raise
+                      wait = attempt * 15
+                      print(f"::warning::上传资产失败（第 {attempt} 次），{wait}s 后重试", flush=True)
+                      time.sleep(wait)
           PY
 
   publish:
@@ -234,6 +282,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -241,7 +291,8 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: 密码学验签（Ed25519）并生成 checksums 后公开发布
+          cache: false
+      - name: 密码学验签（Ed25519）并生成 checksums
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -381,8 +432,55 @@ jobs:
 
           (cd artifacts && shopt -s nullglob && files=(*.dmg *.exe *.tar.gz *.delta update-*.json) && sha256sum "${files[@]}" > checksums.txt)
           cat artifacts/checksums.txt
-          gh release upload "$TAG" artifacts/checksums.txt --repo "$GITHUB_REPOSITORY" --clobber
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+
+      - name: 生成 SLSA 构建溯源证明
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            artifacts/*.dmg
+            artifacts/*.exe
+            artifacts/*.tar.gz
+            artifacts/*.delta
+            artifacts/update-*.json
+            artifacts/checksums.txt
+
+      - name: 上传校验和并公开发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          for try in 1 2 3; do
+            gh release upload "$TAG" artifacts/checksums.txt --repo "$GITHUB_REPOSITORY" --clobber && break
+            [ "$try" -eq 3 ] && exit 1
+            echo "::warning::上传 checksums.txt 失败（第 $try 次），等待 $((try * 15))s 后重试"
+            sleep $((try * 15))
+          done
+
+          newest_published() {
+            gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --exclude-drafts --exclude-pre-releases --json tagName -q '.[].tagName' |
+              { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n 1
+          }
+          top=$(newest_published)
+          if [ -z "$top" ] || [ "$(printf '%s\n%s\n' "$top" "$TAG" | sort -V | tail -n 1)" = "$TAG" ]; then
+            latest_flag="--latest=true"
+          else
+            latest_flag="--latest=false"
+            echo "::notice::已有更高版本 $top，本次发布 $TAG 不覆盖 latest 标记"
+          fi
+
+          for try in 1 2 3; do
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false "$latest_flag" && break
+            [ "$try" -eq 3 ] && exit 1
+            echo "::warning::公开 Release 失败（第 $try 次），等待 $((try * 20))s 后重试"
+            sleep $((try * 20))
+          done
+
+          top=$(newest_published)
+          now=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" -q .tag_name 2>/dev/null || true)
+          if [ -n "$top" ] && [ "$now" != "$top" ]; then
+            echo "::notice::校正 latest 标记至最高版本 $top（当前为 ${now:-none}）"
+            gh release edit "$top" --repo "$GITHUB_REPOSITORY" --latest=true
+          fi
 
   cleanup:
     needs: [prepare, check, build, publish]

@@ -1,0 +1,78 @@
+name: 预热 Go 缓存
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/cache.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: warm-go-cache-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  warm:
+    name: 预热 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: 读取 Go 缓存路径
+        id: gocache
+        run: |
+          {
+            echo "build=$(go env GOCACHE)"
+            echo "mod=$(go env GOMODCACHE)"
+            echo "prefix=go-${RUNNER_OS}-${RUNNER_ARCH}-"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 恢复既有 Go 缓存
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ steps.gocache.outputs.build }}
+            ${{ steps.gocache.outputs.mod }}
+          key: ${{ steps.gocache.outputs.prefix }}${{ hashFiles('go.sum') }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ steps.gocache.outputs.prefix }}${{ hashFiles('go.sum') }}-
+            ${{ steps.gocache.outputs.prefix }}
+
+      - name: 预热模块与工具链缓存
+        timeout-minutes: 15
+        run: |
+          CGO_ENABLED=0 go mod download
+          CGO_ENABLED=0 go tool mygo vet .
+
+      - name: 清理同平台旧缓存
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: ${{ steps.gocache.outputs.prefix }}
+        run: |
+          gh cache list -R "$GITHUB_REPOSITORY" --ref refs/heads/main --key "$PREFIX" --limit 100 --json id -q '.[].id' |
+            while read -r id; do [ -n "$id" ] && gh cache delete -R "$GITHUB_REPOSITORY" "$id"; done
+
+      - name: 保存 Go 缓存至 main 分支
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ steps.gocache.outputs.build }}
+            ${{ steps.gocache.outputs.mod }}
+          key: ${{ steps.gocache.outputs.prefix }}${{ hashFiles('go.sum') }}-${{ github.run_id }}
