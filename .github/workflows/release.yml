@@ -180,7 +180,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      # Intel macOS 虚拟机磁盘小文件 IOPS 较低，恢复 ~460 MB Go 缓存耗时（4m+）反而超过冷启动直连下载，
+      # 因此仅对 Linux（恢复约 9s）与 ARM64 macOS 启用缓存，Intel macOS 直接现拉编译更快。
       - name: 读取 Go 缓存路径
+        if: ${{ !(runner.os == 'macOS' && runner.arch == 'X64') }}
         id: gocache
         run: |
           {
@@ -188,6 +191,7 @@ jobs:
             echo "mod=$(go env GOMODCACHE)"
           } >> "$GITHUB_OUTPUT"
       - name: 从 main 分支恢复 Go 缓存
+        if: ${{ !(runner.os == 'macOS' && runner.arch == 'X64') }}
         uses: actions/cache/restore@v6
         with:
           path: |

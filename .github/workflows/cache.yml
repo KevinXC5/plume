@@ -1,5 +1,11 @@
 name: 预热 Go 缓存
 
+# 仅在 main 分支写入 Go 缓存，供后续所有 tag 发布只读继承（避免每个 tag 产生死缓存）。
+# 默认只预热 ubuntu-latest：
+# - Intel macOS 虚拟机（如默认发版用的 macos-26-intel）磁盘小文件 IOPS 较差，
+#   恢复 460 MB 级缓存反而慢于直连 Go 代理现拉，因此 release.yml 在 Intel macOS 上跳过缓存。
+# - 如需切换至 ARM64 macOS（macos-26 / macos-15）发版，可手动勾选 include_macos_arm64 预热。
+
 on:
   push:
     branches: [main]
@@ -9,16 +15,11 @@ on:
       - ".github/workflows/cache.yml"
   workflow_dispatch:
     inputs:
-      macos_runner:
-        description: macOS 预热运行器
+      include_macos_arm64:
+        description: 同时预热 ARM64 macOS 缓存（macos-15，供切换 macos-26/15 时复用）
         required: false
-        default: macos-26-intel
-        type: choice
-        options:
-          - macos-26-intel
-          - macos-26
-          - macos-15
-          - macos-15-intel
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -35,9 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          - ${{ github.event.inputs.macos_runner || 'macos-26-intel' }}
+        os: ${{ fromJSON(inputs.include_macos_arm64 && '["ubuntu-latest", "macos-15"]' || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
