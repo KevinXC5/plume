@@ -4440,10 +4440,11 @@ func (m *MailModel) MarkRead(id string) {
 	m.syncReadTargetsRemote(readTargets)
 }
 
-// OpenMessageByID 按邮件 ID 定位并打开对应邮件阅读视图。
+// OpenMessageByID 按邮件 ID 定位并打开对应邮件阅读视图；
+// 若目标邮件已不在本地列表中（如已被发件人撤回或删除），自动收起遮挡弹窗、复位筛选并提示用户。
 func (m *MailModel) OpenMessageByID(id string) {
 	id = strings.TrimSpace(id)
-	if id == "" {
+	if id == "" || strings.HasPrefix(id, "test-notify-") {
 		return
 	}
 	msgs := m.messages.Peek()
@@ -4457,8 +4458,9 @@ func (m *MailModel) OpenMessageByID(id string) {
 			return
 		}
 	}
-	m.CloseSettings()
+	m.resetOverlaysAndFiltersForJump()
 	m.SelectQuickView(ViewAllUnread)
+	m.Notify("未找到该邮件，可能已被撤回或删除")
 }
 
 func (m *MailModel) ArchiveMessage(id string) {
@@ -5669,6 +5671,10 @@ func (m *MailModel) OpenNewMailFromPopup(msg mail.Message) {
 	if strings.HasPrefix(msg.ID, "test-notify-") {
 		return
 	}
+	if id := strings.TrimSpace(msg.ID); id != "" {
+		m.OpenMessageByID(id)
+		return
+	}
 	m.JumpToContactMessage(msg)
 }
 
@@ -6337,17 +6343,8 @@ func (m *MailModel) MessagesWithContact(email string) []mail.Message {
 	return out
 }
 
-// JumpToContactMessage 从系统通知、通知卡片、托盘或「往来邮件」弹窗点击某封邮件，
-// 自动复位遮挡弹窗与筛选条件、切至对应视图并滚动左列表高亮选中该邮件。
-func (m *MailModel) JumpToContactMessage(msg mail.Message) {
-	// 优先读取本地最新快照，避免点击历史通知时沿用过期目录/归档/删除状态
-	if id := strings.TrimSpace(msg.ID); id != "" {
-		msgs := m.messages.Peek()
-		if idx, ok := m.messageIdxByID.Peek()[id]; ok && idx >= 0 && idx < len(msgs) {
-			msg = msgs[idx]
-		}
-	}
-
+// resetOverlaysAndFiltersForJump 在通知或跨视图跳转前统一收起遮挡弹窗并清空搜索与筛选条件。
+func (m *MailModel) resetOverlaysAndFiltersForJump() {
 	m.CloseSettings()
 	m.CloseManageAccounts()
 	m.CloseContactsDialog()
@@ -6378,6 +6375,20 @@ func (m *MailModel) JumpToContactMessage(msg mail.Message) {
 	if m.filterOnlyStar.Peek() {
 		m.filterOnlyStar.Set(false)
 	}
+}
+
+// JumpToContactMessage 从系统通知、通知卡片、托盘或「往来邮件」弹窗点击某封邮件，
+// 自动复位遮挡弹窗与筛选条件、切至对应视图并滚动左列表高亮选中该邮件。
+func (m *MailModel) JumpToContactMessage(msg mail.Message) {
+	// 优先读取本地最新快照，避免点击历史通知时沿用过期目录/归档/删除状态
+	if id := strings.TrimSpace(msg.ID); id != "" {
+		msgs := m.messages.Peek()
+		if idx, ok := m.messageIdxByID.Peek()[id]; ok && idx >= 0 && idx < len(msgs) {
+			msg = msgs[idx]
+		}
+	}
+
+	m.resetOverlaysAndFiltersForJump()
 
 	switch {
 	case msg.Deleted || msg.FolderRole == mail.RoleTrash:

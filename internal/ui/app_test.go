@@ -2471,3 +2471,83 @@ func TestVirtualListPrependVisibleAtTopAndNotificationJump(t *testing.T) {
 
 	assertZeroSignalViolations(t, tt)
 }
+
+func TestOpenMissingMessageShowsToastAndResetsView(t *testing.T) {
+	m := NewMailModel(nil, false)
+	now := time.Now()
+	m.accounts.Set([]mail.AccountConfig{
+		{ID: "acc-1", Label: "工作邮", Email: "me@example.com", ColorHex: "#2563EB"},
+	})
+	m.messages.Set([]mail.Message{
+		{
+			ID:         "m-keep",
+			AccountID:  "acc-1",
+			FromName:   "产品组",
+			FromEmail:  "pm@example.com",
+			Subject:    "仍存在的未读邮件",
+			Snippet:    "正文摘要",
+			BodyText:   "正文内容",
+			Date:       now,
+			Unread:     true,
+			FolderRole: mail.RoleInbox,
+			FolderIDs:  []string{"INBOX"},
+		},
+	})
+	m.selectedID.Set("m-keep")
+
+	tt := myui.NewTester(BuildAppView(m), 1400, 860)
+	tt.Advance(80 * time.Millisecond)
+
+	// 1. 点击测试通知 ID 不应触发缺失提示或切换当前视图
+	prevSeq := m.toastSig.Peek().seq
+	m.OpenMessageByID("test-notify-123456")
+	tt.Advance(40 * time.Millisecond)
+	if m.toastSig.Peek().seq != prevSeq {
+		t.Fatalf("测试通知不应弹出未找到邮件提示")
+	}
+
+	// 2. 点击已被撤回/删除的系统通知：应关闭弹窗、清空筛选、切至「所有未读」并弹出轻提示
+	m.settingsOpen.Set(true)
+	m.searchQuery.Set("已撤回关键词")
+	m.filterOnlyStar.Set(true)
+	m.OpenMessageByID("recalled-msg-id")
+	tt.Advance(80 * time.Millisecond)
+
+	if m.settingsOpen.Peek() {
+		t.Fatalf("点击失效通知后应关闭设置弹窗")
+	}
+	if m.searchQuery.Peek() != "" || m.filterOnlyStar.Peek() {
+		t.Fatalf("点击失效通知后应清空搜索词与筛选条件")
+	}
+	if m.activeScope.Peek() != ScopeQuick || m.activeView.Peek() != ViewAllUnread {
+		t.Fatalf("点击失效通知后应切回所有未读视图，实际 scope=%v view=%v", m.activeScope.Peek(), m.activeView.Peek())
+	}
+	ev := m.toastSig.Peek()
+	if ev.toast == nil || ev.toast.Title != "未找到该邮件，可能已被撤回或删除" {
+		t.Fatalf("点击失效通知应弹出明确轻提示，实际 toast=%+v", ev.toast)
+	}
+	if !tt.HasText("未找到该邮件，可能已被撤回或删除") {
+		t.Fatalf("界面应渲染失效通知轻提示文案")
+	}
+
+	// 3. 点击应用内新邮件弹窗时若该邮件刚被撤回移除，也应走统一轻提示
+	seqBeforePopup := m.toastSig.Peek().seq
+	m.ShowNewMailPopup(mail.NewMailEvent{
+		Account: mail.AccountConfig{ID: "acc-1", Label: "工作邮"},
+		Messages: []mail.Message{
+			{ID: "recalled-popup-id", AccountID: "acc-1", Subject: "已撤回弹窗邮件"},
+		},
+	})
+	tt.Advance(40 * time.Millisecond)
+	m.OpenNewMailFromPopup(mail.Message{ID: "recalled-popup-id", AccountID: "acc-1", Subject: "已撤回弹窗邮件"})
+	tt.Advance(80 * time.Millisecond)
+
+	if m.newMailPopup.Peek() != nil {
+		t.Fatalf("点击后应关闭应用内新邮件弹窗")
+	}
+	if m.toastSig.Peek().seq == seqBeforePopup {
+		t.Fatalf("点击已被撤回的应用内弹窗邮件应弹出轻提示")
+	}
+
+	assertZeroSignalViolations(t, tt)
+}
