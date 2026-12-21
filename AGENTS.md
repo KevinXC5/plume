@@ -11,7 +11,7 @@
 - **隐私安全底线**：严禁在代码、日志、公开截图（`docs/screenshots/`）、文档或 Git 提交中暴露任何真实邮箱密码、应用专用密码、私人邮件正文或更新私钥；凭据一律通过 `internal/store` 使用独立随机主密钥（`vault.key`，`0600` 权限）AES-256-GCM 加密写入本地保险箱（`vault.enc`，兼容历史系统钥匙串一次性迁移且解密失败严禁覆写），AI API Key 按供应商与服务来源隔离，日志经 `internal/applog.Sanitize` 兜底脱敏。更新脱敏预览截图请使用 `make screenshots`。
 - **切勿覆盖 `mygo.App.Version()`**：正式版本号由 `mygo build` 注入供 `mygo.Updater` 匹配 `.delta` 增量补丁，仅在为空或 `"0.0.0"` 时回退设置 `version.Version`。
 - **双形态图标体系**：
-  - `mygo.json` 通过 `macos.icon`（`resources/AppIcon.icon`）与 `icon`（`resources/icon.png`）配置应用图标，CI 默认在 `macos-26` 上构建 macOS 产物以编译含浅/深/Liquid Glass 变体的 `Assets.car`（遇单池拥堵时可通过 `workflow_dispatch` 切换 `macos-15`）；
+  - `mygo.json` 通过 `macos.icon`（`resources/AppIcon.icon`）与 `icon`（`resources/icon.png`）配置应用图标，CI 默认在 `macos-26-intel` 上构建 macOS 产物以避开 ARM64 公共池排队并编译含浅/深/Liquid Glass 变体的 `Assets.car`（可通过 `workflow_dispatch` 切换 `macos-26` / `macos-15`）；
   - 运行时通过 `internal/ui/dockicon_darwin.go`（`purego/objc`）随深浅主题实时同步 Dock 图标。
 
 ## 端到端测试与真机验收规范
@@ -40,4 +40,4 @@ make test      # 仅执行单元测试（make test-e2e 仅跑真机 WebView 测�
 发布由 `.github/workflows/release.yml` 全自动完成：
 1. **发版前核对并更新文档**：同步检查并更新 `README.md`、`AGENTS.md`，并保持 `mygo.json` 与 `internal/version/version.go` 版本号一致；若界面、核心功能、快捷键、更新策略或包体积有变化，一并更新对应说明，必要时运行 `make screenshots` 刷新 `docs/screenshots/` 下的脱敏预览截图。
 2. 确认仓库 Secrets 已配置 `DEEPSEEK_API_KEY`（调用 `deepseek-v4-flash` 自动生成面向用户的中文更新日志）与 `MYGO_UPDATER_PRIVATE_KEY`（与 `mygo.json` 中 `updates.publicKey` 配对的 Ed25519 私钥，本地由 `go tool mygo keygen` 生成并保存在 `~/Library/Application Support/mygo/update-keys/mygo-update.key`）。
-3. 推送语义化标签 `git tag vX.Y.Z && git push origin vX.Y.Z` 触发全自动测试、三平台打包（`darwin/arm64`、`darwin/amd64`、`windows/amd64`）、Ed25519 签名 `.tar.gz` 与 `.delta` 增量补丁生成、完整性校验、`checksums.txt` 与正式 Release 发布；也支持通过 `workflow_dispatch` 指定已有标签与 `macos_runner`（默认 `macos-26`，可选 `macos-26-intel` / `macos-15` / `macos-15-intel`）手动重跑。
+3. 推送语义化标签 `git tag vX.Y.Z && git push origin vX.Y.Z` 触发全自动测试、三平台打包（`darwin/arm64`、`darwin/amd64`、`windows/amd64`）、Ed25519 签名 `.tar.gz` 与 `.delta` 增量补丁生成、完整性校验、`checksums.txt` 与正式 Release 发布；也支持通过 `workflow_dispatch` 指定已有标签与 `macos_runner`（默认 `macos-26-intel`，可选 `macos-26` / `macos-15` / `macos-15-intel`）手动重跑。

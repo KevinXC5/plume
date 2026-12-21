@@ -12,11 +12,11 @@ on:
       macos_runner:
         description: macOS 预热运行器
         required: false
-        default: macos-26
+        default: macos-26-intel
         type: choice
         options:
-          - macos-26
           - macos-26-intel
+          - macos-26
           - macos-15
           - macos-15-intel
 
@@ -37,7 +37,7 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          - ${{ github.event.inputs.macos_runner || 'macos-26' }}
+          - ${{ github.event.inputs.macos_runner || 'macos-26-intel' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
