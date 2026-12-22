@@ -362,7 +362,7 @@ func BuildAppView(m *MailModel) func() {
 					// 固定在窗口左上角（macOS 红绿灯正右侧 / Windows 细图标栏顶部居中）的侧边栏切换按钮：
 					// 展开与收起时按钮坐标纹丝不动，收起后中栏平滑滑至其右侧，鼠标零位移即可来回切换。
 					toggleLeft := float32(12)
-					toggleTop := float32(11)
+					toggleTop := float32(15) // 15 + 28/2 = 29pt，与 Windows/Linux 三栏顶栏垂直中线精确齐平
 					if isDarwinUI() {
 						toggleLeft = 86
 						toggleTop = 11.5 // 11.5 + 28/2 = 25.5pt，与 macOS 红绿灯垂直中线精确齐平

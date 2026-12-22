@@ -197,7 +197,12 @@ func renderEmailListPane(m *MailModel, collapse *myui.Animated) {
 						}
 						return s.Of(s.Padding(0, 14-2*p, bottomPad, 10+60*p), s.Gap(8))
 					}
-					return s.Of(s.Padding(4, 14, 4, 10), s.Gap(8))
+					topPad := float32(4)
+					if isCollapsed.Get() {
+						// 收起态无壳无边框，topPad=7 保持与展开态及左/右栏一致的 29pt 垂直中线
+						topPad = 7
+					}
+					return s.Of(s.Padding(topPad, 14, 4, 10), s.Gap(8))
 				}),
 				s.Align(s.Center),
 				s.Justify(s.SpaceBetween),

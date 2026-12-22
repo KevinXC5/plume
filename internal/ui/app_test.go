@@ -95,6 +95,40 @@ func TestListAppearancePreferences(t *testing.T) {
 	assertZeroSignalViolations(t, tt)
 }
 
+func TestSidebarToggleAlignmentAcrossPlatforms(t *testing.T) {
+	prev := platformOverride
+	defer func() { platformOverride = prev }()
+
+	for _, plat := range []string{"darwin", "windows"} {
+		t.Run(plat, func(t *testing.T) {
+			platformOverride = plat
+			m := NewMailModel(nil, true)
+			tt := myui.NewTester(BuildAppView(m), 1440, 900)
+			tt.Advance(300 * time.Millisecond)
+
+			for _, label := range []string{"收起侧边栏", "展开侧边栏"} {
+				if err := tt.Click(label); err != nil {
+					t.Fatalf("[%s] 点击 %s 失败: %v", plat, label, err)
+				}
+				tt.Advance(300 * time.Millisecond)
+				nextLabel := "收起侧边栏"
+				if m.sidebarCollapsed.Peek() {
+					nextLabel = "展开侧边栏"
+				}
+				btn, ok := tt.Find(nextLabel)
+				syncAll, ok2 := tt.Find("同步全部")
+				if !ok || !ok2 {
+					t.Fatalf("[%s] 找不到顶栏按钮: btn=%v syncAll=%v", plat, ok, ok2)
+				}
+				if btn.Y+btn.H/2 != syncAll.Y+syncAll.H/2 {
+					t.Fatalf("[%s] %s 后侧栏切换按钮与同步全部未居中对齐: %v vs %v", plat, label, btn, syncAll)
+				}
+			}
+			assertZeroSignalViolations(t, tt)
+		})
+	}
+}
+
 func TestPlumeUIInteractionsAndZeroViolations(t *testing.T) {
 	m := NewMailModel(nil, true)
 	tt := myui.NewTester(BuildAppView(m), 1440, 900)
