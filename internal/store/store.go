@@ -336,7 +336,7 @@ func (s *Store) LoadPrefs() Prefs {
 	p := Prefs{
 		ThemeMode:           "system",
 		UIStyle:             UIStyleClassic,
-		SidebarWidth:        236,
+		SidebarWidth:        244,
 		ListWidth:           364,
 		AggregatedSenders:   map[string]bool{},
 		AutoSyncMinutes:     3,
@@ -372,7 +372,7 @@ func (s *Store) LoadPrefs() Prefs {
 		p.AggregatedSenders = map[string]bool{}
 	}
 	if p.SidebarWidth < 196 || p.SidebarWidth > 320 {
-		p.SidebarWidth = 236
+		p.SidebarWidth = 244
 	}
 	if p.ListWidth < 300 || p.ListWidth > 500 {
 		p.ListWidth = 364

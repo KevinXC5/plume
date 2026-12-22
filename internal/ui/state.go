@@ -565,7 +565,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		prefs = store.Prefs{
 			ThemeMode:           "system",
 			UIStyle:             store.UIStyleClassic,
-			SidebarWidth:        236,
+			SidebarWidth:        244,
 			ListWidth:           364,
 			AggregatedSenders:   map[string]bool{},
 			AutoSyncMinutes:     3,

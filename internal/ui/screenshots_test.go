@@ -494,7 +494,8 @@ func frameAsMacOSWindow(src *image.RGBA, dark bool, scale float64) *image.RGBA {
 		{cxPt: 42, fill: color.RGBA{0xFE, 0xBC, 0x2E, 0xFF}, stroke: color.RGBA{0xD8, 0x9E, 0x24, 0xFF}},
 		{cxPt: 62, fill: color.RGBA{0x28, 0xC8, 0x40, 0xFF}, stroke: color.RGBA{0x1A, 0xAB, 0x29, 0xFF}},
 	}
-	cy := ry + 29.0*scale
+	// 垂直中心 25.5pt 与真实 macOS TitleBarHiddenInset 红绿灯及三栏顶栏中线保持一致
+	cy := ry + 25.5*scale
 	btnR := 6.0 * scale
 
 	for _, l := range lights {

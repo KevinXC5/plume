@@ -1200,11 +1200,11 @@ func renderSidebar(m *MailModel) {
 		showComposeLabel := myui.NewMemo(func() bool {
 			w := m.sidebarWidth.Get()
 			if isDarwinUI() {
-				// 左侧预留红绿灯 + 呼吸间距 + 固定侧栏切换按钮（116px）；窄栏或刷新胶囊展开时，写邮件胶囊丝滑收缩为正圆图标避免碰撞
-				if refreshExpanded.Get() && w < 282 {
+				// 左侧预留红绿灯 + 固定侧栏切换按钮（108px）；窄栏或刷新胶囊展开时，写邮件胶囊丝滑收缩为正圆图标避免碰撞
+				if refreshExpanded.Get() && w < 276 {
 					return false
 				}
-				return w >= 234 || composeHovered.Get()
+				return w >= 232 || composeHovered.Get()
 			}
 			if refreshExpanded.Get() && w < 292 {
 				return false
@@ -1493,7 +1493,7 @@ func renderSidebar(m *MailModel) {
 			myui.Row().Style(
 				s.Width(s.Fill),
 				s.Height(51),
-				s.Padding(0, 10, 0, 116),
+				s.Padding(0, 10, 0, 108),
 				s.Align(s.Center),
 				s.Justify(s.End),
 			).DragWindow().Children(func() {

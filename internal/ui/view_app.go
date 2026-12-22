@@ -349,7 +349,7 @@ func BuildAppView(m *MailModel) func() {
 					}).
 						Gap(0).
 						Collapsed(func() bool { return collapse.Get() >= 1 }).
-						Reset(236).
+						Reset(244).
 						Limits(myui.SplitLimits{FirstMin: 196, FirstMax: 310, SecondMin: 780}).
 						Style(s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Right(0),
 							s.Left(func() float32 {
@@ -364,7 +364,8 @@ func BuildAppView(m *MailModel) func() {
 					toggleLeft := float32(12)
 					toggleTop := float32(15) // 15 + 28/2 = 29pt，与 Windows/Linux 三栏顶栏垂直中线精确齐平
 					if isDarwinUI() {
-						toggleLeft = 86
+						// 绿灯右缘在 ~68px，按钮宽 28（图标 16 居中于 84..100），左右距绿灯与写邮件按钮视觉对称舒展
+						toggleLeft = 78
 						toggleTop = 11.5 // 11.5 + 28/2 = 25.5pt，与 macOS 红绿灯垂直中线精确齐平
 					}
 					myui.Box().Style(

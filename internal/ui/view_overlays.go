@@ -2254,9 +2254,22 @@ func renderAddAccountPane(m *MailModel) {
 			for rowStart := 0; rowStart < len(mail.AllPresets); rowStart += cols {
 				rowEnd := min(rowStart+cols, len(mail.AllPresets))
 				rowPresets := mail.AllPresets[rowStart:rowEnd]
+				rowTypes := make([]mail.ProviderType, len(rowPresets))
+				for i, rp := range rowPresets {
+					rowTypes[i] = rp.Type
+				}
 				myui.Row().Style(
 					s.Width(s.Fill),
 					s.Gap(10),
+					s.ZIndex(func() int {
+						cur := m.addProviderType.Get()
+						for _, pt := range rowTypes {
+							if cur == pt {
+								return 2
+							}
+						}
+						return 0
+					}),
 				).Children(func() {
 					for _, preset := range rowPresets {
 						p := preset
@@ -2317,7 +2330,15 @@ func renderAddAccountPane(m *MailModel) {
 							)
 						}
 
-						myui.Box().Style(cardSt).OnHover(func(h bool) {
+						myui.Box().Style(
+							cardSt,
+							s.ZIndex(func() int {
+								if isSel.Get() {
+									return 2
+								}
+								return 0
+							}),
+						).OnHover(func(h bool) {
 							isHovered.Set(h)
 						}).OnClick(func() {
 							m.SelectAddProvider(p.Type)
