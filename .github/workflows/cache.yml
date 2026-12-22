@@ -1,0 +1,95 @@
+name: 预热 Go 缓存
+
+# 仅在 main 分支写入 Go 缓存，供后续所有 tag 发布只读继承（避免每个 tag 产生死缓存）。
+# 固定预热 ubuntu-latest 与 macos-15：
+# - macos-15 与 macos-26 同为 ARM64 且零 CGO，缓存 key（go-macOS-ARM64-...）直接互通；
+#   用 macos-15 预热可避开 macos-26 公共池排队，以后切回 macos-26 或 macos-15 发版都能直接命中。
+# - 不预热 Intel macOS（如 macos-26-intel）：其虚拟机磁盘小文件 IOPS 较差，
+#   恢复 460 MB 级缓存反而慢于直连 Go 代理现拉，因此 release.yml 在 Intel macOS 上跳过缓存。
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/cache.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: warm-go-cache-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  warm:
+    name: 预热 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: 读取 Go 缓存路径
+        id: gocache
+        run: |
+          {
+            echo "build=$(go env GOCACHE)"
+            echo "mod=$(go env GOMODCACHE)"
+            echo "prefix=go-${RUNNER_OS}-${RUNNER_ARCH}-"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 恢复既有 Go 缓存
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ steps.gocache.outputs.build }}
+            ${{ steps.gocache.outputs.mod }}
+          key: ${{ steps.gocache.outputs.prefix }}${{ hashFiles('go.sum') }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ steps.gocache.outputs.prefix }}${{ hashFiles('go.sum') }}-
+            ${{ steps.gocache.outputs.prefix }}
+
+      - name: 预热模块与多平台编译缓存
+        timeout-minutes: 15
+        run: |
+          CGO_ENABLED=0 go mod download
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            # 预热三平台静态检查、Linux 单测编译与 Windows 交叉构建缓存，大幅缩短发布时 check 与 Windows 构建耗时
+            make vet
+            CGO_ENABLED=0 go test -run=^$ ./internal/... ./cmd/...
+            CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/plume
+          else
+            # 预热 macOS 工具链与 Apple Silicon / Intel 双架构编译缓存
+            CGO_ENABLED=0 go tool mygo vet .
+            CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/plume
+            CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -o /dev/null ./cmd/plume
+          fi
+
+      - name: 清理同平台旧缓存
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: ${{ steps.gocache.outputs.prefix }}
+        run: |
+          gh cache list -R "$GITHUB_REPOSITORY" --ref refs/heads/main --key "$PREFIX" --limit 100 --json id -q '.[].id' |
+            while read -r id; do [ -n "$id" ] && gh cache delete -R "$GITHUB_REPOSITORY" "$id"; done
+
+      - name: 保存 Go 缓存至 main 分支
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ steps.gocache.outputs.build }}
+            ${{ steps.gocache.outputs.mod }}
+          key: ${{ steps.gocache.outputs.prefix }}${{ hashFiles('go.sum') }}-${{ github.run_id }}

@@ -14,27 +14,27 @@ import (
 )
 
 const (
-	trayPopoverWidth       = 336
+	trayPopoverWidth       = 356
 	trayPopoverMaxPreviews = 4
 	trayPopoverMinHeight   = 176
-	trayPopoverMaxHeight   = 472
+	trayPopoverMaxHeight   = 496
 )
 
-// 托盘原生毛玻璃弹出卡片专用语义调色板（包级一次性注册，浅/深色自动跟随系统外观）
+// 托盘弹出卡片专用高可读语义调色板（包级一次性注册，浅/深色自动跟随系统外观）
 var (
-	colTrayPopDivider       = s.LightDark(s.RGBA(15, 23, 42, 0.08), s.RGBA(255, 255, 255, 0.09))
-	colTrayPopRowHover      = s.LightDark(s.RGBA(15, 23, 42, 0.055), s.RGBA(255, 255, 255, 0.085))
+	colTrayPopDivider       = s.LightDark(s.RGBA(15, 23, 42, 0.08), s.RGBA(255, 255, 255, 0.085))
+	colTrayPopRowHover      = s.LightDark(s.RGBA(15, 23, 42, 0.05), s.RGBA(255, 255, 255, 0.075))
 	colTrayPopBtnBg         = s.LightDark(s.RGBA(15, 23, 42, 0.045), s.RGBA(255, 255, 255, 0.07))
-	colTrayPopBtnHover      = s.LightDark(s.RGBA(15, 23, 42, 0.09), s.RGBA(255, 255, 255, 0.13))
-	colTrayPopBtnBorder     = s.LightDark(s.RGBA(15, 23, 42, 0.08), s.RGBA(255, 255, 255, 0.10))
-	colTrayPopBadgeBg       = s.LightDark(s.Hex("#EF4444"), s.Hex("#EF4444"))
+	colTrayPopSubject       = s.LightDark(s.Hex("#27272A"), s.Hex("#E2E5EC"))
+	colTrayPopMuted         = s.LightDark(s.Hex("#5E626E"), s.Hex("#9EA5B5"))
+	colTrayPopBadgeBg       = s.Hex("#EF4444")
 	colTrayPopBadgeFg       = s.Hex("#FFFFFF")
 	colTrayPopOkBg          = s.LightDark(s.RGBA(22, 163, 74, 0.11), s.RGBA(74, 222, 128, 0.14))
 	colTrayPopOkFg          = s.LightDark(s.Hex("#15803D"), s.Hex("#86EFAC"))
 	colTrayPopQuitHoverBg   = s.LightDark(s.RGBA(220, 38, 38, 0.10), s.RGBA(248, 113, 113, 0.16))
 	colTrayPopQuitHoverFg   = s.LightDark(s.Hex("#DC2626"), s.Hex("#FCA5A5"))
 	colTrayPopEmptyCircleBg = s.LightDark(s.RGBA(15, 23, 42, 0.05), s.RGBA(255, 255, 255, 0.07))
-	colTrayPopFallbackBg    = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#1E2025"))
+	colTrayPopFallbackBg    = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#1C1D22"))
 	colTrayPopFallbackEdge  = s.LightDark(s.RGBA(15, 23, 42, 0.10), s.RGBA(255, 255, 255, 0.12))
 )
 
@@ -176,13 +176,13 @@ func estimateTrayPopoverHeight(snap trayPopoverSnapshot) int {
 		bodyH = 14
 		for _, p := range snap.Previews {
 			if p.Snippet != "" {
-				bodyH += 61
+				bodyH += 66
 			} else {
-				bodyH += 47
+				bodyH += 50
 			}
 		}
 		if snap.UnreadCount > len(snap.Previews) {
-			bodyH += 32
+			bodyH += 34
 		}
 	} else if snap.UnreadCount > 0 {
 		bodyH = 66
@@ -252,11 +252,10 @@ func buildTrayPopoverView(state *myui.Signal[trayPopoverSnapshot], actions trayP
 			bindContextUIStyle(c, smartisan)
 			dividerCol := colTrayPopDivider
 			titleCol := colTextPrimary
-			mutedCol := colTextMuted
+			mutedCol := colTrayPopMuted
 			if smartisan {
 				dividerCol = smBorder
 				titleCol = smText
-				mutedCol = smTextMuted
 			}
 
 			myui.Column().Style(
@@ -267,11 +266,8 @@ func buildTrayPopoverView(state *myui.Signal[trayPopoverSnapshot], actions trayP
 						return s.Background(s.Transparent)
 					}
 					if smartisan {
-						if runtime.GOOS == "windows" {
-							return s.Of(
-								s.Background(smCard),
-								s.Shadow(s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: smCardHi, Inset: true}),
-							)
+						if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+							return s.Background(smCard)
 						}
 						return s.Of(
 							s.Background(smCard),
@@ -285,7 +281,7 @@ func buildTrayPopoverView(state *myui.Signal[trayPopoverSnapshot], actions trayP
 							),
 						)
 					}
-					if runtime.GOOS == "windows" {
+					if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
 						return s.Background(colTrayPopFallbackBg)
 					}
 					return s.Of(
@@ -611,7 +607,7 @@ func buildTrayPopoverView(state *myui.Signal[trayPopoverSnapshot], actions trayP
 					myui.Column().Style(
 						s.Width(s.Fill),
 						s.Padding(6, 6, 6, 6),
-						s.Gap(2),
+						s.Gap(3),
 					).Children(func() {
 						myui.For(previews, func(item trayUnreadPreview) string {
 							return item.ID + "|" + item.TimeText + "|" + item.Subject
@@ -872,18 +868,16 @@ func renderTrayPreviewRow(item trayUnreadPreview, actions trayPopoverActions, sm
 	msgID := item.ID
 	rowHoverBg := colTrayPopRowHover
 	primaryCol := colTextPrimary
-	secCol := colTextSecondary
-	mutedCol := colTextMuted
+	subjectCol := colTrayPopSubject
+	mutedCol := colTrayPopMuted
 	if smartisan {
 		rowHoverBg = smCardHover
 		primaryCol = smText
-		secCol = smTextSec
-		mutedCol = smTextMuted
 	}
 
 	myui.Row().Style(
 		s.Width(s.Fill),
-		s.Padding(7, 6, 7, 8),
+		s.Padding(8, 8, 8, 9),
 		s.Radius(9),
 		s.Align(s.Center),
 		s.Gap(6),
@@ -896,7 +890,7 @@ func renderTrayPreviewRow(item trayUnreadPreview, actions trayPopoverActions, sm
 			s.Grow(1),
 			s.MinWidth(0),
 			s.Align(s.Start),
-			s.Gap(9),
+			s.Gap(10),
 			s.Cursor(s.CursorPointer),
 		).OnClick(func() {
 			if actions.OnOpenMessage != nil {
@@ -921,7 +915,7 @@ func renderTrayPreviewRow(item trayUnreadPreview, actions trayPopoverActions, sm
 				)
 			})
 
-			myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+			myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2.5)).Children(func() {
 				myui.Row().Style(
 					s.Width(s.Fill),
 					s.Align(s.Center),
@@ -935,7 +929,7 @@ func renderTrayPreviewRow(item trayUnreadPreview, actions trayPopoverActions, sm
 						myui.Text(item.Sender).Style(
 							s.Grow(1),
 							s.MinWidth(0),
-							s.FontSize(12.5),
+							s.FontSize(13),
 							s.FontWeight(s.Semibold),
 							s.TextColor(primaryCol),
 							s.SingleLine(true),
@@ -944,6 +938,7 @@ func renderTrayPreviewRow(item trayUnreadPreview, actions trayPopoverActions, sm
 					myui.Text(item.TimeText).Style(
 						s.NoShrink(true),
 						s.FontSize(11),
+						s.FontWeight(s.Medium),
 						s.TextColor(mutedCol),
 						s.SingleLine(true),
 					)
@@ -953,14 +948,14 @@ func renderTrayPreviewRow(item trayUnreadPreview, actions trayPopoverActions, sm
 					s.Width(s.Fill),
 					s.FontSize(12),
 					s.FontWeight(s.Medium),
-					s.TextColor(secCol),
+					s.TextColor(subjectCol),
 					s.SingleLine(true),
 				)
 
 				if item.Snippet != "" {
 					myui.Text(item.Snippet).Style(
 						s.Width(s.Fill),
-						s.FontSize(11),
+						s.FontSize(11.5),
 						s.TextColor(mutedCol),
 						s.SingleLine(true),
 					)
@@ -991,6 +986,9 @@ func renderTrayPreviewRow(item trayUnreadPreview, actions trayPopoverActions, sm
 			ID:    "tray-read-" + msgID,
 			Icon:  icoCheck,
 			Label: "已读",
+			IconColorFn: func() s.Color {
+				return mutedCol
+			},
 			OnClick: func() {
 				if actions.OnMarkRead != nil {
 					actions.OnMarkRead(msgID)

@@ -211,6 +211,7 @@ func renderSidebar(m *MailModel) {
 				renderSidebarQuickItem(m, ViewAllInbox, "所有收件箱", icoInbox, uiTextPrimaryCol(), m.inboxCount, true)
 				renderSidebarQuickItem(m, ViewAllUnread, "所有未读", icoMail, uiTextSecondaryCol(), m.unreadCount, false)
 				renderSidebarQuickItem(m, ViewFlagged, "红旗邮件", icoFlag, uiTextSecondaryCol(), m.flaggedCount, false)
+				renderSidebarQuickItem(m, ViewSnoozed, "稍后处理", icoClock, uiTextSecondaryCol(), m.snoozedCount, false)
 				renderSidebarQuickItem(m, ViewSent, "已发送", icoSend, uiTextSecondaryCol(), nil, false)
 				renderSidebarQuickItem(m, ViewDrafts, "草稿箱", icoDraft, uiTextSecondaryCol(), m.draftsCount, false)
 				renderSidebarQuickItem(m, ViewArchive, "归档", icoArchive, uiTextSecondaryCol(), nil, false)

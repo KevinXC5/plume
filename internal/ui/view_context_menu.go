@@ -139,6 +139,7 @@ func newMailContextMenuState() *myui.Signal[MailContextMenuState] {
 			a.Msg.Unread == b.Msg.Unread &&
 			a.Msg.Starred == b.Msg.Starred &&
 			a.Msg.Deleted == b.Msg.Deleted &&
+			a.Msg.SnoozedUntil.Equal(b.Msg.SnoozedUntil) &&
 			a.Msg.FolderRole == b.Msg.FolderRole &&
 			a.Msg.Subject == b.Msg.Subject &&
 			a.Msg.FromEmail == b.Msg.FromEmail &&
@@ -149,6 +150,8 @@ func newMailContextMenuState() *myui.Signal[MailContextMenuState] {
 
 // MailContextMenuActions 定义右键菜单各操作项的业务回调。
 type MailContextMenuActions struct {
+	OnEditDraft             func(msg mail.Message)
+	OnCancelSnooze          func(msg mail.Message)
 	OnReply                 func(msg mail.Message)
 	OnReplyAll              func(msg mail.Message)
 	OnForward               func(msg mail.Message)
@@ -289,6 +292,14 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 		isInTrash := myui.NewMemo(func() bool {
 			msg := state.Get().Msg
 			return msg.Deleted || msg.FolderRole == mail.RoleTrash
+		})
+		isDraft := myui.NewMemo(func() bool {
+			st := state.Get()
+			return IsDraftMessage(st.Msg) && st.TargetCount <= 1
+		})
+		isSnoozed := myui.NewMemo(func() bool {
+			msg := state.Get().Msg
+			return !msg.Deleted && !msg.SnoozedUntil.IsZero()
 		})
 		notInTrash := myui.NewMemo(func() bool {
 			return !isInTrash.Get()
@@ -446,6 +457,22 @@ func renderMailContextMenuOverlay(state *myui.Signal[MailContextMenuState], acti
 									return "已选 " + strconv.Itoa(targetCount.Get()) + " 封邮件"
 								}).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(colTextSecondary))
 							}
+						})
+						renderMailContextMenuDivider()
+					})
+
+					// 草稿专属快捷入口：继续编辑草稿
+					myui.Show(isDraft, func() {
+						renderMailContextMenuItem(icoCompose, accentCol, "继续编辑草稿", false, closeSubmenu, func() {
+							invoke(actions.OnEditDraft)
+						})
+						renderMailContextMenuDivider()
+					})
+
+					// 稍后提醒邮件专属快捷入口：取消稍后提醒
+					myui.Show(isSnoozed, func() {
+						renderMailContextMenuItem(icoClock, colAccentAmber, "取消稍后提醒", false, closeSubmenu, func() {
+							invoke(actions.OnCancelSnooze)
 						})
 						renderMailContextMenuDivider()
 					})

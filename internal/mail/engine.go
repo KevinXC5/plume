@@ -35,6 +35,16 @@ type readBatchProvider interface {
 	SetReadBatch(ctx context.Context, remoteIDs []string, read bool) ([]string, error)
 }
 
+// starBatchProvider 由支持按目录批量 UID STORE 红旗状态的 Provider（如 IMAPProvider）实现。
+type starBatchProvider interface {
+	SetStarredBatch(ctx context.Context, remoteIDs []string, starred bool) ([]string, error)
+}
+
+// archiveBatchProvider 由支持按目录批量归档邮件的 Provider（如 IMAPProvider）实现。
+type archiveBatchProvider interface {
+	ArchiveBatch(ctx context.Context, remoteIDs []string) ([]string, error)
+}
+
 type pushWatcherEntry struct {
 	gen    uint64
 	cancel context.CancelFunc
@@ -412,29 +422,56 @@ func (e *Engine) loadCaches() {
 	}
 }
 
-// preserveExistingFullBodiesLocked 在落盘前用内存里已有的完整正文状态保护入参批次，
-// 防止 512 KiB 截断同步覆盖此前补拉好的完整 HTML 正文。
+// preserveExistingFullBodiesLocked 在落盘前用内存里已有的完整正文、稍后提醒状态与完整引用链保护入参批次，
+// 防止 512 KiB 截断同步或轻量元数据刷新覆盖此前补拉好的完整正文与本地定时提醒。
 func (e *Engine) preserveExistingFullBodiesLocked(accountID string, incoming []Message) []Message {
 	out := append([]Message(nil), incoming...)
 	existing := e.messages[accountID]
 	if len(existing) == 0 || len(out) == 0 {
 		return out
 	}
-	fullByID := make(map[string]Message)
+	richByID := make(map[string]Message)
 	for _, m := range existing {
-		if m.BodyFullLoaded {
-			fullByID[m.ID] = m
+		if m.BodyFullLoaded || !m.SnoozedUntil.IsZero() || m.InReplyTo != "" || len(m.References) > 0 {
+			richByID[m.ID] = m
 		}
 	}
-	if len(fullByID) == 0 {
+	if len(richByID) == 0 {
 		return out
 	}
 	for i := range out {
-		if prev, ok := fullByID[out[i].ID]; ok {
+		if prev, ok := richByID[out[i].ID]; ok {
 			out[i] = preserveFullBody(prev, out[i])
 		}
 	}
 	return out
+}
+
+// LoadMessageText 按需返回单封邮件的完整纯文本正文（优先内存字段，外置存储时从 SQLite 透明解压加载）。
+func (e *Engine) LoadMessageText(msg Message) string {
+	if msg.BodyText != "" {
+		return msg.BodyText
+	}
+	if e == nil || e.db == nil {
+		return ""
+	}
+	key := msg.BodyTextRef
+	if key == "" {
+		key = msg.ID
+	}
+	raw, err := e.db.LoadBodyText(key)
+	if err != nil {
+		return ""
+	}
+	return raw
+}
+
+// SearchLocalIDs 基于本地 SQLite FTS5 trigram 全文索引执行毫秒级中英文检索，返回命中的邮件 ID 列表。
+func (e *Engine) SearchLocalIDs(accountID, query string, limit int) ([]string, error) {
+	if e == nil || e.db == nil {
+		return nil, nil
+	}
+	return e.db.SearchLocalIDs(accountID, query, limit)
 }
 
 // LoadMessageHTML 返回单封邮件自包含的完整 HTML（含 data URI 内嵌图，适合导出或需要完整文本的场景）。
@@ -2046,8 +2083,19 @@ func (e *Engine) recordAccountError(accountID, msg string) {
 }
 
 func preserveFullBody(prev, next Message) Message {
+	if !prev.SnoozedUntil.IsZero() && next.SnoozedUntil.IsZero() {
+		next.SnoozedUntil = prev.SnoozedUntil
+	}
+	if next.InReplyTo == "" && prev.InReplyTo != "" {
+		next.InReplyTo = prev.InReplyTo
+	}
+	if len(next.References) == 0 && len(prev.References) > 0 {
+		next.References = prev.References
+	}
 	if prev.BodyFullLoaded && !prev.HasEmbeddedImageAttachment() && next.BodyTruncated {
 		next.BodyText = prev.BodyText
+		next.BodyTextRef = prev.BodyTextRef
+		next.BodyTextBytes = prev.BodyTextBytes
 		next.BodyHTML = prev.BodyHTML
 		next.BodyHTMLRef = prev.BodyHTMLRef
 		next.BodyHTMLBytes = prev.BodyHTMLBytes
@@ -2061,11 +2109,11 @@ func preserveFullBody(prev, next Message) Message {
 
 // replaceFolderMessages 仅替换指定文件夹的旧缓存并保留其余文件夹的全部已缓存邮件。
 func replaceFolderMessages(existing []Message, folderID string, incoming []Message) []Message {
-	fullByID := make(map[string]Message)
+	richByID := make(map[string]Message)
 	out := make([]Message, 0, len(existing)+len(incoming))
 	for _, m := range existing {
-		if m.BodyFullLoaded {
-			fullByID[m.ID] = m
+		if m.BodyFullLoaded || !m.SnoozedUntil.IsZero() || m.InReplyTo != "" || len(m.References) > 0 {
+			richByID[m.ID] = m
 		}
 		if slices.Contains(m.FolderIDs, folderID) {
 			continue
@@ -2073,7 +2121,7 @@ func replaceFolderMessages(existing []Message, folderID string, incoming []Messa
 		out = append(out, m)
 	}
 	for _, m := range incoming {
-		if prev, ok := fullByID[m.ID]; ok {
+		if prev, ok := richByID[m.ID]; ok {
 			m = preserveFullBody(prev, m)
 		}
 		out = append(out, m)
@@ -2144,7 +2192,7 @@ func replaceLatestFolderWindow(existing []Message, folderID string, incoming []M
 	fullByID := make(map[string]Message)
 	kept := make([]Message, 0, len(existing))
 	for _, m := range existing {
-		if m.BodyFullLoaded {
+		if m.BodyFullLoaded || !m.SnoozedUntil.IsZero() || m.InReplyTo != "" || len(m.References) > 0 {
 			fullByID[m.ID] = m
 		}
 		if !slices.Contains(m.FolderIDs, folderID) {
@@ -2329,7 +2377,7 @@ func diffChangedMessageIndices(existing []Message, incoming []Message) []int {
 			changed = append(changed, i)
 			continue
 		}
-		// 若 OnBatch 刚落盘已将同一份 HTML 转为 BodyHTMLRef，原地剥离 BodyHTML 避免重复写入与内存滞留
+		// 若 OnBatch 刚落盘已将同一份 HTML / 纯文本转为外置 Ref，原地剥离避免重复写入与内存滞留
 		if inc.BodyHTML != "" && prev.BodyHTMLRef != "" &&
 			len(inc.BodyHTML) == prev.BodyHTMLBytes &&
 			inc.BodyFullLoaded == prev.BodyFullLoaded &&
@@ -2338,7 +2386,16 @@ func diffChangedMessageIndices(existing []Message, incoming []Message) []int {
 			inc.BodyHTMLRef = prev.BodyHTMLRef
 			inc.BodyHTMLBytes = prev.BodyHTMLBytes
 		}
+		if inc.BodyText != "" && prev.BodyTextRef != "" &&
+			len(inc.BodyText) == prev.BodyTextBytes &&
+			inc.BodyFullLoaded == prev.BodyFullLoaded &&
+			inc.BodyTruncated == prev.BodyTruncated {
+			inc.BodyText = ""
+			inc.BodyTextRef = prev.BodyTextRef
+			inc.BodyTextBytes = prev.BodyTextBytes
+		}
 		if inc.BodyHTML != "" ||
+			inc.BodyText != "" ||
 			inc.Unread != prev.Unread ||
 			inc.Starred != prev.Starred ||
 			inc.Archived != prev.Archived ||
@@ -2348,11 +2405,15 @@ func diffChangedMessageIndices(existing []Message, incoming []Message) []int {
 			inc.BodyFullLoaded != prev.BodyFullLoaded ||
 			inc.BodyHTMLRef != prev.BodyHTMLRef ||
 			inc.BodyHTMLBytes != prev.BodyHTMLBytes ||
+			inc.BodyTextRef != prev.BodyTextRef ||
+			inc.BodyTextBytes != prev.BodyTextBytes ||
 			inc.Subject != prev.Subject ||
 			inc.FromName != prev.FromName ||
 			inc.FromEmail != prev.FromEmail ||
 			inc.Snippet != prev.Snippet ||
-			inc.BodyText != prev.BodyText ||
+			inc.InReplyTo != prev.InReplyTo ||
+			!slices.Equal(inc.References, prev.References) ||
+			!inc.SnoozedUntil.Equal(prev.SnoozedUntil) ||
 			inc.HasAttach != prev.HasAttach ||
 			!inc.Date.Equal(prev.Date) ||
 			!slices.Equal(inc.FolderIDs, prev.FolderIDs) {
@@ -2789,33 +2850,145 @@ func (e *Engine) SetReadBatch(ctx context.Context, accountID string, remoteIDs [
 }
 
 func (e *Engine) SetStarred(ctx context.Context, accountID, remoteID string, starred bool) error {
+	return e.SetStarredBatch(ctx, accountID, []string{remoteID}, starred)
+}
+
+// SetStarredBatch 按账号批量设置或取消多封邮件的红旗状态（远端按源文件夹单次 SELECT + UID STORE，本地单事务落盘）。
+func (e *Engine) SetStarredBatch(ctx context.Context, accountID string, remoteIDs []string, starred bool) error {
+	if accountID == "" || len(remoteIDs) == 0 {
+		return nil
+	}
+	dedup := dedupNonEmptyStrings(remoteIDs)
+	if len(dedup) == 0 {
+		return nil
+	}
 	prov, _, err := e.providerFor(accountID)
 	if err != nil {
 		return err
 	}
-	if err := prov.SetStarred(ctx, remoteID, starred); err != nil {
-		return err
+	var (
+		doneIDs  []string
+		firstErr error
+	)
+	if batchProv, ok := prov.(starBatchProvider); ok {
+		doneIDs, firstErr = batchProv.SetStarredBatch(ctx, dedup, starred)
+	} else {
+		for _, rid := range dedup {
+			if err := prov.SetStarred(ctx, rid, starred); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			doneIDs = append(doneIDs, rid)
+		}
 	}
-	e.updateCachedMessage(accountID, remoteID, func(m *Message) bool {
-		m.Starred = starred
-		return true
-	})
-	return nil
+	if len(doneIDs) > 0 {
+		e.updateCachedMessagesBatch(accountID, doneIDs, func(m *Message) bool {
+			if m.Starred == starred {
+				return false
+			}
+			m.Starred = starred
+			return true
+		})
+	}
+	return firstErr
 }
 
 func (e *Engine) Archive(ctx context.Context, accountID, remoteID string) error {
+	return e.ArchiveBatch(ctx, accountID, []string{remoteID})
+}
+
+// ArchiveBatch 按账号批量归档多封邮件（远端按源文件夹单次 SELECT 批量移动/移出收件箱，本地单事务落盘）。
+func (e *Engine) ArchiveBatch(ctx context.Context, accountID string, remoteIDs []string) error {
+	if accountID == "" || len(remoteIDs) == 0 {
+		return nil
+	}
+	dedup := dedupNonEmptyStrings(remoteIDs)
+	if len(dedup) == 0 {
+		return nil
+	}
 	prov, _, err := e.providerFor(accountID)
 	if err != nil {
 		return err
 	}
-	if err := prov.Archive(ctx, remoteID); err != nil {
-		return err
+	var (
+		doneIDs  []string
+		firstErr error
+	)
+	if batchProv, ok := prov.(archiveBatchProvider); ok {
+		doneIDs, firstErr = batchProv.ArchiveBatch(ctx, dedup)
+	} else {
+		for _, rid := range dedup {
+			if err := prov.Archive(ctx, rid); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			doneIDs = append(doneIDs, rid)
+		}
 	}
-	e.updateCachedMessage(accountID, remoteID, func(m *Message) bool {
-		m.Archived = true
-		return true
-	})
-	return nil
+	if len(doneIDs) > 0 {
+		e.updateCachedMessagesBatch(accountID, doneIDs, func(m *Message) bool {
+			if m.Archived {
+				return false
+			}
+			m.Archived = true
+			return true
+		})
+	}
+	return firstErr
+}
+
+func dedupNonEmptyStrings(items []string) []string {
+	out := make([]string, 0, len(items))
+	seen := make(map[string]bool, len(items))
+	for _, s := range items {
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}
+
+func (e *Engine) updateCachedMessagesBatch(accountID string, remoteIDs []string, mutate func(*Message) bool) {
+	if accountID == "" || len(remoteIDs) == 0 {
+		return
+	}
+	targetSet := make(map[string]bool, len(remoteIDs))
+	for _, rid := range remoteIDs {
+		if rid != "" {
+			targetSet[rid] = true
+		}
+	}
+	if len(targetSet) == 0 {
+		return
+	}
+
+	var updated []Message
+	e.mu.Lock()
+	list := e.messages[accountID]
+	if len(list) > 0 {
+		next := make([]Message, len(list))
+		copy(next, list)
+		for i := range next {
+			if targetSet[next[i].RemoteID] && mutate(&next[i]) {
+				updated = append(updated, next[i])
+			}
+		}
+		if len(updated) > 0 {
+			e.messages[accountID] = next
+			e.bumpDataVersion()
+		}
+	}
+	e.mu.Unlock()
+
+	if len(updated) > 0 && e.db != nil {
+		_ = e.db.UpdateMessagesFlagsBatch(updated)
+	}
 }
 
 func (e *Engine) Unarchive(ctx context.Context, accountID, remoteID string) error {
@@ -3515,14 +3688,18 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (*Message, error) {
 				msg.FolderIDs = []string{sentID}
 			}
 		}
+		slim := *msg
 		if e.db != nil {
-			if err := e.db.UpsertMessages([]Message{*msg}); err != nil {
+			batch := []Message{slim}
+			if err := e.db.UpsertMessages(batch); err != nil {
 				log.Printf("[mail] 持久化已发送邮件到本地缓存失败 (account=%s, id=%s): %v", req.AccountID, msg.ID, err)
+			} else {
+				slim = batch[0]
 			}
 		}
 		e.recordContactsFromMessages([]Message{*msg}, true)
 		e.mu.Lock()
-		e.messages[req.AccountID] = mergeMessages(e.messages[req.AccountID], []Message{*msg})
+		e.messages[req.AccountID] = mergeMessages(e.messages[req.AccountID], []Message{slim})
 		e.mu.Unlock()
 	} else if len(req.To) > 0 || len(req.Cc) > 0 {
 		e.recordContactsFromMessages([]Message{{
@@ -3550,13 +3727,16 @@ func (e *Engine) SaveDraft(ctx context.Context, req SendRequest) (*Message, erro
 				msg.FolderIDs = []string{draftID}
 			}
 		}
+		slim := *msg
 		if e.db != nil {
-			if err := e.db.UpsertMessages([]Message{*msg}); err != nil {
+			batch := []Message{slim}
+			if err := e.db.UpsertMessages(batch); err != nil {
 				return nil, fmt.Errorf("持久化草稿到本地数据库失败: %w", err)
 			}
+			slim = batch[0]
 		}
 		e.mu.Lock()
-		e.messages[req.AccountID] = mergeMessages(e.messages[req.AccountID], []Message{*msg})
+		e.messages[req.AccountID] = mergeMessages(e.messages[req.AccountID], []Message{slim})
 		e.mu.Unlock()
 	}
 	return msg, nil
@@ -3628,8 +3808,19 @@ func (e *Engine) EnsureFullMessage(ctx context.Context, accountID, messageID str
 		updatedMsg.AvatarText = AvatarInitials(updatedMsg.FromName, updatedMsg.FromEmail)
 		updatedMsg.AvatarColorHex = AvatarColorFor(updatedMsg.FromEmail)
 	}
+	if updatedMsg.MessageID == "" && parsed.MessageID != "" {
+		updatedMsg.MessageID = parsed.MessageID
+	}
+	if updatedMsg.InReplyTo == "" && parsed.InReplyTo != "" {
+		updatedMsg.InReplyTo = parsed.InReplyTo
+	}
+	if len(updatedMsg.References) == 0 && len(parsed.References) > 0 {
+		updatedMsg.References = parsed.References
+	}
 	if parsed.Text != "" {
 		updatedMsg.BodyText = parsed.Text
+		updatedMsg.BodyTextRef = ""
+		updatedMsg.BodyTextBytes = len(parsed.Text)
 	}
 	if parsed.HTML != "" {
 		updatedMsg.BodyHTML = parsed.HTML
@@ -3674,9 +3865,14 @@ func (e *Engine) EnsureFullMessage(ctx context.Context, accountID, messageID str
 				cur := e.messages[accountID][i]
 				cur.FromName = updatedMsg.FromName
 				cur.FromEmail = updatedMsg.FromEmail
+				cur.MessageID = updatedMsg.MessageID
+				cur.InReplyTo = updatedMsg.InReplyTo
+				cur.References = updatedMsg.References
 				cur.AvatarText = updatedMsg.AvatarText
 				cur.AvatarColorHex = updatedMsg.AvatarColorHex
 				cur.BodyText = updatedMsg.BodyText
+				cur.BodyTextRef = updatedMsg.BodyTextRef
+				cur.BodyTextBytes = updatedMsg.BodyTextBytes
 				cur.BodyHTML = updatedMsg.BodyHTML
 				cur.BodyHTMLRef = updatedMsg.BodyHTMLRef
 				cur.BodyHTMLBytes = updatedMsg.BodyHTMLBytes
@@ -3702,6 +3898,141 @@ func (e *Engine) DownloadAttachment(ctx context.Context, accountID, remoteID, at
 		return nil, err
 	}
 	return prov.DownloadAttachment(ctx, remoteID, attachmentID)
+}
+
+// SetMessagesSnooze 更新指定邮件的「稍后提醒」到期时间并持久化写入本地 SQLite（until 为零值表示取消提醒）。
+func (e *Engine) SetMessagesSnooze(ids []string, until time.Time) error {
+	if e == nil || len(ids) == 0 {
+		return nil
+	}
+	idSet := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id != "" {
+			idSet[id] = true
+		}
+	}
+	if len(idSet) == 0 {
+		return nil
+	}
+
+	var touchedIDs []string
+	e.mu.Lock()
+	for acctID, list := range e.messages {
+		changed := false
+		next := make([]Message, len(list))
+		copy(next, list)
+		for i := range next {
+			if idSet[next[i].ID] {
+				if !next[i].SnoozedUntil.Equal(until) {
+					next[i].SnoozedUntil = until
+					changed = true
+				}
+				touchedIDs = append(touchedIDs, next[i].ID)
+			}
+		}
+		if changed {
+			e.messages[acctID] = next
+		}
+	}
+	if len(touchedIDs) > 0 {
+		e.bumpDataVersion()
+	}
+	e.mu.Unlock()
+
+	if e.db != nil && len(touchedIDs) > 0 {
+		return e.db.UpdateMessagesSnooze(touchedIDs, until, false)
+	}
+	return nil
+}
+
+// WakeSnoozedMessages 将已到期的稍后提醒邮件清除定时、标记为未读（便于收件箱醒目回浮）并持久化落盘。
+func (e *Engine) WakeSnoozedMessages(ids []string) []Message {
+	if e == nil || len(ids) == 0 {
+		return nil
+	}
+	idSet := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id != "" {
+			idSet[id] = true
+		}
+	}
+	if len(idSet) == 0 {
+		return nil
+	}
+
+	var (
+		woken      []Message
+		touchedIDs []string
+	)
+	e.mu.Lock()
+	for acctID, list := range e.messages {
+		changed := false
+		next := make([]Message, len(list))
+		copy(next, list)
+		for i := range next {
+			if !idSet[next[i].ID] {
+				continue
+			}
+			if !next[i].SnoozedUntil.IsZero() || !next[i].Unread {
+				next[i].SnoozedUntil = time.Time{}
+				next[i].Unread = true
+				changed = true
+			}
+			touchedIDs = append(touchedIDs, next[i].ID)
+			woken = append(woken, next[i])
+		}
+		if changed {
+			e.messages[acctID] = next
+		}
+	}
+	if len(touchedIDs) > 0 {
+		e.bumpDataVersion()
+	}
+	e.mu.Unlock()
+
+	if e.db != nil && len(touchedIDs) > 0 {
+		_ = e.db.UpdateMessagesSnooze(touchedIDs, time.Time{}, true)
+	}
+	return woken
+}
+
+// DeleteDraftMessage 在草稿编辑发送完成或被新版草稿替换后彻底移除旧草稿：
+// 本地草稿（伪 UID "draft-*"）直接清理本地缓存，远端 IMAP 真实草稿同步从服务器永久删除。
+func (e *Engine) DeleteDraftMessage(ctx context.Context, draft Message) error {
+	if e == nil || draft.ID == "" {
+		return nil
+	}
+	_, uid, splitErr := splitRemoteID(draft.RemoteID)
+	isLocalOnlyDraft := splitErr != nil || uid == 0 || strings.Contains(draft.RemoteID, "\x00draft-") || draft.Provider == ProviderDemo
+	if isLocalOnlyDraft {
+		e.removeCachedMessagesByID(draft.AccountID, []string{draft.ID})
+		if e.db != nil {
+			return e.db.DeleteMessageByID(draft.ID)
+		}
+		return nil
+	}
+	return e.PermanentDeleteMessage(ctx, draft)
+}
+
+// SetProviderForTest 仅供跨包集成测试注入模拟 Provider，避免真实外网连接。
+func (e *Engine) SetProviderForTest(acct AccountConfig, prov Provider) {
+	if e == nil || acct.ID == "" || prov == nil {
+		return
+	}
+	e.mu.Lock()
+	found := false
+	for i := range e.accounts {
+		if e.accounts[i].ID == acct.ID {
+			e.accounts[i] = acct
+			found = true
+			break
+		}
+	}
+	if !found {
+		e.accounts = append(e.accounts, acct)
+	}
+	e.providers[acct.ID] = prov
+	e.mu.Unlock()
 }
 
 // MarkSpam 将指定邮件标为垃圾邮件并同步更新本地缓存（移入垃圾邮件目录并标记已读）。

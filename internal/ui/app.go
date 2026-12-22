@@ -928,6 +928,69 @@ func Run(opts RunOptions) error {
 			return win != nil && !win.IsDestroyed() && win.IsVisible() && !win.IsMinimized() && win.IsFocused()
 		}
 
+		// 绑定「稍后提醒」到期唤醒通知（按前后台分流应用内悬浮卡与系统桌面通知，点击直接跳转打开邮件）
+		model.onSnoozeWakeNotify = func(ev mail.NewMailEvent) {
+			if len(ev.Messages) == 0 {
+				return
+			}
+			snap := model.BackgroundSnapshot()
+			sysSupported := snap.NotifySysSupported || mygo.NotificationsSupported()
+			showInApp, sendSystem := resolveNewMailNotifyChannels(
+				snap.NotifyEnabled, snap.NotifySystem, sysSupported, snap.NotifyInAppPopup, isMainWindowActive(),
+			)
+			if !showInApp && !sendSystem {
+				return
+			}
+			if showInApp {
+				popupEv := ev
+				if !snap.NotifyPreview {
+					msgsCopy := make([]mail.Message, len(ev.Messages))
+					copy(msgsCopy, ev.Messages)
+					for i := range msgsCopy {
+						msgsCopy[i].Snippet = "已隐藏正文预览"
+					}
+					popupEv.Messages = msgsCopy
+				}
+				model.showMailPopupWithKind(popupEv, true)
+			}
+			if sendSystem {
+				first := ev.Messages[0]
+				sender := strings.TrimSpace(first.FromName)
+				if sender == "" {
+					sender = strings.TrimSpace(first.FromEmail)
+				}
+				if sender == "" {
+					sender = "邮件提醒"
+				}
+				title := "稍后提醒 · " + sender
+				sub := strings.TrimSpace(first.Subject)
+				if sub == "" {
+					sub = "（无主题）"
+				}
+				body := first.Snippet
+				if !snap.NotifyPreview {
+					body = "您设置的稍后提醒邮件已到期"
+				}
+				n := mygo.NewNotification(mygo.NotificationOptions{
+					ID:       mailNotifyIDPrefix + first.ID,
+					Title:    title,
+					Subtitle: sub,
+					Body:     body,
+					Silent:   !snap.NotifySound,
+					Group:    "plume-snooze-mail",
+				})
+				n.OnClick(func() { n.Close() })
+				go func(msgID string) {
+					ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+					defer cancel()
+					if err := n.ShowContext(ctx); err != nil {
+						log.Printf("[notify] 发送稍后提醒系统通知失败 (id=%s): %v", msgID, err)
+					}
+				}(first.ID)
+			}
+		}
+		model.rescheduleSnoozeTimer()
+
 		// 演示模式（--demo）严禁接入真实邮箱的实时推送、新邮件通知与后台自动同步，彻底杜绝真实邮件泄漏到演示界面。
 		if !opts.ForceDemo {
 			// 绑定新邮件到达回调（由 IMAP IDLE 实时推送、后台定时同步与手动刷新统一去重触发）：

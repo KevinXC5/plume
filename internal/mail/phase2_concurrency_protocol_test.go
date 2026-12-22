@@ -179,8 +179,12 @@ func TestUIDValidityChangeDoesNotReuseOldBody(t *testing.T) {
 	if len(msgs) != 1 {
 		t.Fatalf("期望 1 封邮件，实际 %d", len(msgs))
 	}
-	if strings.Contains(msgs[0].BodyText, "旧邮箱代际") || msgs[0].BodyText != "全新邮箱代际的正文内容" {
-		t.Fatalf("UIDVALIDITY 变更后绝不能复用旧正文，实际 BodyText=%q", msgs[0].BodyText)
+	if msgs[0].BodyText != "" {
+		t.Fatalf("落盘后内存 BodyText 应清空按需懒加载，实际=%q", msgs[0].BodyText)
+	}
+	loadedBody := eng.LoadMessageText(msgs[0])
+	if strings.Contains(loadedBody, "旧邮箱代际") || loadedBody != "全新邮箱代际的正文内容" {
+		t.Fatalf("UIDVALIDITY 变更后绝不能复用旧正文，实际 LoadMessageText=%q", loadedBody)
 	}
 }
 

@@ -15,6 +15,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -44,9 +46,10 @@ func init() {
 	charset.RegisterEncoding("windows-1252", charmap.Windows1252)
 }
 
-var mimeWordDecoder = &mime.WordDecoder{
-	CharsetReader: charset.Reader,
-}
+var (
+	mimeWordDecoder  = &mime.WordDecoder{CharsetReader: charset.Reader}
+	rfcAddressParser = &mail.AddressParser{WordDecoder: mimeWordDecoder}
+)
 
 // DecodeHeader 解码 RFC 2047 邮件头（支持 UTF-8 / GBK / GB18030 / Big5 等编码，
 // 并自动兼容直接写入原始 GBK/GB18030 字节的非规范企业系统邮件头）。
@@ -74,6 +77,21 @@ func DecodeHeader(raw string) string {
 
 // ParseAddress 解析 "姓名 <email@example.com>" 为展示名与纯邮箱地址。
 func ParseAddress(raw string) (name, email string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed != "" && utf8.ValidString(trimmed) {
+		if addr, err := rfcAddressParser.Parse(trimmed); err == nil {
+			name = strings.TrimSpace(DecodeHeader(addr.Name))
+			email = strings.TrimSpace(addr.Address)
+			if name == "" {
+				if at := strings.IndexByte(email, '@'); at > 0 {
+					name = email[:at]
+				} else {
+					name = email
+				}
+			}
+			return name, email
+		}
+	}
 	decoded := DecodeHeader(raw)
 	if addr, err := mail.ParseAddress(decoded); err == nil {
 		name = strings.TrimSpace(DecodeHeader(addr.Name))
@@ -137,6 +155,19 @@ func ParseAddressList(raw string) []string {
 	if raw == "" {
 		return nil
 	}
+	if utf8.ValidString(raw) {
+		if list, err := rfcAddressParser.ParseList(raw); err == nil {
+			out := make([]string, 0, len(list))
+			for _, a := range list {
+				if a.Name != "" {
+					out = append(out, fmt.Sprintf("%s <%s>", DecodeHeader(a.Name), a.Address))
+				} else {
+					out = append(out, a.Address)
+				}
+			}
+			return out
+		}
+	}
 	if list, err := mail.ParseAddressList(DecodeHeader(raw)); err == nil {
 		out := make([]string, 0, len(list))
 		for _, a := range list {
@@ -158,7 +189,7 @@ func ParseAddressList(raw string) []string {
 	return out
 }
 
-// ParsedBody 保存解析完整 MIME 邮件后的正文、内联图片、附件元数据及原始邮件头中的发件人兜底信息。
+// ParsedBody 保存解析完整 MIME 邮件后的正文、内联图片、附件元数据、引用关系及原始邮件头中的发件人兜底信息。
 type ParsedBody struct {
 	Text        string
 	HTML        string
@@ -166,12 +197,85 @@ type ParsedBody struct {
 	InlineData  map[string]string // cid -> data:mime;base64,...
 	FromName    string
 	FromEmail   string
+	MessageID   string
+	InReplyTo   string
+	References  []string
+}
+
+// NormalizeMessageIDToken 剥离 RFC 5322 Message-ID 外层尖括号与空白并统一小写，用于跨端稳定比对引用链。
+func NormalizeMessageIDToken(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if lt := strings.IndexByte(s, '<'); lt >= 0 {
+		if gt := strings.IndexByte(s[lt+1:], '>'); gt >= 0 {
+			s = s[lt+1 : lt+1+gt]
+		}
+	}
+	s = strings.Trim(strings.TrimSpace(s), "<>\"' \t\r\n")
+	if s == "" || strings.ContainsAny(s, " \t\r\n") {
+		return ""
+	}
+	return strings.ToLower(s)
+}
+
+// ExtractMessageIDTokens 从 In-Reply-To 或 References 邮件头提取去重保序的规范化 Message-ID 列表。
+func ExtractMessageIDTokens(raw string) []string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	var (
+		out  []string
+		seen map[string]struct{}
+	)
+	add := func(cand string) {
+		tok := NormalizeMessageIDToken(cand)
+		if tok == "" {
+			return
+		}
+		if seen == nil {
+			seen = make(map[string]struct{}, 4)
+		}
+		if _, ok := seen[tok]; ok {
+			return
+		}
+		seen[tok] = struct{}{}
+		out = append(out, tok)
+	}
+
+	// 优先提取所有标准 <...> 包裹的 Message-ID
+	foundBracket := false
+	rest := s
+	for {
+		lt := strings.IndexByte(rest, '<')
+		if lt < 0 {
+			break
+		}
+		after := rest[lt+1:]
+		gt := strings.IndexByte(after, '>')
+		if gt < 0 {
+			break
+		}
+		foundBracket = true
+		add(after[:gt])
+		rest = after[gt+1:]
+	}
+	if foundBracket {
+		return out
+	}
+	for _, f := range strings.Fields(s) {
+		add(f)
+	}
+	return out
 }
 
 // mimePartCandidate 暂存遍历 MIME 树时遇到的候选附件/内嵌资源，
 // 待整棵树遍历完拿到完整 HTML 后，再统一准确区分“正文内嵌图片”与“普通附件”。
 type mimePartCandidate struct {
 	partIdx         int
+	section         string
 	filename        string
 	contentType     string
 	disposition     string
@@ -179,6 +283,23 @@ type mimePartCandidate struct {
 	contentLocation string
 	inRelated       bool
 	data            []byte
+}
+
+func formatIMAPPartPath(path []int) string {
+	if len(path) == 0 {
+		return ""
+	}
+	if len(path) == 1 {
+		return strconv.Itoa(path[0])
+	}
+	var b strings.Builder
+	for i, n := range path {
+		if i > 0 {
+			b.WriteByte('.')
+		}
+		b.WriteString(strconv.Itoa(n))
+	}
+	return b.String()
 }
 
 // ParseMIMEBody 解析任意 RFC 2822 / MIME 字节流，提取纯文本、HTML 正文、内联图片与附件元数据。
@@ -193,8 +314,18 @@ func ParseMIMEBody(raw []byte) ParsedBody {
 		return res
 	}
 	res.FromName, res.FromEmail = extractFromFromHeader(entity.Header)
+	if mids := ExtractMessageIDTokens(entity.Header.Get("Message-ID")); len(mids) > 0 {
+		res.MessageID = mids[0]
+	}
+	if irts := ExtractMessageIDTokens(entity.Header.Get("In-Reply-To")); len(irts) > 0 {
+		res.InReplyTo = irts[0]
+	}
+	res.References = ExtractMessageIDTokens(entity.Header.Get("References"))
+	if res.InReplyTo != "" && !slices.Contains(res.References, res.InReplyTo) {
+		res.References = append(res.References, res.InReplyTo)
+	}
 	var candidates []mimePartCandidate
-	walkMIMEEntity(entity, &res, &candidates, 0, false)
+	walkMIMEEntity(entity, &res, &candidates, 0, nil, false)
 
 	// 统一处理图片内嵌与普通附件：
 	// 1. 凡是被 HTML 通过 cid: 或 Content-Location 引用的图片（无论 Content-Disposition 是 inline、空还是 Foxmail/企业邮常见的 attachment），
@@ -248,6 +379,7 @@ func ParseMIMEBody(raw []byte) ParsedBody {
 		// 保留为普通附件（清空已确认未被 HTML 引用的 ContentID，避免触发旧缓存自愈重拉循环）
 		att := Attachment{
 			ID:          fmt.Sprintf("part-%d", c.partIdx),
+			Section:     c.section,
 			Filename:    c.filename,
 			ContentType: c.contentType,
 			Size:        int64(len(c.data)),
@@ -286,7 +418,7 @@ func ParseMIMEBody(raw []byte) ParsedBody {
 	return res
 }
 
-func walkMIMEEntity(e *message.Entity, out *ParsedBody, candidates *[]mimePartCandidate, partIdx int, inRelated bool) {
+func walkMIMEEntity(e *message.Entity, out *ParsedBody, candidates *[]mimePartCandidate, partIdx int, partPath []int, inRelated bool) {
 	ct, params, _ := e.Header.ContentType()
 	ct = strings.ToLower(strings.TrimSpace(ct))
 
@@ -303,7 +435,8 @@ func walkMIMEEntity(e *message.Entity, out *ParsedBody, candidates *[]mimePartCa
 			}
 			if p != nil {
 				idx++
-				walkMIMEEntity(p, out, candidates, partIdx*100+idx, childRelated)
+				childPath := append(slices.Clone(partPath), idx)
+				walkMIMEEntity(p, out, candidates, partIdx*100+idx, childPath, childRelated)
 			}
 		}
 		return
@@ -329,8 +462,13 @@ func walkMIMEEntity(e *message.Entity, out *ParsedBody, candidates *[]mimePartCa
 		strings.HasPrefix(ct, "image/") ||
 		(cid != "" && ct != "text/plain" && ct != "text/html")
 	if isAttachmentOrResource {
+		secPath := partPath
+		if len(secPath) == 0 {
+			secPath = []int{1}
+		}
 		*candidates = append(*candidates, mimePartCandidate{
 			partIdx:         partIdx,
+			section:         formatIMAPPartPath(secPath),
 			filename:        filename,
 			contentType:     ct,
 			disposition:     disp,
@@ -1708,6 +1846,121 @@ func hasHeaderControlChar(s string) bool {
 	return strings.ContainsAny(s, "\r\n\x00")
 }
 
+// GenerateRFC2822MessageID 基于发件人域名、UTC 时间戳与 96-bit 密码学随机数生成符合 RFC 5322 的全局唯一 Message-ID。
+func GenerateRFC2822MessageID(fromEmail string) string {
+	domain := extractSafeMessageIDDomain(fromEmail)
+	var rnd [12]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return fmt.Sprintf("<%d.plume@%s>", time.Now().UTC().UnixNano(), domain)
+	}
+	return fmt.Sprintf("<%d.%s@%s>", time.Now().UTC().Unix(), hex.EncodeToString(rnd[:]), domain)
+}
+
+func normalizeRFC2822MessageID(raw, fromEmail string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || hasHeaderControlChar(s) {
+		return GenerateRFC2822MessageID(fromEmail)
+	}
+	s = strings.Trim(s, "<> \t")
+	if s == "" {
+		return GenerateRFC2822MessageID(fromEmail)
+	}
+	if !strings.Contains(s, "@") {
+		s = s + "@" + extractSafeMessageIDDomain(fromEmail)
+	}
+	return "<" + s + ">"
+}
+
+func extractSafeMessageIDDomain(fromEmail string) string {
+	s := strings.TrimSpace(fromEmail)
+	if _, em := ParseAddress(s); em != "" {
+		s = em
+	}
+	at := strings.LastIndexByte(s, '@')
+	if at < 0 || at+1 >= len(s) {
+		return "plume.local"
+	}
+	dom := strings.Trim(strings.TrimSpace(s[at+1:]), "<>[] ")
+	if dom == "" || strings.HasPrefix(dom, ".") || strings.HasSuffix(dom, ".") || strings.Contains(dom, "..") {
+		return "plume.local"
+	}
+	for i := 0; i < len(dom); i++ {
+		c := dom[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.') {
+			return "plume.local"
+		}
+	}
+	return dom
+}
+
+// formatRFC2822AddressItem 将单个邮件地址（如 "张三 <a@b.com>" 或 "a@b.com"）格式化为标准 RFC 5322 + RFC 2047 编码头字段。
+func formatRFC2822AddressItem(raw, fieldLabel string) (string, error) {
+	if hasHeaderControlChar(raw) {
+		return "", fmt.Errorf("%s地址包含非法控制字符", fieldLabel)
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	decoded := DecodeHeader(trimmed)
+	// 若形如 "姓名(部门) <a@b.com>" 且姓名未加双引号，优先完整提取尖括号前姓名，防止 net/mail 将半角括号当成 RFC 5322 注释剥离。
+	if !strings.HasPrefix(decoded, `"`) {
+		if lt := strings.LastIndexByte(decoded, '<'); lt > 0 && strings.HasSuffix(decoded, ">") {
+			rawName := strings.TrimSpace(decoded[:lt])
+			cleanAddr := strings.TrimSpace(decoded[lt+1 : len(decoded)-1])
+			if strings.ContainsAny(rawName, "()") && strings.Contains(cleanAddr, "@") && !strings.ContainsAny(cleanAddr, " \t<>") {
+				cleanName := strings.Trim(rawName, `"' `)
+				if hasHeaderControlChar(cleanName) || hasHeaderControlChar(cleanAddr) {
+					return "", fmt.Errorf("%s地址包含非法控制字符", fieldLabel)
+				}
+				return (&mail.Address{Name: cleanName, Address: cleanAddr}).String(), nil
+			}
+		}
+	}
+	if parsed, err := mail.ParseAddress(decoded); err == nil && strings.TrimSpace(parsed.Address) != "" {
+		cleanAddr := strings.TrimSpace(parsed.Address)
+		cleanName := strings.TrimSpace(DecodeHeader(parsed.Name))
+		if hasHeaderControlChar(cleanName) || hasHeaderControlChar(cleanAddr) {
+			return "", fmt.Errorf("%s地址包含非法控制字符", fieldLabel)
+		}
+		if cleanName == "" {
+			return cleanAddr, nil
+		}
+		return (&mail.Address{Name: cleanName, Address: cleanAddr}).String(), nil
+	}
+	// 兜底提取尖括号前的显示名与邮箱地址
+	if lt := strings.LastIndexByte(decoded, '<'); lt >= 0 {
+		if gt := strings.IndexByte(decoded[lt:], '>'); gt > 1 {
+			cleanAddr := strings.TrimSpace(decoded[lt+1 : lt+gt])
+			cleanName := strings.Trim(strings.TrimSpace(decoded[:lt]), `"' `)
+			if hasHeaderControlChar(cleanName) || hasHeaderControlChar(cleanAddr) {
+				return "", fmt.Errorf("%s地址包含非法控制字符", fieldLabel)
+			}
+			if strings.Contains(cleanAddr, "@") && !strings.ContainsAny(cleanAddr, " \t<>") {
+				if cleanName == "" {
+					return cleanAddr, nil
+				}
+				return (&mail.Address{Name: cleanName, Address: cleanAddr}).String(), nil
+			}
+		}
+	}
+	return trimmed, nil
+}
+
+func formatRFC2822AddressList(addrs []string, fieldLabel string) (string, error) {
+	formatted := make([]string, 0, len(addrs))
+	for _, raw := range addrs {
+		item, err := formatRFC2822AddressItem(raw, fieldLabel)
+		if err != nil {
+			return "", err
+		}
+		if item != "" {
+			formatted = append(formatted, item)
+		}
+	}
+	return strings.Join(formatted, ", "), nil
+}
+
 // BuildRFC2822Message 构造符合标准 RFC 2822 的 UTF-8 邮件原始字节：
 // - 仅纯文本且无附件时走单段 text/plain；
 // - 含 BodyHTML 时自动封装 multipart/alternative（text/plain + text/html）；
@@ -1717,32 +1970,41 @@ func BuildRFC2822Message(fromName, fromEmail string, req SendRequest) ([]byte, e
 	if hasHeaderControlChar(fromName) || hasHeaderControlChar(fromEmail) {
 		return nil, fmt.Errorf("发件人头包含非法控制字符")
 	}
-	for _, addr := range req.To {
-		if hasHeaderControlChar(addr) {
-			return nil, fmt.Errorf("收件人地址包含非法换行符")
-		}
+	if hasHeaderControlChar(req.MessageID) {
+		return nil, fmt.Errorf("邮件 Message-ID 包含非法控制字符")
 	}
-	for _, addr := range req.Cc {
-		if hasHeaderControlChar(addr) {
-			return nil, fmt.Errorf("抄送地址包含非法换行符")
-		}
+	if hasHeaderControlChar(req.Subject) {
+		return nil, fmt.Errorf("邮件主题包含非法控制字符")
+	}
+	toHeader, err := formatRFC2822AddressList(req.To, "收件人")
+	if err != nil {
+		return nil, err
+	}
+	ccHeader, err := formatRFC2822AddressList(req.Cc, "抄送")
+	if err != nil {
+		return nil, err
 	}
 	if hasHeaderControlChar(req.InReplyTo) || hasHeaderControlChar(req.References) {
 		return nil, fmt.Errorf("引用邮件头包含非法控制字符")
 	}
 
 	var b bytes.Buffer
-	fromHeader := fromEmail
-	if strings.TrimSpace(fromName) != "" {
-		fromHeader = fmt.Sprintf("%s <%s>", mime.QEncoding.Encode("utf-8", fromName), fromEmail)
+	cleanFromEmail := strings.TrimSpace(fromEmail)
+	cleanFromName := strings.TrimSpace(fromName)
+	fromHeader := cleanFromEmail
+	if cleanFromName != "" {
+		fromHeader = (&mail.Address{Name: cleanFromName, Address: cleanFromEmail}).String()
 	}
+	msgID := normalizeRFC2822MessageID(req.MessageID, cleanFromEmail)
+
 	fmt.Fprintf(&b, "From: %s\r\n", fromHeader)
-	fmt.Fprintf(&b, "To: %s\r\n", strings.Join(req.To, ", "))
-	if len(req.Cc) > 0 {
-		fmt.Fprintf(&b, "Cc: %s\r\n", strings.Join(req.Cc, ", "))
+	fmt.Fprintf(&b, "To: %s\r\n", toHeader)
+	if ccHeader != "" {
+		fmt.Fprintf(&b, "Cc: %s\r\n", ccHeader)
 	}
 	fmt.Fprintf(&b, "Subject: %s\r\n", mime.QEncoding.Encode("utf-8", req.Subject))
 	fmt.Fprintf(&b, "Date: %s\r\n", time.Now().Format(time.RFC1123Z))
+	fmt.Fprintf(&b, "Message-ID: %s\r\n", msgID)
 	if strings.TrimSpace(req.InReplyTo) != "" {
 		fmt.Fprintf(&b, "In-Reply-To: %s\r\n", strings.TrimSpace(req.InReplyTo))
 	}

@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"mime/quotedprintable"
 	"net"
 	"net/smtp"
 	"path/filepath"
@@ -90,7 +92,7 @@ func closeIMAPClientSafe(c *imapclient.Client, conn deadlineCloser) {
 	}
 }
 
-const maxIMAPFetchLiteralBytes = 32 << 20 // 单次 IMAP literal 内存保护上限 32 MiB，防超大附件瞬时撑爆内存
+const maxIMAPFetchLiteralBytes = 36 << 20 // 单次 IMAP literal 内存保护上限 36 MiB（足够覆盖 25 MiB 原始附件 Base64 编码流，同时防超大附件撑爆内存）
 
 // readBoundedLiteral 安全读取 IMAP literal 字节流：最多保留 limit 字节，超出部分排空以保持连接协议帧完整。
 func readBoundedLiteral(r io.Reader, limit int64) ([]byte, error) {
@@ -830,12 +832,13 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 			Partial: &imap.SectionPartial{Offset: 0, Size: partialLimit},
 		}
 		fetchOpts := &imap.FetchOptions{
-			UID:          true,
-			Flags:        true,
-			Envelope:     true,
-			InternalDate: true,
-			RFC822Size:   true,
-			BodySection:  []*imap.FetchItemBodySection{bodySection},
+			UID:           true,
+			Flags:         true,
+			Envelope:      true,
+			InternalDate:  true,
+			RFC822Size:    true,
+			BodyStructure: &imap.FetchItemBodyStructure{Extended: true},
+			BodySection:   []*imap.FetchItemBodySection{bodySection},
 		}
 		folderRole := roleForIMAPMailbox(targetBox, folders)
 
@@ -1437,7 +1440,8 @@ func (p *IMAPProvider) convertIMAPMessage(buf *imapclient.FetchMessageBuffer, se
 	fromName, fromEmail := "", ""
 	subject := "（无主题）"
 	var toList, ccList []string
-	var msgID string
+	var msgID, inReplyTo string
+	var refs []string
 	dt := buf.InternalDate
 
 	var parsed ParsedBody
@@ -1462,11 +1466,35 @@ func (p *IMAPProvider) convertIMAPMessage(buf *imapclient.FetchMessageBuffer, se
 			ccList = append(ccList, a.Addr())
 		}
 		msgID = strings.TrimSpace(env.MessageID)
+		for _, r := range env.InReplyTo {
+			if tok := NormalizeMessageIDToken(r); tok != "" {
+				inReplyTo = tok
+				break
+			}
+		}
 		if !env.Date.IsZero() {
 			dt = env.Date
 		}
 	} else {
 		fromName, fromEmail = resolveIMAPFrom(nil, parsed)
+	}
+	if msgID == "" && parsed.MessageID != "" {
+		msgID = parsed.MessageID
+	}
+	if inReplyTo == "" && parsed.InReplyTo != "" {
+		inReplyTo = parsed.InReplyTo
+	}
+	if len(parsed.References) > 0 {
+		refs = append(refs, parsed.References...)
+	}
+	if inReplyTo != "" && !slices.Contains(refs, inReplyTo) {
+		refs = append(refs, inReplyTo)
+	}
+	threadID := msgID
+	if len(refs) > 0 {
+		threadID = refs[0]
+	} else if inReplyTo != "" {
+		threadID = inReplyTo
 	}
 	if dt.IsZero() {
 		dt = time.Now()
@@ -1476,6 +1504,9 @@ func (p *IMAPProvider) convertIMAPMessage(buf *imapclient.FetchMessageBuffer, se
 	}
 	bodyTruncated := int64(len(raw)) >= partialLimit || (buf.RFC822Size > 0 && int64(len(raw)) < buf.RFC822Size)
 	bodyFullLoaded := !bodyTruncated && len(raw) > 0
+	if buf.BodyStructure != nil {
+		parsed.Attachments = mergeAttachmentsWithBodyStructure(buf.BodyStructure, parsed.Attachments, parsed.HTML, parsed.InlineData, bodyTruncated)
+	}
 
 	unread := !slices.Contains(buf.Flags, imap.FlagSeen)
 	starred := slices.Contains(buf.Flags, imap.FlagFlagged) || role == RoleStarred
@@ -1484,8 +1515,10 @@ func (p *IMAPProvider) convertIMAPMessage(buf *imapclient.FetchMessageBuffer, se
 	msg := Message{
 		ID:              acct.ID + ":" + box + ":" + uidStr,
 		RemoteID:        box + "\x00" + uidStr,
-		ThreadID:        msgID,
+		ThreadID:        threadID,
 		MessageID:       msgID,
+		InReplyTo:       inReplyTo,
+		References:      refs,
 		AccountID:       acct.ID,
 		AccountLabel:    acct.Label,
 		AccountColorHex: acct.ColorHex,
@@ -1896,6 +1929,15 @@ func (p *IMAPProvider) SetRead(ctx context.Context, remoteID string, read bool) 
 // SetReadBatch 按文件夹聚合 UID，单次 SELECT 后按每批 100 封使用 UID STORE 批量标记已读/未读，
 // 返回本次已成功确认提交到远端的 remoteID 列表，大幅降低批量标已读的网络往返与丢单风险。
 func (p *IMAPProvider) SetReadBatch(ctx context.Context, remoteIDs []string, read bool) ([]string, error) {
+	return p.storeFlagBatch(ctx, remoteIDs, imap.FlagSeen, read)
+}
+
+// SetStarredBatch 按文件夹聚合 UID，单次 SELECT 后按每批 100 封使用 UID STORE 批量设置或取消红旗标记。
+func (p *IMAPProvider) SetStarredBatch(ctx context.Context, remoteIDs []string, starred bool) ([]string, error) {
+	return p.storeFlagBatch(ctx, remoteIDs, imap.FlagFlagged, starred)
+}
+
+func (p *IMAPProvider) storeFlagBatch(ctx context.Context, remoteIDs []string, flag imap.Flag, add bool) ([]string, error) {
 	if len(remoteIDs) == 0 {
 		return nil, nil
 	}
@@ -1904,7 +1946,7 @@ func (p *IMAPProvider) SetReadBatch(ctx context.Context, remoteIDs []string, rea
 		return nil, parseErr
 	}
 	op := imap.StoreFlagsDel
-	if read {
+	if add {
 		op = imap.StoreFlagsAdd
 	}
 	doneSet := make(map[string]bool, len(remoteIDs))
@@ -1950,7 +1992,7 @@ func (p *IMAPProvider) SetReadBatch(ctx context.Context, remoteIDs []string, rea
 				if err := c.Store(uidSet, &imap.StoreFlags{
 					Op:     op,
 					Silent: true,
-					Flags:  []imap.Flag{imap.FlagSeen},
+					Flags:  []imap.Flag{flag},
 				}, nil).Close(); err != nil {
 					if isRetryableIMAPErr(err) {
 						return err
@@ -1978,6 +2020,99 @@ func (p *IMAPProvider) SetReadBatch(ctx context.Context, remoteIDs []string, rea
 
 func (p *IMAPProvider) SetStarred(ctx context.Context, remoteID string, starred bool) error {
 	return p.storeFlag(ctx, remoteID, imap.FlagFlagged, starred)
+}
+
+// ArchiveBatch 按源文件夹聚合 UID 批量归档多封邮件（每源目录仅 1 次 SELECT，按 100 封分块提交）。
+func (p *IMAPProvider) ArchiveBatch(ctx context.Context, remoteIDs []string) ([]string, error) {
+	if len(remoteIDs) == 0 {
+		return nil, nil
+	}
+	boxOrder, byBox, parseErr := groupRemoteIDsByBox(remoteIDs)
+	if len(boxOrder) == 0 {
+		return nil, parseErr
+	}
+	doneSet := make(map[string]bool, len(remoteIDs))
+	succeeded := make([]string, 0, len(remoteIDs))
+	firstErr := parseErr
+	err := p.withPriorityClientConn(ctx, func(c *imapclient.Client, conn deadlineCloser) error {
+		acct := p.accountConfig()
+		var archiveBox string
+		if acct.Provider != ProviderGmail {
+			applyConnDeadline(ctx, conn, 15*time.Second)
+			archiveBox, _, _ = p.resolveRoleBoxLocked(c, RoleArchive)
+		}
+		for _, box := range boxOrder {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			items := byBox[box]
+			pending := make([]imapBoxUIDItem, 0, len(items))
+			for _, it := range items {
+				if !doneSet[it.remoteID] {
+					pending = append(pending, it)
+				}
+			}
+			if len(pending) == 0 {
+				continue
+			}
+			applyConnDeadline(ctx, conn, 20*time.Second)
+			if _, err := c.Select(box, nil).Wait(); err != nil {
+				if isRetryableIMAPErr(err) {
+					return err
+				}
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			for start := 0; start < len(pending); start += imapBatchOpChunkSize {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				end := min(start+imapBatchOpChunkSize, len(pending))
+				chunk := pending[start:end]
+				var uidSet imap.UIDSet
+				for _, it := range chunk {
+					uidSet.AddNum(it.uid)
+				}
+				applyConnDeadline(ctx, conn, 25*time.Second)
+				var opErr error
+				if acct.Provider == ProviderGmail {
+					if strings.EqualFold(box, "INBOX") || roleForIMAPName(box) != RoleArchive {
+						opErr = p.markAndExpungeUIDLocked(c, uidSet)
+					}
+				} else if archiveBox != "" && !strings.EqualFold(archiveBox, box) {
+					opErr = p.moveUIDLocked(c, uidSet, archiveBox)
+				} else {
+					opErr = c.Store(uidSet, &imap.StoreFlags{
+						Op:     imap.StoreFlagsAdd,
+						Silent: true,
+						Flags:  []imap.Flag{imap.FlagSeen},
+					}, nil).Close()
+				}
+				if opErr != nil {
+					if isRetryableIMAPErr(opErr) {
+						return opErr
+					}
+					if firstErr == nil {
+						firstErr = opErr
+					}
+					continue
+				}
+				for _, it := range chunk {
+					if !doneSet[it.remoteID] {
+						doneSet[it.remoteID] = true
+						succeeded = append(succeeded, it.remoteID)
+					}
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return succeeded, err
+	}
+	return succeeded, firstErr
 }
 
 func (p *IMAPProvider) Archive(ctx context.Context, remoteID string) error {
@@ -2949,6 +3084,11 @@ func (p *IMAPProvider) testSMTP(ctx context.Context) error {
 
 func (p *IMAPProvider) Send(ctx context.Context, req SendRequest) (*Message, error) {
 	acct := p.accountConfig()
+	if strings.TrimSpace(req.MessageID) == "" {
+		req.MessageID = GenerateRFC2822MessageID(acct.Email)
+	} else {
+		req.MessageID = normalizeRFC2822MessageID(req.MessageID, acct.Email)
+	}
 	rawMsg, err := BuildRFC2822Message(acct.DisplayName, acct.Email, req)
 	if err != nil {
 		return nil, err
@@ -2995,9 +3135,28 @@ func (p *IMAPProvider) Send(ctx context.Context, req SendRequest) (*Message, err
 	}
 
 	remoteID := fmt.Sprintf("Sent\x00smtp-%d", time.Now().UnixNano())
+	inReplyTo := NormalizeMessageIDToken(req.InReplyTo)
+	refs := ExtractMessageIDTokens(req.References)
+	if inReplyTo != "" && !slices.Contains(refs, inReplyTo) {
+		refs = append(refs, inReplyTo)
+	}
+	threadID := strings.TrimSpace(req.ThreadID)
+	if threadID == "" && len(refs) > 0 {
+		threadID = refs[0]
+	}
+	if threadID == "" {
+		threadID = strings.TrimSpace(req.InReplyTo)
+	}
+	if threadID == "" {
+		threadID = req.MessageID
+	}
 	msg := &Message{
 		ID:              acct.ID + ":" + remoteID,
 		RemoteID:        remoteID,
+		ThreadID:        threadID,
+		MessageID:       req.MessageID,
+		InReplyTo:       inReplyTo,
+		References:      refs,
 		AccountID:       acct.ID,
 		AccountLabel:    acct.Label,
 		AccountColorHex: acct.ColorHex,
@@ -3031,14 +3190,23 @@ func (p *IMAPProvider) SaveDraft(_ context.Context, req SendRequest) (*Message, 
 		}
 		atts = append(atts, Attachment{
 			ID:          fmt.Sprintf("draft-att-%d", i+1),
+			LocalPath:   strings.TrimSpace(a.Path),
 			Filename:    fname,
 			ContentType: a.MIMEType,
 			Size:        a.Size,
 		})
 	}
+	inReplyTo := NormalizeMessageIDToken(req.InReplyTo)
+	refs := ExtractMessageIDTokens(req.References)
+	if inReplyTo != "" && !slices.Contains(refs, inReplyTo) {
+		refs = append(refs, inReplyTo)
+	}
 	msg := &Message{
 		ID:              acct.ID + ":" + remoteID,
 		RemoteID:        remoteID,
+		ThreadID:        strings.TrimSpace(req.ThreadID),
+		InReplyTo:       inReplyTo,
+		References:      refs,
 		AccountID:       acct.ID,
 		AccountLabel:    acct.Label,
 		AccountColorHex: acct.ColorHex,
@@ -3047,7 +3215,7 @@ func (p *IMAPProvider) SaveDraft(_ context.Context, req SendRequest) (*Message, 
 		FromEmail:       acct.Email,
 		To:              req.To,
 		Cc:              req.Cc,
-		Subject:         "[草稿] " + req.Subject,
+		Subject:         strings.TrimSpace(req.Subject),
 		Snippet:         BuildSnippet("", req.BodyText, req.BodyHTML),
 		BodyText:        req.BodyText,
 		BodyHTML:        req.BodyHTML,
@@ -3076,7 +3244,10 @@ func (p *IMAPProvider) FetchMessageBody(ctx context.Context, remoteID string) (P
 		var uidSet imap.UIDSet
 		uidSet.AddNum(uid)
 		sec := &imap.FetchItemBodySection{Peek: true}
-		items, err := collectFetchSafe(ctx, c.Fetch(uidSet, &imap.FetchOptions{BodySection: []*imap.FetchItemBodySection{sec}}))
+		items, err := collectFetchSafe(ctx, c.Fetch(uidSet, &imap.FetchOptions{
+			BodyStructure: &imap.FetchItemBodyStructure{Extended: true},
+			BodySection:   []*imap.FetchItemBodySection{sec},
+		}))
 		if err != nil {
 			return fmt.Errorf("拉取完整邮件正文失败: %w", err)
 		}
@@ -3088,6 +3259,9 @@ func (p *IMAPProvider) FetchMessageBody(ctx context.Context, remoteID string) (P
 			return errors.New("邮件正文为空")
 		}
 		parsed = ParseMIMEBody(raw)
+		if items[0].BodyStructure != nil {
+			parsed.Attachments = mergeAttachmentsWithBodyStructure(items[0].BodyStructure, parsed.Attachments, parsed.HTML, parsed.InlineData, false)
+		}
 		return nil
 	})
 	return parsed, err
@@ -3099,13 +3273,54 @@ func (p *IMAPProvider) DownloadAttachment(ctx context.Context, remoteID, attachm
 		return nil, err
 	}
 	var out []byte
-	err = p.withPooledClient(ctx, func(c *imapclient.Client) error {
+	err = p.withPooledClientConn(ctx, func(c *imapclient.Client, conn deadlineCloser) error {
+		applyConnDeadline(ctx, conn, 20*time.Second)
 		if _, err := c.Select(box, &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
 			return err
 		}
 		var uidSet imap.UIDSet
 		uidSet.AddNum(uid)
+
+		// 优先通过极轻量 BODYSTRUCTURE 定位目标附件的精确 MIME section，仅下载单个附件 part 并流式解码，
+		// 彻底避免下载单个小附件时重拉整封多附件大邮件，以及整封邮件超 32 MiB 导致末尾附件被截断的问题。
+		applyConnDeadline(ctx, conn, 15*time.Second)
+		bsItems, bsErr := collectFetchSafe(ctx, c.Fetch(uidSet, &imap.FetchOptions{
+			BodyStructure: &imap.FetchItemBodyStructure{Extended: true},
+		}))
+		if bsErr == nil && len(bsItems) > 0 && bsItems[0].BodyStructure != nil {
+			if partPath, sp, ok := resolveAttachmentPartFromBodyStructure(bsItems[0].BodyStructure, attachmentID); ok && len(partPath) > 0 {
+				// 编码体积明显超过 25 MiB 原始上限（留 1 MiB 容差）时直接零流量拦截
+				if est := estimateDecodedPartSize(int64(sp.Size), sp.Encoding); est > maxAttachmentDownloadBytes+(1<<20) {
+					return ErrAttachmentTooLarge
+				}
+				partSec := &imap.FetchItemBodySection{
+					Part: partPath,
+					Peek: true,
+				}
+				applyConnDeadline(ctx, conn, 60*time.Second)
+				partItems, pErr := collectFetchSafe(ctx, c.Fetch(uidSet, &imap.FetchOptions{
+					BodySection: []*imap.FetchItemBodySection{partSec},
+				}))
+				if pErr != nil {
+					return fmt.Errorf("按 MIME 分段拉取附件失败: %w", pErr)
+				}
+				if len(partItems) > 0 {
+					rawPart := partItems[0].FindBodySection(partSec)
+					if len(rawPart) > 0 || sp.Size == 0 {
+						decoded, dErr := decodeIMAPPartBytes(rawPart, sp.Encoding, maxAttachmentDownloadBytes)
+						if dErr != nil {
+							return dErr
+						}
+						out = decoded
+						return nil
+					}
+				}
+			}
+		}
+
+		// 兼容回退：服务端未返回有效 BODYSTRUCTURE 时退回整封拉取提取
 		sec := &imap.FetchItemBodySection{Peek: true}
+		applyConnDeadline(ctx, conn, 60*time.Second)
 		items, err := collectFetchSafe(ctx, c.Fetch(uidSet, &imap.FetchOptions{BodySection: []*imap.FetchItemBodySection{sec}}))
 		if err != nil {
 			return fmt.Errorf("拉取附件所在邮件失败: %w", err)
@@ -3131,6 +3346,310 @@ func (p *IMAPProvider) DownloadAttachment(ctx context.Context, remoteID, attachm
 	return out, err
 }
 
+// legacyPartIDForPath 计算与 ParseMIMEBody 完全一致的兼容附件 ID（如 [2] -> "part-2", [1,2] -> "part-102"）；
+// 若某层子分段序号超过 99（百进制编码会碰撞），返回 false 以便改用无歧义的 "sec-<path>"。
+func legacyPartIDForPath(topIsSingle bool, path []int) (string, bool) {
+	if topIsSingle {
+		return "part-0", true
+	}
+	if len(path) == 0 {
+		return "", false
+	}
+	idx := 0
+	for _, p := range path {
+		if p <= 0 || p >= 100 {
+			return "", false
+		}
+		idx = idx*100 + p
+	}
+	return fmt.Sprintf("part-%d", idx), true
+}
+
+func decodeBodyStructureFilename(sp *imap.BodyStructureSinglePart) string {
+	if sp == nil {
+		return ""
+	}
+	if fn := strings.TrimSpace(DecodeHeader(sp.Filename())); fn != "" {
+		return fn
+	}
+	if sp.Extended != nil && sp.Extended.Disposition != nil {
+		for k, v := range sp.Extended.Disposition.Params {
+			if strings.EqualFold(k, "filename") || strings.EqualFold(k, "filename*") {
+				if fn := strings.TrimSpace(DecodeHeader(v)); fn != "" {
+					return fn
+				}
+			}
+		}
+	}
+	for k, v := range sp.Params {
+		if strings.EqualFold(k, "name") || strings.EqualFold(k, "name*") {
+			if fn := strings.TrimSpace(DecodeHeader(v)); fn != "" {
+				return fn
+			}
+		}
+	}
+	return ""
+}
+
+func estimateDecodedPartSize(encodedSize int64, encoding string) int64 {
+	if encodedSize <= 0 {
+		return 0
+	}
+	switch strings.ToLower(strings.TrimSpace(encoding)) {
+	case "base64":
+		lines := encodedSize / 78
+		clean := encodedSize - lines*2
+		if clean < 0 {
+			clean = encodedSize
+		}
+		return (clean * 3) / 4
+	default:
+		return encodedSize
+	}
+}
+
+// mergeAttachmentsWithBodyStructure 利用 IMAP BODYSTRUCTURE 补齐列表 512 KiB 部分抓取阶段未能触达的附件元数据与真实体积，
+// 并为已有附件补齐精确的 MIME section 路径供单 part 按需下载使用。
+func mergeAttachmentsWithBodyStructure(
+	bs imap.BodyStructure,
+	parsedAtts []Attachment,
+	parsedHTML string,
+	inlineData map[string]string,
+	bodyTruncated bool,
+) []Attachment {
+	if bs == nil {
+		return parsedAtts
+	}
+	_, topIsSingle := bs.(*imap.BodyStructureSinglePart)
+	out := slices.Clone(parsedAtts)
+	byID := make(map[string]int, len(out))
+	bySection := make(map[string]int, len(out))
+	for i := range out {
+		byID[out[i].ID] = i
+		if out[i].Section != "" {
+			bySection[out[i].Section] = i
+		}
+	}
+	lowerHTML := strings.ToLower(parsedHTML)
+
+	bs.Walk(func(path []int, part imap.BodyStructure) bool {
+		sp, ok := part.(*imap.BodyStructureSinglePart)
+		if !ok {
+			return true
+		}
+		secPath := slices.Clone(path)
+		if len(secPath) == 0 {
+			secPath = []int{1}
+		}
+		secStr := formatIMAPPartPath(secPath)
+		legacyID, hasLegacy := legacyPartIDForPath(topIsSingle, secPath)
+		attID := "sec-" + secStr
+		if hasLegacy {
+			attID = legacyID
+		}
+
+		ct := strings.ToLower(strings.TrimSpace(sp.MediaType()))
+		if ct == "" {
+			ct = "text/plain"
+		}
+		disp := ""
+		if d := sp.Disposition(); d != nil {
+			disp = strings.ToLower(strings.TrimSpace(d.Value))
+		}
+		filename := decodeBodyStructureFilename(sp)
+		cid := strings.Trim(strings.TrimSpace(sp.ID), "<>")
+		cloc := ""
+		if sp.Extended != nil {
+			cloc = strings.TrimSpace(sp.Extended.Location)
+		}
+
+		// 若已存在于 parsedAtts 中，补全 Section 并修正截断导致的不完整体积（包括 12 MiB 单 part 内存保护截断）
+		existingIdx := -1
+		if idx, exists := bySection[secStr]; exists {
+			existingIdx = idx
+		} else if hasLegacy {
+			if idx, exists := byID[legacyID]; exists {
+				existingIdx = idx
+			}
+		}
+		estSize := estimateDecodedPartSize(int64(sp.Size), sp.Encoding)
+		if existingIdx >= 0 {
+			if out[existingIdx].Section == "" {
+				out[existingIdx].Section = secStr
+			}
+			if (bodyTruncated || out[existingIdx].Size >= 12<<20) && estSize > out[existingIdx].Size {
+				out[existingIdx].Size = estSize
+			}
+			if filename != "" && strings.HasPrefix(out[existingIdx].Filename, "附件-") {
+				out[existingIdx].Filename = filename
+			}
+			return sp.MessageRFC822 == nil
+		}
+
+		isAttachmentOrResource := disp == "attachment" ||
+			(filename != "" && ct != "text/plain" && ct != "text/html") ||
+			strings.HasPrefix(ct, "image/") ||
+			(cid != "" && ct != "text/plain" && ct != "text/html")
+		if !isAttachmentOrResource {
+			return sp.MessageRFC822 == nil
+		}
+
+		// 排除已在 HTML 正文中通过 cid: / Content-Location 内嵌或显式 inline 的正文插图
+		if resolveImageContentType(ct, filename) != "" {
+			if disp == "inline" {
+				return sp.MessageRFC822 == nil
+			}
+			if cid != "" {
+				if inlineData != nil && inlineData[cid] != "" {
+					return sp.MessageRFC822 == nil
+				}
+				if lowerHTML != "" && strings.Contains(lowerHTML, "cid:"+strings.ToLower(cid)) {
+					return sp.MessageRFC822 == nil
+				}
+			}
+			if cloc != "" && parsedHTML != "" && strings.Contains(parsedHTML, cloc) {
+				return sp.MessageRFC822 == nil
+			}
+		}
+
+		// 仅在邮件列表抓取被截断（或 ParseMIMEBody 因单 part 12 MiB 上限未读到末尾分段）时，补齐后面尚未扫到的真实附件
+		if !bodyTruncated && len(parsedAtts) > 0 && sp.Size < 12<<20 {
+			return sp.MessageRFC822 == nil
+		}
+
+		if filename == "" {
+			filename = "附件-" + attID
+		}
+		newAtt := Attachment{
+			ID:          attID,
+			Section:     secStr,
+			Filename:    filename,
+			ContentType: ct,
+			Size:        estSize,
+			Inline:      false,
+		}
+		byID[newAtt.ID] = len(out)
+		bySection[secStr] = len(out)
+		out = append(out, newAtt)
+		return sp.MessageRFC822 == nil
+	})
+
+	return out
+}
+
+func resolveAttachmentPartFromBodyStructure(bs imap.BodyStructure, attachmentID string) ([]int, *imap.BodyStructureSinglePart, bool) {
+	if bs == nil || strings.TrimSpace(attachmentID) == "" {
+		return nil, nil, false
+	}
+	target := strings.TrimSpace(attachmentID)
+	wantSec := strings.TrimPrefix(target, "sec-")
+	_, topIsSingle := bs.(*imap.BodyStructureSinglePart)
+
+	var (
+		foundPath []int
+		foundPart *imap.BodyStructureSinglePart
+	)
+	bs.Walk(func(path []int, part imap.BodyStructure) bool {
+		if foundPart != nil {
+			return false
+		}
+		sp, ok := part.(*imap.BodyStructureSinglePart)
+		if !ok {
+			return true
+		}
+		secPath := slices.Clone(path)
+		if len(secPath) == 0 {
+			secPath = []int{1}
+		}
+		secStr := formatIMAPPartPath(secPath)
+		if target == secStr || ("sec-"+secStr) == target || (wantSec != target && wantSec == secStr) {
+			foundPath = secPath
+			foundPart = sp
+			return false
+		}
+		if legacyID, ok := legacyPartIDForPath(topIsSingle, secPath); ok && legacyID == target {
+			foundPath = secPath
+			foundPart = sp
+			return false
+		}
+		return sp.MessageRFC822 == nil
+	})
+	return foundPath, foundPart, foundPart != nil
+}
+
+type whitespaceSkippingReader struct {
+	src []byte
+	pos int
+}
+
+func (r *whitespaceSkippingReader) Read(p []byte) (int, error) {
+	n := 0
+	for n < len(p) && r.pos < len(r.src) {
+		b := r.src[r.pos]
+		r.pos++
+		if b == '\r' || b == '\n' || b == ' ' || b == '\t' {
+			continue
+		}
+		p[n] = b
+		n++
+	}
+	if n == 0 && r.pos >= len(r.src) {
+		return 0, io.EOF
+	}
+	return n, nil
+}
+
+// decodeIMAPPartBytes 按 Content-Transfer-Encoding 流式解码单个 IMAP BODY[section] 字节流，
+// 严格执行 maxBytes（25 MiB）上限保护，超限时立即返回 ErrAttachmentTooLarge。
+func decodeIMAPPartBytes(raw []byte, encoding string, maxBytes int64) ([]byte, error) {
+	switch strings.ToLower(strings.TrimSpace(encoding)) {
+	case "base64":
+		wsReader := &whitespaceSkippingReader{src: raw}
+		dec := base64.NewDecoder(base64.StdEncoding, wsReader)
+		out, err := io.ReadAll(io.LimitReader(dec, maxBytes+1))
+		if int64(len(out)) > maxBytes {
+			return nil, ErrAttachmentTooLarge
+		}
+		if err != nil {
+			// 兼容部分非规范邮件客户端发出的无 '=' 填充 Base64 分段
+			clean := make([]byte, 0, len(raw))
+			for _, b := range raw {
+				if b != '\r' && b != '\n' && b != ' ' && b != '\t' {
+					clean = append(clean, b)
+				}
+			}
+			clean = bytes.TrimRight(clean, "=")
+			rawDec := base64.NewDecoder(base64.RawStdEncoding, bytes.NewReader(clean))
+			out2, err2 := io.ReadAll(io.LimitReader(rawDec, maxBytes+1))
+			if err2 != nil {
+				return nil, fmt.Errorf("解码 Base64 附件失败: %w", err)
+			}
+			if int64(len(out2)) > maxBytes {
+				return nil, ErrAttachmentTooLarge
+			}
+			return out2, nil
+		}
+		return out, nil
+
+	case "quoted-printable":
+		qp := quotedprintable.NewReader(bytes.NewReader(raw))
+		out, err := io.ReadAll(io.LimitReader(qp, maxBytes+1))
+		if err != nil {
+			return nil, fmt.Errorf("解码 Quoted-Printable 附件失败: %w", err)
+		}
+		if int64(len(out)) > maxBytes {
+			return nil, ErrAttachmentTooLarge
+		}
+		return out, nil
+
+	default:
+		if int64(len(raw)) > maxBytes {
+			return nil, ErrAttachmentTooLarge
+		}
+		return raw, nil
+	}
+}
+
 func extractMIMEAttachment(raw []byte, targetID string) ([]byte, bool, error) {
 	entity, err := message.Read(bytes.NewReader(raw))
 	if err != nil && !message.IsUnknownCharset(err) {
@@ -3139,10 +3658,10 @@ func extractMIMEAttachment(raw []byte, targetID string) ([]byte, bool, error) {
 	if entity == nil {
 		return nil, false, nil
 	}
-	return findAttachmentPart(entity, targetID, 0)
+	return findAttachmentPart(entity, targetID, 0, nil)
 }
 
-func findAttachmentPart(e *message.Entity, targetID string, partIdx int) ([]byte, bool, error) {
+func findAttachmentPart(e *message.Entity, targetID string, partIdx int, partPath []int) ([]byte, bool, error) {
 	if mr := e.MultipartReader(); mr != nil {
 		idx := 0
 		for {
@@ -3155,7 +3674,8 @@ func findAttachmentPart(e *message.Entity, targetID string, partIdx int) ([]byte
 			}
 			if p != nil {
 				idx++
-				data, ok, ferr := findAttachmentPart(p, targetID, partIdx*100+idx)
+				childPath := append(slices.Clone(partPath), idx)
+				data, ok, ferr := findAttachmentPart(p, targetID, partIdx*100+idx, childPath)
 				if ferr != nil || ok {
 					return data, ok, ferr
 				}
@@ -3163,7 +3683,12 @@ func findAttachmentPart(e *message.Entity, targetID string, partIdx int) ([]byte
 		}
 		return nil, false, nil
 	}
-	if fmt.Sprintf("part-%d", partIdx) == targetID {
+	secPath := partPath
+	if len(secPath) == 0 {
+		secPath = []int{1}
+	}
+	secStr := formatIMAPPartPath(secPath)
+	if fmt.Sprintf("part-%d", partIdx) == targetID || "sec-"+secStr == targetID || secStr == targetID {
 		data, err := io.ReadAll(io.LimitReader(e.Body, maxAttachmentDownloadBytes+1))
 		if err != nil {
 			return nil, false, fmt.Errorf("读取附件数据失败: %w", err)

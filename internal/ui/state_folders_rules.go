@@ -784,6 +784,7 @@ func computeSidebarBadgeIndex(msgs []mail.Message, foldersByAcct map[string][]ma
 		seenInbox   map[msgDedupKey]struct{}
 		seenUnread  map[msgDedupKey]struct{}
 		seenFlagged map[msgDedupKey]struct{}
+		seenSnoozed map[msgDedupKey]struct{}
 		seenDrafts  map[msgDedupKey]struct{}
 	)
 	dedupHit := func(m *map[msgDedupKey]struct{}, msg *mail.Message) bool {
@@ -814,8 +815,12 @@ func computeSidebarBadgeIndex(msgs []mail.Message, foldersByAcct map[string][]ma
 		msg := &msgs[i]
 
 		// 1. 顶部全局快捷视图统计
+		isSnoozed := !msg.SnoozedUntil.IsZero()
 		if !msg.Deleted {
-			if msg.Unread && !msg.Archived &&
+			if isSnoozed && dedupHit(&seenSnoozed, msg) {
+				res.snoozedCount++
+			}
+			if msg.Unread && !msg.Archived && !isSnoozed &&
 				msg.FolderRole != mail.RoleSpam &&
 				msg.FolderRole != mail.RoleTrash &&
 				msg.FolderRole != mail.RoleSent &&
@@ -835,9 +840,11 @@ func computeSidebarBadgeIndex(msgs []mail.Message, foldersByAcct map[string][]ma
 			}
 		}
 
-		// 2. 文件夹级本地未读统计（统一按 folderShowsUnreadBadge 口径对齐）
+		// 2. 文件夹级本地未读统计（统一按 folderShowsUnreadBadge 口径对齐，暂隐中的稍后提醒邮件到点前不计入收件箱未读）
 		acctID := msg.AccountID
-		countForFolderBadge := msg.Unread && !msg.Deleted && !msg.Archived && folderShowsUnreadBadge(msg.FolderRole)
+		countForFolderBadge := msg.Unread && !msg.Deleted && !msg.Archived &&
+			!(isSnoozed && msg.FolderRole == mail.RoleInbox) &&
+			folderShowsUnreadBadge(msg.FolderRole)
 		if countForFolderBadge {
 			acctFallbackUnread[acctID]++
 		}

@@ -84,6 +84,8 @@ type Folder struct {
 // Attachment 描述一封邮件中的附件。
 type Attachment struct {
 	ID          string `json:"id"` // Gmail attachmentId 或 IMAP part 索引
+	Section     string `json:"section,omitempty"`   // IMAP BODYSTRUCTURE MIME section 路径（如 "2"、"2.1"），用于按需单 part 拉取
+	LocalPath   string `json:"localPath,omitempty"` // 本地草稿保存的原始附件文件路径，供「继续编辑草稿」无损恢复
 	Filename    string `json:"filename"`
 	ContentType string `json:"contentType"`
 	Size        int64  `json:"size"`
@@ -108,6 +110,9 @@ type Message struct {
 	RemoteID        string       `json:"remoteId"`  // Gmail Message ID 或 IMAP UID 字符串
 	ThreadID        string       `json:"threadId"`  // 会话 ID
 	MessageID       string       `json:"messageId"` // RFC 2822 Message-ID
+	InReplyTo       string       `json:"inReplyTo,omitempty"`  // RFC 5322 In-Reply-To 父邮件标识
+	References      []string     `json:"references,omitempty"` // RFC 5322 References 祖先引用链
+	SnoozedUntil    time.Time    `json:"snoozedUntil,omitempty"` // 本地「稍后提醒」到期时间（未到期时暂隐于收件箱）
 	AccountID       string       `json:"accountId"`
 	AccountLabel    string       `json:"accountLabel"`
 	AccountColorHex string       `json:"accountColorHex"`
@@ -117,9 +122,11 @@ type Message struct {
 	FromEmail   string       `json:"fromEmail"`
 	To          []string     `json:"to"`
 	Cc          []string     `json:"cc,omitempty"`
-	Subject     string       `json:"subject"`
-	Snippet     string       `json:"snippet"`
-	BodyText       string       `json:"bodyText"`
+	Subject        string       `json:"subject"`
+	Snippet        string       `json:"snippet"`
+	BodyText       string       `json:"bodyText,omitempty"`
+	BodyTextRef    string       `json:"bodyTextRef,omitempty"`    // SQLite message_bodies 外置纯文本引用标识（sqlite-txt:<id>#<bytes>），阅读时按需懒加载
+	BodyTextBytes  int          `json:"bodyTextBytes,omitempty"`  // 外置纯文本的原始字节数，供存储统计精确估算
 	BodyHTML       string       `json:"bodyHtml,omitempty"`
 	BodyHTMLRef    string       `json:"bodyHtmlRef,omitempty"`    // SQLite message_bodies 外置引用标识（sqlite:<id>#<bytes>），阅读时按需懒加载
 	BodyHTMLBytes  int          `json:"bodyHtmlBytes,omitempty"`  // 外置 HTML 的原始字节数，供存储统计精确估算
@@ -141,6 +148,16 @@ type Message struct {
 	Hero            *HeroCard `json:"hero,omitempty"`
 	AISummaryPoints []string  `json:"aiSummaryPoints,omitempty"`
 	QuickReplies    []string  `json:"quickReplies,omitempty"`
+}
+
+// IsSnoozedAt 返回该邮件在给定时刻是否正处于「稍后提醒」暂隐等待态。
+func (m Message) IsSnoozedAt(now time.Time) bool {
+	return !m.SnoozedUntil.IsZero() && m.SnoozedUntil.After(now)
+}
+
+// HasText 返回该邮件是否包含可读取的纯文本正文（含内联或外置按需加载正文）。
+func (m Message) HasText() bool {
+	return m.BodyText != "" || m.BodyTextRef != ""
 }
 
 // HasHTML 返回该邮件是否包含可渲染的 HTML 正文（含内联或外置按需加载正文）。
@@ -178,7 +195,8 @@ func (m Message) NeedsFullBody() bool {
 		return true
 	}
 	// 兼容旧版缓存：旧版 512 KiB 截断未记录标记，接近 512 KiB 门槛的大正文打开时自动补拉一次
-	return m.BodyHTMLBytes >= 420*1024 || len(m.BodyHTML) >= 420*1024
+	return m.BodyHTMLBytes >= 420*1024 || len(m.BodyHTML) >= 420*1024 ||
+		m.BodyTextBytes >= 420*1024 || len(m.BodyText) >= 420*1024
 }
 
 // SyncOptions 控制同步范围与分页。
@@ -223,6 +241,7 @@ type OutgoingAttachment struct {
 // SendRequest 表示发信、回复或存草稿的参数。
 type SendRequest struct {
 	AccountID   string
+	MessageID   string // 可选预设 RFC 5322 Message-ID（为空时发信自动生成标准唯一 Message-ID）
 	To          []string
 	Cc          []string
 	Subject     string
