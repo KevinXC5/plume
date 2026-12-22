@@ -177,6 +177,7 @@ func renderEmailListPane(m *MailModel, collapse *myui.Animated) {
 					myui.Animate(trTactile),
 				)
 			}
+			barReader := myui.Current().TitleBar()
 			myui.Row().Style(
 				s.Width(s.Fill),
 				s.Height(func() s.Length {
@@ -190,12 +191,13 @@ func renderEmailListPane(m *MailModel, collapse *myui.Animated) {
 					if isDarwinUI() {
 						p := collapse.Get()
 						// 展开态中心 = 7 + (44-7)/2 = 25.5pt；收起态中心 = 4 + (47-4)/2 = 25.5pt（均严格对齐红绿灯中线）；
-						// 收起后固定侧栏按钮占 78..106px，列表起于 52px，左内边距平滑右移至 62px 紧贴按钮右侧
+						// 收起后按 c.TitleBar() 动态让出红绿灯右侧固定切换按钮，全屏无红绿灯时自动贴左对齐
 						bottomPad := float32(7)
 						if isCollapsed.Get() {
 							bottomPad = 4
 						}
-						return s.Of(s.Padding(0, 14-2*p, bottomPad, 10+52*p), s.Gap(8))
+						targetPad := darwinCollapsedListPadLeft(m, barReader.Get())
+						return s.Of(s.Padding(0, 14-2*p, bottomPad, 10+(targetPad-10)*p), s.Gap(8))
 					}
 					topPad := float32(4)
 					if isCollapsed.Get() {

@@ -8,6 +8,50 @@ import (
 	myui "github.com/egoist/mygo/ui"
 )
 
+const defaultDarwinTrafficLightRight float32 = 79
+
+// darwinTrafficLightRight 返回当前 macOS 窗口红绿灯右缘（DIP）；非 macOS 或真机全屏隐藏红绿灯时返回 0。
+// 无头单测未调用 SetTitleBar 时回退 macOS 26 实测值 79pt，测试可通过 tt.SetTitleBar 显式覆盖不同系统或全屏状态。
+func darwinTrafficLightRight(m *MailModel, bar myui.TitleBar) float32 {
+	if !isDarwinUI() {
+		return 0
+	}
+	if bar.Left > 0 {
+		return bar.Left
+	}
+	if m != nil && m.win != nil {
+		return 0
+	}
+	if bar.Height > 0 || bar.Right > 0 || bar.Bottom > 0 || bar.ControlsLeft > 0 {
+		return 0
+	}
+	return defaultDarwinTrafficLightRight
+}
+
+// sidebarToggleLeftForBar 计算左上角固定侧边栏切换按钮的水平坐标：
+// 有 macOS 红绿灯时紧随绿灯右缘留 11pt 热区间隙（图标描边距绿灯 17pt）；全屏或非 macOS 居中落位细图标栏顶部（12pt）。
+func sidebarToggleLeftForBar(m *MailModel, bar myui.TitleBar) float32 {
+	if tl := darwinTrafficLightRight(m, bar); tl > 0 {
+		return tl + 11
+	}
+	return 12
+}
+
+// darwinSidebarTopPadLeft 返回 macOS 展开态左栏顶部操作区左安全留白（避让红绿灯 + 28px 切换按钮 + 4px 缓冲）。
+func darwinSidebarTopPadLeft(m *MailModel, bar myui.TitleBar) float32 {
+	return sidebarToggleLeftForBar(m, bar) + 32
+}
+
+// darwinCollapsedListPadLeft 返回 macOS 收起态中栏顶栏目标左内边距（让出细图标栏外固定切换按钮并保留 8pt 间隙）。
+func darwinCollapsedListPadLeft(m *MailModel, bar myui.TitleBar) float32 {
+	if tl := darwinTrafficLightRight(m, bar); tl > 0 {
+		if pad := tl - 5; pad > 10 {
+			return pad
+		}
+	}
+	return 10
+}
+
 // BuildAppView 构建 Plume 完整三栏原生界面（单次挂载 + 细粒度信号驱动，零空转动画）。
 func BuildAppView(m *MailModel) func() {
 	return func() {
@@ -290,7 +334,7 @@ func BuildAppView(m *MailModel) func() {
 				smCanvasAttr(smartisan),
 			).Children(func() {
 				myui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-					// 三栏可拖拽主工作区（左侧融合画布 + 中/右独立悬浮圆角卡片，默认 236px | 364px | 自适应，双击间隙复位）
+					// 三栏可拖拽主工作区（左侧融合画布 + 中/右独立悬浮圆角卡片，默认 252px | 364px | 自适应，双击间隙复位）
 					// 收起时丝滑收缩为 52px 细图标栏，保留高频写信/同步/视图/账号/设置入口，原拖拽宽度保持不变。
 					collapse := myui.AnimateTo(func() float32 {
 						if m.sidebarCollapsed.Get() {
@@ -349,7 +393,7 @@ func BuildAppView(m *MailModel) func() {
 					}).
 						Gap(0).
 						Collapsed(func() bool { return collapse.Get() >= 1 }).
-						Reset(244).
+						Reset(252).
 						Limits(myui.SplitLimits{FirstMin: 196, FirstMax: 310, SecondMin: 780}).
 						Style(s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Right(0),
 							s.Left(func() float32 {
@@ -359,18 +403,18 @@ func BuildAppView(m *MailModel) func() {
 								}
 								return -p * (m.sidebarWidth.Get() - sidebarRailWidth)
 							}))
-					// 固定在窗口左上角（macOS 红绿灯正右侧 / Windows 细图标栏顶部居中）的侧边栏切换按钮：
+					// 固定在窗口左上角（macOS 动态跟随 c.TitleBar() 红绿灯右侧 / 全屏及 Windows 居中落位细图标栏顶部）的侧边栏切换按钮：
 					// 展开与收起时按钮坐标纹丝不动，收起后中栏平滑滑至其右侧，鼠标零位移即可来回切换。
-					toggleLeft := float32(12)
+					barReader := c.TitleBar()
 					toggleTop := float32(15) // 15 + 28/2 = 29pt，与 Windows/Linux 三栏顶栏垂直中线精确齐平
 					if isDarwinUI() {
-						// 绿灯右缘在 ~68px，按钮宽 28（图标 16 居中于 84..100），左右距绿灯与写邮件按钮视觉对称舒展
-						toggleLeft = 78
 						toggleTop = 11.5 // 11.5 + 28/2 = 25.5pt，与 macOS 红绿灯垂直中线精确齐平
 					}
 					myui.Box().Style(
 						s.Position(s.Absolute),
-						s.Left(toggleLeft),
+						s.Left(func() float32 {
+							return sidebarToggleLeftForBar(m, barReader.Get())
+						}),
 						s.Top(toggleTop),
 					).Children(func() {
 						renderSidebarToggle(m)

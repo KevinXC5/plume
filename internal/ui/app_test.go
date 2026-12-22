@@ -127,6 +127,46 @@ func TestSidebarToggleAlignmentAcrossPlatforms(t *testing.T) {
 			assertZeroSignalViolations(t, tt)
 		})
 	}
+
+	// 验证 macOS 不同红绿灯安全区（macOS 15 / macOS 26 / 全屏隐藏红绿灯）通过 c.TitleBar() 动态响应
+	t.Run("darwin-titlebar-dynamic", func(t *testing.T) {
+		platformOverride = "darwin"
+		m := NewMailModel(nil, true)
+		tt := myui.NewTester(BuildAppView(m), 1440, 900)
+		tt.Advance(200 * time.Millisecond)
+
+		cases := []struct {
+			name    string
+			bar     myui.TitleBar
+			wantX   float32
+			minSort float32
+		}{
+			{name: "macos15", bar: myui.TitleBar{Height: 51, Left: 68}, wantX: 79, minSort: 115},
+			{name: "macos26", bar: myui.TitleBar{Height: 51, Left: 79}, wantX: 90, minSort: 126},
+			{name: "fullscreen", bar: myui.TitleBar{Height: 51, Left: 0}, wantX: 12, minSort: 60},
+		}
+		if err := tt.Click("收起侧边栏"); err != nil {
+			t.Fatalf("收起侧边栏失败: %v", err)
+		}
+		tt.Advance(300 * time.Millisecond)
+
+		for _, tc := range cases {
+			tt.SetTitleBar(tc.bar)
+			tt.Advance(50 * time.Millisecond)
+			btn, ok := tt.Find("展开侧边栏")
+			sortBtn, ok2 := tt.Find("排序方式")
+			if !ok || !ok2 {
+				t.Fatalf("[%s] 找不到顶栏控件: btn=%v sort=%v", tc.name, ok, ok2)
+			}
+			if btn.X != tc.wantX {
+				t.Fatalf("[%s] 侧栏切换按钮 X 期望 %.1f，实际 %.1f", tc.name, tc.wantX, btn.X)
+			}
+			if sortBtn.X < tc.minSort {
+				t.Fatalf("[%s] 收起态排序按钮位置过左可能与切换按钮重叠: sort.X=%.1f < %.1f (btn=%v)", tc.name, sortBtn.X, tc.minSort, btn)
+			}
+		}
+		assertZeroSignalViolations(t, tt)
+	})
 }
 
 func TestPlumeUIInteractionsAndZeroViolations(t *testing.T) {

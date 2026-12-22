@@ -1197,14 +1197,16 @@ func renderSidebar(m *MailModel) {
 		refreshExpanded := myui.NewMemo(func() bool {
 			return refreshHovered.Get() == "refresh" || m.sidebarConfirmID.Get() == "refresh"
 		})
+		barReader := myui.Current().TitleBar()
 		showComposeLabel := myui.NewMemo(func() bool {
 			w := m.sidebarWidth.Get()
 			if isDarwinUI() {
-				// 左侧预留红绿灯 + 固定侧栏切换按钮（108px）；窄栏或刷新胶囊展开时，写邮件胶囊丝滑收缩为正圆图标避免碰撞
-				if refreshExpanded.Get() && w < 276 {
+				// 左侧动态预留红绿灯 + 固定侧栏切换按钮安全区；窄栏或刷新胶囊展开时，写邮件胶囊丝滑收缩为正圆图标避免碰撞
+				padLeft := darwinSidebarTopPadLeft(m, barReader.Get())
+				if refreshExpanded.Get() && w < padLeft+164 {
 					return false
 				}
-				return w >= 232 || composeHovered.Get()
+				return w >= padLeft+120 || composeHovered.Get()
 			}
 			if refreshExpanded.Get() && w < 292 {
 				return false
@@ -1493,7 +1495,9 @@ func renderSidebar(m *MailModel) {
 			myui.Row().Style(
 				s.Width(s.Fill),
 				s.Height(51),
-				s.Padding(0, 10, 0, 108),
+				s.Padding(func() s.Edges {
+					return s.Pad(0, 10, 0, darwinSidebarTopPadLeft(m, barReader.Get()))
+				}),
 				s.Align(s.Center),
 				s.Justify(s.End),
 			).DragWindow().Children(func() {

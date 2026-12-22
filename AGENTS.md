@@ -13,13 +13,14 @@
 - **双形态图标体系**：
   - `mygo.json` 通过 `macos.icon`（`resources/AppIcon.icon`）与 `icon`（`resources/icon.png`）配置应用图标，CI 默认在 `macos-26-intel` 上构建 macOS 产物以避开 ARM64 公共池排队并编译含浅/深/Liquid Glass 变体的 `Assets.car`（可通过 `workflow_dispatch` 切换 `macos-26` / `macos-15`）；
   - 运行时通过 `internal/ui/dockicon_darwin.go`（`purego/objc`）随深浅主题实时同步 Dock 图标。
+- **顶栏安全区与截图一致性**：macOS `TitleBarHiddenInset` 顶栏中线统一为 `25.5pt`（Windows/Linux 为 `29pt`），红绿灯水平安全区统一通过 `myui.Current().TitleBar()` 动态读取，严禁硬编码旧版红绿灯宽度；`internal/ui/screenshots_test.go` 中的红绿灯为无头离屏手绘，改动顶栏左上角布局须以真机窗口核验为准，并同步保持测试 `SetTitleBar` 与绘制坐标一致。
 
 ## 端到端测试与真机验收规范
 
 涉及界面交互、窗口与弹窗生命周期、原生菜单、剪贴板复制粘贴、WebView 渲染或 JS↔Go 桥接的改动，不能仅靠常规单元测试，须按以下三层使用 MyGo 自带测试与自动化工具完成真机验收（均支持无前台/锁屏态运行，无需系统辅助功能权限）：
 
 1. **无头视图单元测试**（`mygo/ui.NewTester`）：覆盖布局、状态流转、快捷键、右键菜单与信号违规检查（`Untracked`/`StaticEffects`/`OwnedWrites`/`StoreWrites`），通过 `make test` 执行。
-2. **真机窗口自动化验证**（`plugins/automation`）：使用 `-tags e2e` 构建临时二进制并挂载 Unix 域套接字（`cmd/plume/automation_e2e.go`，正式发布构建自动排除），按本次改动路径用 `mygo-automation` 驱动 `windows` / `tree` / `act` / `input` / `menu` / `idle` / `capture` 并视觉核验截图：
+2. **真机窗口自动化验证**（`plugins/automation`）：使用 `-tags e2e` 构建临时二进制并挂载 Unix 域套接字（`cmd/plume/automation_e2e.go`，正式发布构建自动排除），按本次改动路径用 `mygo-automation` 驱动 `open` / `windows` / `snapshot` / `click` / `press` / `menu` / `screenshot` 并视觉核验截图：
    - `CGO_ENABLED=0 go build -tags e2e -o /tmp/plume-e2e ./cmd/plume`
    - `MYGO_AUTOMATION=/tmp/plume-e2e.sock /tmp/plume-e2e --data-dir /tmp/plume-e2e-data`
 3. **真实原生 WebView 端到端测试**：通过 `make test-e2e` 在真实系统 WebView（macOS WKWebView / Windows WebView2）中实测阅读器与写信富文本编辑器的 DOM 渲染、深浅色切换、`copy`/`paste` 富文本与表格清洗、`/inline-img/` 私有协议内嵌图、`window.mygo.call` IPC 桥接以及外发 MIME 往返闭环（参考 `internal/ui/compose_webview_e2e_test.go`）。
