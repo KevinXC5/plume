@@ -169,8 +169,9 @@ type MailModel struct {
 	fullSyncSeq             uint64
 
 	// 三栏宽度与侧栏账号展开映射
-	sidebarWidth *myui.Signal[float32]
-	listWidth    *myui.Signal[float32]
+	sidebarCollapsed *myui.Signal[bool]
+	sidebarWidth     *myui.Signal[float32]
+	listWidth        *myui.Signal[float32]
 	expandedAcct *myui.Signal[map[string]bool]
 
 	// 外观、阅读与邮箱偏好（themeMode: "system" | "light" | "dark"，uiStyle: "smartisan" | "classic"）
@@ -178,6 +179,8 @@ type MailModel struct {
 	uiStyle             *myui.Signal[string]
 	darkMode            *myui.Signal[bool]
 	listDensity         *myui.Signal[string] // "comfortable" | "compact"
+	hideListAvatars     *myui.Signal[bool]
+	listServiceIcons    *myui.Signal[bool]
 	autoSyncMinutes     *myui.Signal[int]    // 0 / 1 / 3 / 5 / 15
 	syncLimit           *myui.Signal[int]    // 30 / 50 / 100 / 200（默认 50）
 	groupByThread       *myui.Signal[bool]
@@ -768,6 +771,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		fullSyncScopeKey:       myui.NewSignal(""),
 		fullSyncSynced:         myui.NewSignal(0),
 		fullSyncTotal:          myui.NewSignal(0),
+		sidebarCollapsed:       myui.NewSignal(false),
 		sidebarWidth:           myui.NewSignal(prefs.SidebarWidth),
 		listWidth:              myui.NewSignal(prefs.ListWidth),
 		expandedAcct:           myui.NewSignalFunc(initExpanded, nil),
@@ -775,6 +779,8 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		uiStyle:                myui.NewSignal(initUIStyle),
 		darkMode:               myui.NewSignal(initDark),
 		listDensity:            myui.NewSignal(initDensity),
+		hideListAvatars:        myui.NewSignal(prefs.HideListAvatars),
+		listServiceIcons:       myui.NewSignal(prefs.ListServiceIcons),
 		autoSyncMinutes:        myui.NewSignal(initAutoSync),
 		syncLimit:              myui.NewSignal(initSyncLimit),
 		groupByThread:          myui.NewSignal(prefs.GroupByThread),
@@ -1729,6 +1735,8 @@ func (m *MailModel) SavePrefs() {
 		SyncLimit:           m.syncLimit.Peek(),
 		PreferPlainText:     m.preferPlainText.Peek(),
 		ListDensity:         density,
+		HideListAvatars:     m.hideListAvatars.Peek(),
+		ListServiceIcons:    m.listServiceIcons.Peek(),
 		GroupByThread:       m.groupByThread.Peek(),
 		MarkReadOnOpen:      m.markReadOnOpen.Peek(),
 		BlockRemoteImages:   m.blockRemoteImages.Peek(),
@@ -7962,7 +7970,7 @@ func (m *MailModel) flashListToolbarConfirm(id string) {
 	m.flashExpandingConfirm(m.listToolbarConfirmID, id)
 }
 
-// flashSidebarConfirm 为左栏顶部刷新胶囊提供同步完成后的原地确认反馈（1.1s 自动收回）。
+// flashSidebarConfirm 在列表同步按钮上短暂显示刷新完成反馈。
 func (m *MailModel) flashSidebarConfirm(id string) {
 	m.flashExpandingConfirm(m.sidebarConfirmID, id)
 }

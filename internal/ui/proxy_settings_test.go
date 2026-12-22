@@ -185,6 +185,9 @@ func TestProxySettingsUIInteractionsAndZeroViolations(t *testing.T) {
 	if st.LoadProxyPassword() != "" {
 		t.Fatal("清除代理密码后保险箱应为空")
 	}
+	// 切换界面风格后设置页重新挂载，滚动到网络代理区域。
+	tt.Scroll(myui.Point{X: 820, Y: 520}, 0, 420)
+	tt.Advance(300 * time.Millisecond)
 	if err := tt.Click("强制直连"); err != nil {
 		t.Fatalf("点击「强制直连」失败: %v", err)
 	}

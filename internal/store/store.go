@@ -74,6 +74,8 @@ type Prefs struct {
 	PreferPlainText     bool                        `json:"preferPlainText,omitempty"`
 	DemoDismissed       bool                        `json:"demoDismissed,omitempty"`
 	ListDensity         string                      `json:"listDensity,omitempty"` // "comfortable" | "compact"
+	HideListAvatars     bool                        `json:"hideListAvatars,omitempty"`
+	ListServiceIcons    bool                        `json:"listServiceIcons,omitempty"`
 	GroupByThread       bool                        `json:"groupByThread"`
 	MarkReadOnOpen      bool                        `json:"markReadOnOpen"`
 	BlockRemoteImages   bool                        `json:"blockRemoteImages"`

@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"time"
+
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
@@ -286,23 +288,45 @@ func BuildAppView(m *MailModel) func() {
 			).Children(func() {
 				myui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 					// 三栏可拖拽主工作区（左侧融合画布 + 中/右独立悬浮圆角卡片，默认 236px | 364px | 自适应，双击间隙复位）
+					// 整栏平移，保持侧栏内容和拖拽宽度不变。到达终点后再隐藏分隔条。
+					collapse := myui.AnimateTo(func() float32 {
+						if m.sidebarCollapsed.Get() {
+							return 1
+						}
+						return 0
+					}, myui.Animation{Duration: 220 * time.Millisecond, Ease: myui.EaseInOut})
 					myui.Split(m.sidebarWidth, func() {
 						renderSidebar(m)
 					}, func() {
 						myui.Split(m.listWidth, func() {
-							renderEmailListPane(m)
+							renderEmailListPane(m, collapse)
 						}, func() {
 							renderReaderPane(m)
 						}).
 							Gap(0).
 							Reset(364).
 							Limits(myui.SplitLimits{FirstMin: 300, FirstMax: 480, SecondMin: 460}).
-							Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(4, 4, 3, 0))
+							Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(4, 4, 3, 0),
+								s.PaddingLeft(func() float32 {
+									// 收起时给 macOS 窗口控制键留出间距，不挤压列表标题。
+									if isDarwinUI() {
+										return 6 * collapse.Get()
+									}
+									return 0
+								}))
 					}).
 						Gap(0).
+						Collapsed(func() bool { return collapse.Get() >= 1 }).
 						Reset(236).
 						Limits(myui.SplitLimits{FirstMin: 196, FirstMax: 310, SecondMin: 780}).
-						Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0))
+						Style(s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Right(0),
+							s.Left(func() float32 {
+								p := collapse.Get()
+								if p >= 1 {
+									return 0
+								}
+								return -p * m.sidebarWidth.Get()
+							}))
 				})
 
 				// 弹窗、命令面板与定制 Toast
