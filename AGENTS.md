@@ -39,5 +39,5 @@ make test      # 仅执行单元测试（make test-e2e 仅跑真机 WebView 测�
 
 发布由 `.github/workflows/release.yml` 全自动完成：
 1. **发版前核对并更新文档**：同步检查并更新 `README.md`、`AGENTS.md`，并保持 `mygo.json` 与 `internal/version/version.go` 版本号一致；若界面、核心功能、快捷键、更新策略或包体积有变化，一并更新对应说明，必要时运行 `make screenshots` 刷新 `docs/screenshots/` 下的脱敏预览截图。
-2. 确认仓库 Secrets 已配置 `DEEPSEEK_API_KEY`（调用 `deepseek-v4-flash` 自动生成面向用户的中文更新日志）与 `MYGO_UPDATER_PRIVATE_KEY`（与 `mygo.json` 中 `updates.publicKey` 配对的 Ed25519 私钥，本地由 `go tool mygo keygen` 生成并保存在 `~/Library/Application Support/mygo/update-keys/mygo-update.key`）。
+2. 确认仓库 Secrets 已配置 `DEEPSEEK_API_KEY`（调用 `deepseek-v4-flash` 自动生成面向用户的中文更新日志，并自动提取本版本合并的外部社区 PR 在对应更新条目末尾致谢）与 `MYGO_UPDATER_PRIVATE_KEY`（与 `mygo.json` 中 `updates.publicKey` 配对的 Ed25519 私钥，本地由 `go tool mygo keygen` 生成并保存在 `~/Library/Application Support/mygo/update-keys/mygo-update.key`）。
 3. 推送语义化标签 `git tag vX.Y.Z && git push origin vX.Y.Z` 触发全自动测试、三平台打包（`darwin/arm64`、`darwin/amd64`、`windows/amd64`）、Ed25519 签名 `.tar.gz` 与 `.delta` 增量补丁生成、完整性校验、`checksums.txt` 与正式 Release 发布；也支持通过 `workflow_dispatch` 指定已有标签与 `macos_runner`（默认 `macos-26-intel`，可选 `macos-26` / `macos-15` / `macos-15-intel`）手动重跑。
