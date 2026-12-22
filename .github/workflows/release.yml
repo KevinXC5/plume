@@ -168,13 +168,11 @@ jobs:
           fi
 
   check:
-    needs: prepare
-    if: needs.prepare.outputs.published != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -209,7 +207,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: macOS, os: "${{ github.event.inputs.macos_runner || 'macos-26-intel' }}", platform: "darwin/arm64,darwin/amd64" }
+          - { name: macOS arm64, os: "${{ github.event.inputs.macos_runner || 'macos-26-intel' }}", platform: "darwin/arm64" }
+          - { name: macOS amd64, os: "${{ github.event.inputs.macos_runner || 'macos-26-intel' }}", platform: "darwin/amd64" }
           - { name: Windows, os: ubuntu-latest, platform: "windows/amd64" }
     steps:
       - uses: actions/checkout@v7
@@ -262,22 +261,71 @@ jobs:
           jq --arg v "${TAG#v}" '.version = $v' mygo.json > "$RUNNER_TEMP/mygo.json"
           mv "$RUNNER_TEMP/mygo.json" mygo.json
 
-          section() {
-            gh release view "$1" --repo "$GITHUB_REPOSITORY" --json body --jq .body |
-              awk '/^\[完整变更记录\]/ || /^## 下载与安装/ {exit} /^## v?[0-9]+\.[0-9]+\.[0-9]+[[:space:]]*$/ {next} /^##/ {sub(/^#/, "###")} {print}'
-          }
-          notes=$(section "$TAG")
-          test -n "${notes//[[:space:]]/}" || notes="此版本未提供更新日志。"
-          printf '## %s\n\n### %s\n\n%s\n' "${TAG#v}" "${TAG#v}" "$notes" > CHANGELOG.md
-          gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName,isDraft --jq '.[] | select(.isDraft | not) | .tagName' |
-            { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -rV > "$RUNNER_TEMP/tags.txt"
-          while read -r tag; do
-            [ "$tag" != "$TAG" ] || continue
-            [ "$(printf '%s\n%s\n' "$tag" "$TAG" | sort -V | tail -n 1)" = "$TAG" ] || continue
-            notes=$(section "$tag")
-            test -n "${notes//[[:space:]]/}" || continue
-            printf '\n### %s\n\n%s\n' "${tag#v}" "$notes" >> CHANGELOG.md
-          done < "$RUNNER_TEMP/tags.txt"
+          python3 - <<'PY'
+          import json, os, re, subprocess
+
+          tag = os.environ['TAG']
+          repo = os.environ['GITHUB_REPOSITORY']
+          semver_re = re.compile(r'^v(\d+)\.(\d+)\.(\d+)$')
+
+          def parse_ver(t):
+              m = semver_re.match(t or '')
+              return tuple(int(x) for x in m.groups()) if m else None
+
+          def extract_section(body):
+              out = []
+              for line in (body or '').splitlines():
+                  if line.startswith('[完整变更记录]') or line.startswith('## 下载与安装'):
+                      break
+                  if re.match(r'^## v?\d+\.\d+\.\d+\s*$', line):
+                      continue
+                  if line.startswith('##'):
+                      line = '#' + line
+                  out.append(line)
+              return '\n'.join(out).strip()
+
+          raw = subprocess.check_output(
+              ['gh', 'api', '--paginate', '--slurp', f'repos/{repo}/releases?per_page=100'],
+              text=True,
+          )
+          pages = json.loads(raw)
+          releases = [r for page in pages for r in (page if isinstance(page, list) else [])]
+
+          cur_ver = parse_ver(tag)
+          cur_notes = ''
+          older = []
+          for r in releases:
+              rt = r.get('tag_name') or ''
+              if rt == tag:
+                  cur_notes = extract_section(r.get('body'))
+                  continue
+              if r.get('draft'):
+                  continue
+              v = parse_ver(rt)
+              if v is None or (cur_ver is not None and v >= cur_ver):
+                  continue
+              sec = extract_section(r.get('body'))
+              if sec:
+                  older.append((v, rt.lstrip('v'), sec))
+
+          older.sort(key=lambda item: item[0], reverse=True)
+          if not cur_notes:
+              fallback = subprocess.run(
+                  ['gh', 'release', 'view', tag, '--repo', repo, '--json', 'body', '--jq', '.body'],
+                  text=True, capture_output=True,
+              )
+              if fallback.returncode == 0:
+                  cur_notes = extract_section(fallback.stdout)
+          if not cur_notes:
+              cur_notes = '此版本未提供更新日志。'
+
+          cur_short = tag.lstrip('v')
+          parts = [f'## {cur_short}\n\n### {cur_short}\n\n{cur_notes}']
+          for _, ver_str, sec in older:
+              parts.append(f'### {ver_str}\n\n{sec}')
+          with open('CHANGELOG.md', 'w', encoding='utf-8') as f:
+              f.write('\n\n'.join(parts) + '\n')
+          PY
 
           COMMIT=$(git rev-parse --short HEAD)
           BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
