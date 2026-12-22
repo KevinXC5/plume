@@ -665,3 +665,140 @@ func TestBatchDeleteAndClearFolderAllMessages(t *testing.T) {
 		}
 	}
 }
+
+// TestDeleteAndSyncUpdateFolderUnreadPersisted 验证：
+// 1. 垃圾邮件全选移至废纸篓后，内存与 SQLite 中的垃圾邮件文件夹未读数与总数均立即归零；
+// 2. 批量彻底删除与单封移至废纸篓同样同步扣减源文件夹未读计数并持久化；
+// 3. 单目录同步远端返回空文件夹（无全量 Folders）时，自动将过期 Folder.Unread 校准清零；
+// 4. IMAPProvider.invalidateFolderCache 清除文件夹缓存时间戳，避免写后同步回放旧 UNSEEN。
+func TestDeleteAndSyncUpdateFolderUnreadPersisted(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.New(dir)
+	if err != nil {
+		t.Fatalf("store.New failed: %v", err)
+	}
+	acct := AccountConfig{ID: "acct-gmail", Provider: ProviderGmail, Label: "Gmail", Email: "demo@gmail.com"}
+	if err := st.SaveJSON("accounts.json", []AccountConfig{acct}); err != nil {
+		t.Fatalf("save accounts failed: %v", err)
+	}
+
+	eng, err := NewEngine(st)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+
+	now := time.Now()
+	prov := &batchStubProvider{
+		incrementalStubProvider: incrementalStubProvider{
+			syncFn: func(_ context.Context, opts SyncOptions) (*SyncResult, error) {
+				// 模拟单目录同步远端已空且未返回全量 Folders
+				return &SyncResult{
+					Messages:      nil,
+					SyncedAt:      now.Add(time.Minute),
+					TotalMessages: 0,
+					HasMore:       false,
+					UIDValidity:   2026,
+				}, nil
+			},
+		},
+	}
+
+	initFolders := []Folder{
+		{ID: "INBOX", AccountID: acct.ID, Name: "收件箱", Role: RoleInbox, Unread: 1, Total: 1, LastSyncedAt: now},
+		{ID: "[Gmail]/Spam", AccountID: acct.ID, Name: "垃圾邮件", Role: RoleSpam, Unread: 3, Total: 3, LastSyncedAt: now},
+		{ID: "工作邮件", AccountID: acct.ID, Name: "工作邮件", Role: RoleCustom, Unread: 2, Total: 2, LastSyncedAt: now},
+		{ID: "空目录", AccountID: acct.ID, Name: "空目录", Role: RoleCustom, Unread: 4, Total: 4},
+		{ID: "[Gmail]/Trash", AccountID: acct.ID, Name: "已删除", Role: RoleTrash, Unread: 0, Total: 0},
+	}
+	initMsgs := []Message{
+		{ID: "g:s1", AccountID: acct.ID, RemoteID: "[Gmail]/Spam\x001", Unread: true, FolderRole: RoleSpam, FolderIDs: []string{"[Gmail]/Spam"}, Date: now},
+		{ID: "g:s2", AccountID: acct.ID, RemoteID: "[Gmail]/Spam\x002", Unread: true, FolderRole: RoleSpam, FolderIDs: []string{"[Gmail]/Spam"}, Date: now},
+		{ID: "g:s3", AccountID: acct.ID, RemoteID: "[Gmail]/Spam\x003", Unread: true, FolderRole: RoleSpam, FolderIDs: []string{"[Gmail]/Spam"}, Date: now},
+		{ID: "g:w1", AccountID: acct.ID, RemoteID: "工作邮件\x001", Unread: true, FolderRole: RoleCustom, FolderIDs: []string{"工作邮件"}, Date: now},
+		{ID: "g:w2", AccountID: acct.ID, RemoteID: "工作邮件\x002", Unread: true, FolderRole: RoleCustom, FolderIDs: []string{"工作邮件"}, Date: now},
+		{ID: "g:i1", AccountID: acct.ID, RemoteID: "INBOX\x001", Unread: true, FolderRole: RoleInbox, FolderIDs: []string{"INBOX"}, Date: now},
+	}
+	if err := eng.db.ApplySyncBatch(acct.ID, initFolders, true, nil, nil); err != nil {
+		t.Fatalf("seed folders failed: %v", err)
+	}
+	if err := eng.db.UpsertMessages(initMsgs); err != nil {
+		t.Fatalf("seed messages failed: %v", err)
+	}
+	eng.mu.Lock()
+	eng.accounts = []AccountConfig{acct}
+	eng.providers[acct.ID] = prov
+	eng.folders[acct.ID] = append([]Folder(nil), initFolders...)
+	eng.messages[acct.ID] = append([]Message(nil), initMsgs...)
+	eng.mu.Unlock()
+
+	findFolder := func(e *Engine, fid string) Folder {
+		for _, f := range e.FoldersFor(acct.ID) {
+			if f.ID == fid {
+				return f
+			}
+		}
+		t.Fatalf("未找到文件夹 %s", fid)
+		return Folder{}
+	}
+
+	// 1. 全选删除垃圾邮件（批量移至废纸篓）
+	done, fail, _ := eng.TrashMessagesBatch(context.Background(), initMsgs[:3], nil)
+	if done != 3 || fail != 0 {
+		t.Fatalf("TrashMessagesBatch 失败: done=%d fail=%d", done, fail)
+	}
+	if spam := findFolder(eng, "[Gmail]/Spam"); spam.Unread != 0 || spam.Total != 0 {
+		t.Fatalf("垃圾邮件全部删除后内存文件夹计数应归零，实际 unread=%d total=%d", spam.Unread, spam.Total)
+	}
+
+	// 2. 批量彻底删除「工作邮件」全部未读邮件
+	done, fail = eng.PermanentDeleteMessagesBatch(context.Background(), initMsgs[3:5], nil)
+	if done != 2 || fail != 0 {
+		t.Fatalf("PermanentDeleteMessagesBatch 失败: done=%d fail=%d", done, fail)
+	}
+	if work := findFolder(eng, "工作邮件"); work.Unread != 0 || work.Total != 0 {
+		t.Fatalf("工作邮件全部彻底删除后计数应归零，实际 unread=%d total=%d", work.Unread, work.Total)
+	}
+
+	// 3. 单封移至废纸篓（INBOX）
+	if err := eng.Trash(context.Background(), acct.ID, "INBOX\x001"); err != nil {
+		t.Fatalf("Trash INBOX failed: %v", err)
+	}
+	if inbox := findFolder(eng, "INBOX"); inbox.Unread != 0 || inbox.Total != 0 {
+		t.Fatalf("INBOX 单封删除后计数应归零，实际 unread=%d total=%d", inbox.Unread, inbox.Total)
+	}
+
+	// 4. 单目录同步发现远端为空目录（无 Folders 返回），校准旧 Unread=4 归零
+	if _, err := eng.SyncAccount(context.Background(), acct.ID, SyncOptions{FolderID: "空目录"}); err != nil {
+		t.Fatalf("SyncAccount 空目录 failed: %v", err)
+	}
+	if emptyDir := findFolder(eng, "空目录"); emptyDir.Unread != 0 || emptyDir.Total != 0 {
+		t.Fatalf("单目录同步为空后 Unread/Total 应归零，实际 unread=%d total=%d", emptyDir.Unread, emptyDir.Total)
+	}
+
+	// 5. 关闭并重启新 Engine，验证 SQLite 持久化后的文件夹未读数全部保持归零
+	eng.Close()
+	eng2, err := NewEngine(st)
+	if err != nil {
+		t.Fatalf("NewEngine reload failed: %v", err)
+	}
+	defer eng2.Close()
+	for _, fid := range []string{"[Gmail]/Spam", "工作邮件", "INBOX", "空目录"} {
+		if f := findFolder(eng2, fid); f.Unread != 0 {
+			t.Fatalf("重启从 SQLite 加载后文件夹 %s 未读数应为 0，实际=%d", fid, f.Unread)
+		}
+	}
+
+	// 6. 验证 IMAPProvider.invalidateFolderCache 清除缓存时间戳
+	imapProv := NewIMAPProvider(acct, AccountSecrets{})
+	imapProv.foldersMu.Lock()
+	imapProv.cachedFolders = initFolders
+	imapProv.foldersAt = time.Now()
+	imapProv.foldersMu.Unlock()
+	imapProv.invalidateFolderCache()
+	imapProv.foldersMu.Lock()
+	gotAt := imapProv.foldersAt
+	imapProv.foldersMu.Unlock()
+	if !gotAt.IsZero() {
+		t.Fatalf("invalidateFolderCache 应清空 foldersAt，实际=%v", gotAt)
+	}
+}

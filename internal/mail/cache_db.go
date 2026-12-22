@@ -1085,8 +1085,9 @@ func replaceAccountFoldersTx(tx *sql.Tx, accountID string, folders []Folder, now
 	return nil
 }
 
-// UpdateFolderSyncState 单独更新指定文件夹的远端总数、UIDVALIDITY 与最近成功同步时间。
-func (m *MailDB) UpdateFolderSyncState(accountID, folderID string, total int, uidValidity uint32, syncedAt time.Time) error {
+// UpdateFolderSyncState 单独更新指定文件夹的远端总数、可选未读数、UIDVALIDITY 与最近成功同步时间。
+// 当 unread >= 0 时一并覆盖该文件夹的未读数，避免单目录同步清空后残留过期远端未读计数。
+func (m *MailDB) UpdateFolderSyncState(accountID, folderID string, total int, unread int, uidValidity uint32, syncedAt time.Time) error {
 	if m == nil || accountID == "" || folderID == "" {
 		return nil
 	}
@@ -1103,12 +1104,47 @@ func (m *MailDB) UpdateFolderSyncState(accountID, folderID string, total int, ui
 	_, err := m.db.Exec(`
 		UPDATE folders
 		SET total = ?,
+		    unread = CASE WHEN ? >= 0 THEN ? ELSE unread END,
 		    uid_validity = CASE WHEN ? > 0 THEN ? ELSE uid_validity END,
 		    last_synced_at = CASE WHEN ? > 0 THEN ? ELSE last_synced_at END,
 		    updated_at = ?
 		WHERE account_id = ? AND id = ?
-	`, total, int64(uidValidity), int64(uidValidity), syncedNs, syncedNs, now, accountID, folderID)
+	`, total, unread, unread, int64(uidValidity), int64(uidValidity), syncedNs, syncedNs, now, accountID, folderID)
 	return err
+}
+
+// UpdateFoldersCounts 在单个事务中批量更新指定账号下受影响文件夹的未读数与邮件总数。
+func (m *MailDB) UpdateFoldersCounts(accountID string, updatedFolders []Folder) error {
+	if m == nil || accountID == "" || len(updatedFolders) == 0 {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.db == nil {
+		return sql.ErrConnDone
+	}
+	tx, err := m.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.Prepare(`UPDATE folders SET unread = ?, total = ?, updated_at = ? WHERE account_id = ? AND id = ?`)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UnixNano()
+	for _, f := range updatedFolders {
+		if f.ID == "" {
+			continue
+		}
+		if _, err := stmt.Exec(f.Unread, f.Total, now, accountID, f.ID); err != nil {
+			_ = stmt.Close()
+			return err
+		}
+	}
+	_ = stmt.Close()
+	return tx.Commit()
 }
 
 // UpsertMessages 在单个事务内批量写入或更新邮件元数据、压缩 HTML 正文、内嵌图索引与 FTS5 索引。

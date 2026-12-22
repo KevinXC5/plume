@@ -185,6 +185,142 @@ func TestSidebarBadgeIndexAccuracy(t *testing.T) {
 			idx.folderUnread[acctFolderKey{acctID: "a1", folderID: "Trash"}],
 			idx.folderUnread[acctFolderKey{acctID: "a1", folderID: "Sent"}])
 	}
+
+	// 已同步且明确为空的目录（LastSyncedAt 非零且 Total == 0）不得回退读取过期远端 Unread
+	syncedEmptyFolders := map[string][]mail.Folder{
+		"a1": {
+			{ID: "[Gmail]/Spam", AccountID: "a1", Name: "垃圾邮件", Role: mail.RoleSpam, Unread: 7, Total: 0, LastSyncedAt: time.Now()},
+			{ID: "未同步目录", AccountID: "a1", Name: "未同步目录", Role: mail.RoleCustom, Unread: 4, Total: 0},
+		},
+	}
+	emptyIdx := computeSidebarBadgeIndex(nil, syncedEmptyFolders)
+	if got := emptyIdx.folderUnread[acctFolderKey{acctID: "a1", folderID: "[Gmail]/Spam"}]; got != 0 {
+		t.Fatalf("已同步空目录不应回退过期远端未读数，实际=%d", got)
+	}
+	if got := emptyIdx.folderUnread[acctFolderKey{acctID: "a1", folderID: "未同步目录"}]; got != 4 {
+		t.Fatalf("未同步目录应保留远端未读数 4，实际=%d", got)
+	}
+	if got := emptyIdx.acctUnread["a1"]; got != 4 {
+		t.Fatalf("账号未读总数应等于可见子目录总和 4，实际=%d", got)
+	}
+}
+
+// TestSpamSelectAllDeleteClearsSidebarUnreadBadges 验证垃圾邮件目录全选删除后，
+// 侧边栏垃圾邮件文件夹未读角标与账号总未读角标立即归零，不会回退显示旧的远端 Folder.Unread。
+func TestSpamSelectAllDeleteClearsSidebarUnreadBadges(t *testing.T) {
+	m := NewMailModel(nil, false)
+	now := time.Now()
+	acct := mail.AccountConfig{
+		ID:       "acct-gmail",
+		Provider: mail.ProviderGmail,
+		Label:    "Gmail",
+		Email:    "demo@gmail.com",
+	}
+	m.accounts.Set([]mail.AccountConfig{acct})
+	m.expandedAcct.Set(map[string]bool{acct.ID: true})
+	m.foldersByAcct.Set(map[string][]mail.Folder{
+		acct.ID: {
+			{ID: "INBOX", AccountID: acct.ID, Name: "收件箱", Role: mail.RoleInbox, Unread: 0, Total: 0, LastSyncedAt: now},
+			{ID: "[Gmail]/Trash", AccountID: acct.ID, Name: "已删除", Role: mail.RoleTrash, Unread: 0, Total: 0, LastSyncedAt: now},
+			{ID: "[Gmail]/Spam", AccountID: acct.ID, Name: "垃圾邮件", Role: mail.RoleSpam, Unread: 7, Total: 7, LastSyncedAt: now},
+		},
+	})
+	spamMsgs := make([]mail.Message, 7)
+	for i := range spamMsgs {
+		spamMsgs[i] = mail.Message{
+			ID:         fmt.Sprintf("%s:spam:%d", acct.ID, i+1),
+			RemoteID:   fmt.Sprintf("[Gmail]/Spam\x00%d", i+1),
+			AccountID:  acct.ID,
+			Provider:   mail.ProviderDemo,
+			Subject:    fmt.Sprintf("推广垃圾邮件 %d", i+1),
+			Date:       now.Add(-time.Duration(i) * time.Minute),
+			Unread:     true,
+			FolderRole: mail.RoleSpam,
+			FolderIDs:  []string{"[Gmail]/Spam"},
+		}
+	}
+	m.messages.Set(spamMsgs)
+	tt := myui.NewTester(BuildAppView(m), 1360, 860)
+	tt.SetScale(2)
+	m.SelectAccountFolder(acct.ID, "[Gmail]/Spam", "垃圾邮件", mail.RoleSpam)
+	tt.Advance(250 * time.Millisecond)
+
+	spamKey := acctFolderKey{acctID: acct.ID, folderID: "[Gmail]/Spam"}
+	if got := m.sidebarBadges.Peek().folderUnread[spamKey]; got != 7 {
+		t.Fatalf("删除前垃圾邮件未读数应为 7，实际=%d", got)
+	}
+	if got := m.sidebarBadges.Peek().acctUnread[acct.ID]; got != 7 {
+		t.Fatalf("删除前 Gmail 账号未读数应为 7，实际=%d", got)
+	}
+
+	// 1. 全选并删除全部 7 封垃圾邮件
+	m.ToggleSelectAllFiltered()
+	batch := m.SelectedBatchMessages()
+	if len(batch) != 7 {
+		t.Fatalf("全选应选中 7 封垃圾邮件，实际=%d", len(batch))
+	}
+	m.DeleteMessages(batch[0])
+	tt.Advance(150 * time.Millisecond)
+
+	if got := len(m.filteredMessages.Peek()); got != 0 {
+		t.Fatalf("全选删除后垃圾邮件列表应为空，实际=%d", got)
+	}
+	if got := m.sidebarBadges.Peek().folderUnread[spamKey]; got != 0 {
+		t.Fatalf("全选删除后垃圾邮件未读角标应归零，实际=%d", got)
+	}
+	if got := m.sidebarBadges.Peek().acctUnread[acct.ID]; got != 0 {
+		t.Fatalf("全选删除后 Gmail 账号未读角标应归零，实际=%d", got)
+	}
+	for _, f := range m.foldersByAcct.Peek()[acct.ID] {
+		if f.ID == "[Gmail]/Spam" && f.Unread != 0 {
+			t.Fatalf("foldersByAcct 中垃圾邮件 Unread 应同步归零，实际=%d", f.Unread)
+		}
+	}
+
+	// 2. 单独测试单封未读邮件删除后立即归零（覆盖 DeleteMessage 路径）
+	singleMsg := mail.Message{
+		ID:         acct.ID + ":spam:single",
+		RemoteID:   "[Gmail]/Spam\x0099",
+		AccountID:  acct.ID,
+		Provider:   mail.ProviderDemo,
+		Subject:    "最后一封垃圾邮件",
+		Date:       now,
+		Unread:     true,
+		FolderRole: mail.RoleSpam,
+		FolderIDs:  []string{"[Gmail]/Spam"},
+	}
+	m.foldersByAcct.Set(map[string][]mail.Folder{
+		acct.ID: {
+			{ID: "INBOX", AccountID: acct.ID, Name: "收件箱", Role: mail.RoleInbox, Unread: 0, Total: 0},
+			{ID: "[Gmail]/Trash", AccountID: acct.ID, Name: "已删除", Role: mail.RoleTrash, Unread: 0, Total: 0},
+			{ID: "[Gmail]/Spam", AccountID: acct.ID, Name: "垃圾邮件", Role: mail.RoleSpam, Unread: 1, Total: 1},
+		},
+	})
+	m.messages.Set([]mail.Message{singleMsg})
+	tt.Advance(100 * time.Millisecond)
+	m.DeleteMessage(singleMsg.ID)
+	tt.Advance(100 * time.Millisecond)
+	if got := m.sidebarBadges.Peek().folderUnread[spamKey]; got != 0 {
+		t.Fatalf("单封删空后垃圾邮件未读角标应归零，实际=%d", got)
+	}
+
+	// 3. 测试彻底删除清空未读邮件后同样归零（覆盖 PermanentDeleteMessages 路径）
+	m.foldersByAcct.Set(map[string][]mail.Folder{
+		acct.ID: {
+			{ID: "INBOX", AccountID: acct.ID, Name: "收件箱", Role: mail.RoleInbox, Unread: 0, Total: 0},
+			{ID: "[Gmail]/Trash", AccountID: acct.ID, Name: "已删除", Role: mail.RoleTrash, Unread: 0, Total: 0},
+			{ID: "[Gmail]/Spam", AccountID: acct.ID, Name: "垃圾邮件", Role: mail.RoleSpam, Unread: 1, Total: 1},
+		},
+	})
+	m.messages.Set([]mail.Message{singleMsg})
+	tt.Advance(100 * time.Millisecond)
+	m.PermanentDeleteMessages(singleMsg)
+	tt.Advance(100 * time.Millisecond)
+	if got := m.sidebarBadges.Peek().folderUnread[spamKey]; got != 0 {
+		t.Fatalf("彻底删空后垃圾邮件未读角标应归零，实际=%d", got)
+	}
+
+	assertZeroSignalViolations(t, tt)
 }
 
 func BenchmarkSidebarBadgesLegacyVsSinglePass(b *testing.B) {

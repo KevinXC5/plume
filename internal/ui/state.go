@@ -2954,6 +2954,7 @@ func (m *MailModel) markMessageAndPeersRead(id string) []mail.Message {
 	next := make([]mail.Message, len(cur))
 	copy(next, cur)
 	var changedTargets []mail.Message
+	var delta folderCountDeltaTracker
 	for i := range next {
 		e := &next[i]
 		if !e.Unread {
@@ -2969,8 +2970,11 @@ func (m *MailModel) markMessageAndPeersRead(id string) []mail.Message {
 			match = true
 		}
 		if match {
+			before := *e
 			e.Unread = false
-			changedTargets = append(changedTargets, *e)
+			after := *e
+			delta.recordTransition(&before, &after)
+			changedTargets = append(changedTargets, after)
 		}
 	}
 	if len(changedTargets) == 0 {
@@ -2978,6 +2982,7 @@ func (m *MailModel) markMessageAndPeersRead(id string) []mail.Message {
 	}
 
 	m.messages.Set(next)
+	m.applyFolderCountDeltas(&delta)
 	if m.engine != nil {
 		for _, t := range changedTargets {
 			if t.Provider != mail.ProviderDemo {
@@ -3006,6 +3011,7 @@ func (m *MailModel) markSingleMessageAndCopiesRead(id string) []mail.Message {
 	next := make([]mail.Message, len(cur))
 	copy(next, cur)
 	var changedTargets []mail.Message
+	var delta folderCountDeltaTracker
 	for i := range next {
 		e := &next[i]
 		if !e.Unread {
@@ -3016,14 +3022,18 @@ func (m *MailModel) markSingleMessageAndCopiesRead(id string) []mail.Message {
 			match = true
 		}
 		if match {
+			before := *e
 			e.Unread = false
-			changedTargets = append(changedTargets, *e)
+			after := *e
+			delta.recordTransition(&before, &after)
+			changedTargets = append(changedTargets, after)
 		}
 	}
 	if len(changedTargets) == 0 {
 		return nil
 	}
 	m.messages.Set(next)
+	m.applyFolderCountDeltas(&delta)
 	if m.engine != nil {
 		for _, t := range changedTargets {
 			if t.Provider != mail.ProviderDemo {
@@ -4124,19 +4134,31 @@ func (m *MailModel) ClearCurrentFolderAll(permanent bool) {
 		snap := m.captureSelectionSnapshot()
 		cur := m.messages.Peek()
 		next := make([]mail.Message, 0, len(cur))
+		var delta folderCountDeltaTracker
 		for _, msg := range cur {
 			if idSet[msg.ID] {
+				before := msg
 				if !effectivePerm {
 					msg.Deleted = true
 					msg.Archived = false
 					msg.FolderRole = mail.RoleTrash
-					next = append(next, msg)
+					if trashID := m.accountFolderIDByRole(msg.AccountID, mail.RoleTrash); trashID != "" {
+						msg.FolderIDs = []string{trashID}
+					} else {
+						msg.FolderIDs = nil
+					}
+					after := msg
+					delta.recordTransition(&before, &after)
+					next = append(next, after)
+				} else {
+					delta.recordTransition(&before, nil)
 				}
 				continue
 			}
 			next = append(next, msg)
 		}
 		m.messages.Set(next)
+		m.applyFolderCountDeltas(&delta)
 		m.ClearMultiSelection()
 		m.selectNextAfterRemoval(snap, idSet)
 		m.flashListToolbarConfirm("clear-folder")
@@ -4421,15 +4443,20 @@ func (m *MailModel) mutateMessage(id string, fn func(e *mail.Message)) bool {
 	next := make([]mail.Message, len(cur))
 	copy(next, cur)
 	changed := false
+	var delta folderCountDeltaTracker
 	for i := range next {
 		if next[i].ID == id {
+			before := next[i]
 			fn(&next[i])
+			after := next[i]
+			delta.recordTransition(&before, &after)
 			changed = true
 			break
 		}
 	}
 	if changed {
 		m.messages.Set(next)
+		m.applyFolderCountDeltas(&delta)
 	}
 	return changed
 }
@@ -4579,6 +4606,7 @@ func (m *MailModel) DeleteMessage(id string) {
 			cancel()
 			if err != nil {
 				log.Printf("[mail] 移至废纸篓失败 (%s): %s", target.ID, applog.Sanitize(err.Error()))
+				m.reloadFromEngine()
 				m.dispatch(func() {
 					m.Notify("移至废纸篓失败：" + err.Error())
 				})
@@ -8112,6 +8140,7 @@ func (m *MailModel) SetMessagesRead(targets []mail.Message, read bool) {
 	expandedTargets := make([]mail.Message, 0, len(targets))
 	matchedIDs := make(map[string]bool, len(targets))
 	wantUnread := !read
+	var delta folderCountDeltaTracker
 	for i := range next {
 		match := idSet[next[i].ID]
 		if !match {
@@ -8120,12 +8149,16 @@ func (m *MailModel) SetMessagesRead(targets []mail.Message, read bool) {
 			}
 		}
 		if match {
+			before := next[i]
 			next[i].Unread = wantUnread
+			after := next[i]
+			delta.recordTransition(&before, &after)
 			matchedIDs[next[i].ID] = true
-			expandedTargets = append(expandedTargets, next[i])
+			expandedTargets = append(expandedTargets, after)
 		}
 	}
 	m.messages.Set(next)
+	m.applyFolderCountDeltas(&delta)
 	if read {
 		m.removeUnreadSticky(matchedIDs)
 	}
@@ -8214,12 +8247,17 @@ func (m *MailModel) ArchiveMessages(primary mail.Message) {
 	cur := m.messages.Peek()
 	next := make([]mail.Message, len(cur))
 	copy(next, cur)
+	var delta folderCountDeltaTracker
 	for i := range next {
 		if idSet[next[i].ID] {
+			before := next[i]
 			next[i].Archived = true
+			after := next[i]
+			delta.recordTransition(&before, &after)
 		}
 	}
 	m.messages.Set(next)
+	m.applyFolderCountDeltas(&delta)
 	m.ClearMultiSelection()
 	m.ensureSelectionVisible()
 	if m.engine != nil {
@@ -8269,10 +8307,13 @@ func (m *MailModel) DeleteMessages(primary mail.Message) {
 	}
 	cur := m.messages.Peek()
 	next := make([]mail.Message, 0, len(cur))
+	var delta folderCountDeltaTracker
 	for _, item := range cur {
 		if idSet[item.ID] {
+			before := item
 			// 若原邮件已在废纸篓中，直接从本地列表移除（与云端 Trash 行为一致）
 			if item.Deleted || item.FolderRole == mail.RoleTrash {
+				delta.recordTransition(&before, nil)
 				continue
 			}
 			item.Deleted = true
@@ -8283,10 +8324,13 @@ func (m *MailModel) DeleteMessages(primary mail.Message) {
 			} else {
 				item.FolderIDs = nil
 			}
+			after := item
+			delta.recordTransition(&before, &after)
 		}
 		next = append(next, item)
 	}
 	m.messages.Set(next)
+	m.applyFolderCountDeltas(&delta)
 	m.ClearMultiSelection()
 	m.selectNextAfterRemoval(snap, idSet)
 	if m.engine != nil {
@@ -8307,6 +8351,7 @@ func (m *MailModel) DeleteMessages(primary mail.Message) {
 				m.syncAccountTrashFolderSilent(acctID)
 			}
 			if failedCount > 0 {
+				m.reloadFromEngine()
 				m.dispatch(func() {
 					m.Notify(fmt.Sprintf("%d 封邮件移至废纸篓失败，请稍后重试", failedCount))
 				})
@@ -8391,16 +8436,21 @@ func (m *MailModel) RestoreMessages(primary mail.Message) {
 
 	cur := m.messages.Peek()
 	next := make([]mail.Message, 0, len(cur))
+	var delta folderCountDeltaTracker
 	for _, item := range cur {
 		if p, ok := planByID[item.ID]; ok {
+			before := item
 			item.Deleted = false
 			item.Archived = p.role == mail.RoleArchive
 			item.FolderRole = p.role
 			item.FolderIDs = []string{p.folderID}
+			after := item
+			delta.recordTransition(&before, &after)
 		}
 		next = append(next, item)
 	}
 	m.messages.Set(next)
+	m.applyFolderCountDeltas(&delta)
 	m.ClearMultiSelection()
 	m.ensureSelectionVisible()
 
@@ -8464,12 +8514,17 @@ func (m *MailModel) PermanentDeleteMessages(primary mail.Message) {
 	}
 	cur := m.messages.Peek()
 	kept := make([]mail.Message, 0, len(cur))
+	var delta folderCountDeltaTracker
 	for _, item := range cur {
 		if !idSet[item.ID] {
 			kept = append(kept, item)
+		} else {
+			before := item
+			delta.recordTransition(&before, nil)
 		}
 	}
 	m.messages.Set(kept)
+	m.applyFolderCountDeltas(&delta)
 	m.ClearMultiSelection()
 	m.selectNextAfterRemoval(snap, idSet)
 	if m.engine != nil {
@@ -8487,6 +8542,7 @@ func (m *MailModel) PermanentDeleteMessages(primary mail.Message) {
 			}()
 			_, failedCount := m.engine.PermanentDeleteMessagesBatch(ctx, cpTargets, nil)
 			if failedCount > 0 {
+				m.reloadFromEngine()
 				m.dispatch(func() {
 					m.Notify(fmt.Sprintf("%d 封邮件彻底删除失败，请稍后重试", failedCount))
 				})
@@ -8513,14 +8569,19 @@ func (m *MailModel) MarkMessagesSpam(primary mail.Message) {
 	cur := m.messages.Peek()
 	next := make([]mail.Message, len(cur))
 	copy(next, cur)
+	var delta folderCountDeltaTracker
 	for i := range next {
 		if idSet[next[i].ID] {
+			before := next[i]
 			next[i].Unread = false
 			next[i].FolderRole = mail.RoleSpam
 			next[i].Archived = false
+			after := next[i]
+			delta.recordTransition(&before, &after)
 		}
 	}
 	m.messages.Set(next)
+	m.applyFolderCountDeltas(&delta)
 	m.ClearMultiSelection()
 	m.ensureSelectionVisible()
 	if m.engine != nil {
@@ -8559,13 +8620,18 @@ func (m *MailModel) MarkMessagesPromotion(primary mail.Message) {
 	cur := m.messages.Peek()
 	next := make([]mail.Message, len(cur))
 	copy(next, cur)
+	var delta folderCountDeltaTracker
 	for i := range next {
 		if idSet[next[i].ID] {
+			before := next[i]
 			next[i].Unread = false
 			next[i].Archived = true
+			after := next[i]
+			delta.recordTransition(&before, &after)
 		}
 	}
 	m.messages.Set(next)
+	m.applyFolderCountDeltas(&delta)
 	m.ClearMultiSelection()
 	m.ensureSelectionVisible()
 	if m.engine != nil {
@@ -8759,17 +8825,31 @@ func (m *MailModel) ExecuteCleanup(permanent bool) {
 		snap := m.captureSelectionSnapshot()
 		cur := m.messages.Peek()
 		kept := make([]mail.Message, 0, len(cur))
+		var delta folderCountDeltaTracker
 		for _, msg := range cur {
 			if sel[msg.ID] {
+				before := msg
 				if !permanent {
 					msg.Deleted = true
-					kept = append(kept, msg)
+					msg.Archived = false
+					msg.FolderRole = mail.RoleTrash
+					if trashID := m.accountFolderIDByRole(msg.AccountID, mail.RoleTrash); trashID != "" {
+						msg.FolderIDs = []string{trashID}
+					} else {
+						msg.FolderIDs = nil
+					}
+					after := msg
+					delta.recordTransition(&before, &after)
+					kept = append(kept, after)
+				} else {
+					delta.recordTransition(&before, nil)
 				}
 				continue
 			}
 			kept = append(kept, msg)
 		}
 		m.messages.Set(kept)
+		m.applyFolderCountDeltas(&delta)
 		m.cleanupSelectedIDs.Set(map[string]bool{})
 		m.selectNextAfterRemoval(snap, sel)
 		m.Notify(fmt.Sprintf("已清理 %d 封邮件，预计释放 %s", len(targets), mail.FormatByteSize(totalBytes)))

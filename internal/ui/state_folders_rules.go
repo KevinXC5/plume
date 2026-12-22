@@ -214,15 +214,20 @@ func (m *MailModel) MoveMessagesToFolder(primary mail.Message, destFolder mail.F
 	cur := m.messages.Peek()
 	next := make([]mail.Message, len(cur))
 	copy(next, cur)
+	var delta folderCountDeltaTracker
 	for i := range next {
 		if idSet[next[i].ID] {
+			before := next[i]
 			next[i].Deleted = destFolder.Role == mail.RoleTrash
 			next[i].Archived = destFolder.Role == mail.RoleArchive
 			next[i].FolderRole = destFolder.Role
 			next[i].FolderIDs = []string{destFolder.ID}
+			after := next[i]
+			delta.recordTransition(&before, &after)
 		}
 	}
 	m.messages.Set(next)
+	m.applyFolderCountDeltas(&delta)
 	m.ClearMultiSelection()
 	m.ensureSelectionVisible()
 
@@ -768,6 +773,170 @@ func folderShowsUnreadBadge(role mail.FolderRole) bool {
 	}
 }
 
+// folderCountDeltaTracker 追踪一组邮件乐观变更前后对各文件夹 Unread 与 Total 的净差值，
+// 防止删空、移空或归档清空某文件夹后，侧边栏误回退读取过期的远端 Folder.Unread。
+type folderCountDeltaTracker struct {
+	unread map[acctFolderKey]int
+	total  map[acctFolderKey]int
+}
+
+func msgCountsForFolderUnreadBadge(msg mail.Message) bool {
+	isSnoozed := !msg.SnoozedUntil.IsZero()
+	return msg.Unread && !msg.Deleted && !msg.Archived &&
+		!(isSnoozed && msg.FolderRole == mail.RoleInbox) &&
+		folderShowsUnreadBadge(msg.FolderRole)
+}
+
+func msgFolderIDsForBadge(msg mail.Message) []string {
+	if len(msg.FolderIDs) > 0 {
+		out := make([]string, 0, len(msg.FolderIDs))
+		seen := make(map[string]struct{}, len(msg.FolderIDs))
+		for _, fid := range msg.FolderIDs {
+			fid = strings.TrimSpace(fid)
+			if fid == "" {
+				continue
+			}
+			low := strings.ToLower(fid)
+			if _, ok := seen[low]; ok {
+				continue
+			}
+			seen[low] = struct{}{}
+			out = append(out, fid)
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	if idx := strings.IndexByte(msg.RemoteID, 0); idx > 0 {
+		if box := strings.TrimSpace(msg.RemoteID[:idx]); box != "" {
+			return []string{box}
+		}
+	}
+	return nil
+}
+
+func (t *folderCountDeltaTracker) recordTransition(before, after *mail.Message) {
+	if t == nil {
+		return
+	}
+	if before != nil && before.AccountID != "" {
+		beforeUnread := msgCountsForFolderUnreadBadge(*before)
+		for _, fid := range msgFolderIDsForBadge(*before) {
+			fk := acctFolderKey{acctID: before.AccountID, folderID: fid}
+			if t.total == nil {
+				t.total = make(map[acctFolderKey]int, 4)
+			}
+			t.total[fk]--
+			if beforeUnread {
+				if t.unread == nil {
+					t.unread = make(map[acctFolderKey]int, 4)
+				}
+				t.unread[fk]--
+			}
+		}
+	}
+	if after != nil && after.AccountID != "" {
+		afterUnread := msgCountsForFolderUnreadBadge(*after)
+		for _, fid := range msgFolderIDsForBadge(*after) {
+			fk := acctFolderKey{acctID: after.AccountID, folderID: fid}
+			if t.total == nil {
+				t.total = make(map[acctFolderKey]int, 4)
+			}
+			t.total[fk]++
+			if afterUnread {
+				if t.unread == nil {
+					t.unread = make(map[acctFolderKey]int, 4)
+				}
+				t.unread[fk]++
+			}
+		}
+	}
+}
+
+// applyFolderCountDeltas 将乐观邮件变更产生的文件夹未读/总数差值即时应用到 foldersByAcct。
+func (m *MailModel) applyFolderCountDeltas(tracker *folderCountDeltaTracker) {
+	if m == nil || tracker == nil || (len(tracker.unread) == 0 && len(tracker.total) == 0) {
+		return
+	}
+	curMap := m.foldersByAcct.Peek()
+	if len(curMap) == 0 {
+		return
+	}
+	touchedAccts := make(map[string]struct{}, 2)
+	for fk, d := range tracker.unread {
+		if d != 0 {
+			touchedAccts[fk.acctID] = struct{}{}
+		}
+	}
+	for fk, d := range tracker.total {
+		if d != 0 {
+			touchedAccts[fk.acctID] = struct{}{}
+		}
+	}
+	if len(touchedAccts) == 0 {
+		return
+	}
+	resolveDelta := func(deltas map[acctFolderKey]int, acctID, folderID string) int {
+		if len(deltas) == 0 {
+			return 0
+		}
+		if d, ok := deltas[acctFolderKey{acctID: acctID, folderID: folderID}]; ok {
+			return d
+		}
+		sum := 0
+		for fk, v := range deltas {
+			if v != 0 && fk.acctID == acctID && strings.EqualFold(fk.folderID, folderID) {
+				sum += v
+			}
+		}
+		return sum
+	}
+
+	var nextMap map[string][]mail.Folder
+	for acctID := range touchedAccts {
+		folders := curMap[acctID]
+		if len(folders) == 0 {
+			continue
+		}
+		var nextFolders []mail.Folder
+		for i := range folders {
+			ud := resolveDelta(tracker.unread, acctID, folders[i].ID)
+			td := resolveDelta(tracker.total, acctID, folders[i].ID)
+			if ud == 0 && td == 0 {
+				continue
+			}
+			nextUnread := folders[i].Unread + ud
+			if nextUnread < 0 {
+				nextUnread = 0
+			}
+			nextTotal := folders[i].Total + td
+			if nextTotal < 0 {
+				nextTotal = 0
+			}
+			if nextUnread == folders[i].Unread && nextTotal == folders[i].Total {
+				continue
+			}
+			if nextFolders == nil {
+				nextFolders = append([]mail.Folder(nil), folders...)
+			}
+			nextFolders[i].Unread = nextUnread
+			nextFolders[i].Total = nextTotal
+		}
+		if nextFolders != nil {
+			if nextMap == nil {
+				nextMap = make(map[string][]mail.Folder, len(curMap))
+				for k, v := range curMap {
+					nextMap[k] = v
+				}
+			}
+			nextMap[acctID] = nextFolders
+		}
+	}
+	if nextMap != nil {
+		m.foldersByAcct.Set(nextMap)
+	}
+}
+
 // computeSidebarBadgeIndex 单趟线性扫描汇总全部快捷视图、账号及文件夹的未读与徽章计数，
 // 使用零分配结构体复合键消除热循环内的字符串拼接与重复扫描，将时间复杂度从 O((A+F+4)*N) 降至 O(N)。
 func computeSidebarBadgeIndex(msgs []mail.Message, foldersByAcct map[string][]mail.Folder) sidebarBadgeIndex {
@@ -903,6 +1072,9 @@ func computeSidebarBadgeIndex(msgs []mail.Message, foldersByAcct map[string][]ma
 			case (low == "inbox" && acctInboxSynced[acctID]) || syncedLower[lowKey]:
 				// 大小写不一致但本地已同步该目录时以本地精确计数为准，避免叠加过期远端 UNSEEN
 				unread = localUnreadLower[lowKey]
+			case !f.LastSyncedAt.IsZero() && f.Total == 0:
+				// 已同步且明确为空的文件夹不得回退读取过期的远端 UNSEEN 计数
+				unread = 0
 			case f.Unread > 0:
 				unread = f.Unread
 			}

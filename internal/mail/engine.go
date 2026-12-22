@@ -1325,6 +1325,7 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 		foldersToSave    []Folder
 		updateFolders    bool
 		updateSingleMeta bool
+		singleMetaUnread = -1
 		deleteIDs        []string
 	)
 	e.mu.Lock()
@@ -1417,6 +1418,29 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 			e.messages[accountID] = nextMsgs
 			deleteIDs = diffRemovedMessageIDs(prevMsgs, nextMsgs)
 			e.lastFolderSync[flightKey] = res.SyncedAt
+			// 当本地已完整同步当前目录（无更早历史页，或远端明确为空）时，以最新本地状态校准该目录未读数，
+			// 避免服务器未返回全量 LIST-STATUS 或缓存滞后时残留过期的 Folder.Unread。
+			if !res.HasMore || (res.TotalMessages == 0 && len(res.Messages) == 0) {
+				exactUnread := countFolderUnreadInMessages(nextMsgs, targetBox)
+				if cur := e.folders[accountID]; len(cur) > 0 {
+					for i := range cur {
+						if strings.EqualFold(cur[i].ID, targetBox) {
+							if cur[i].Unread != exactUnread {
+								cp := append([]Folder(nil), cur...)
+								cp[i].Unread = exactUnread
+								e.folders[accountID] = cp
+								if updateFolders {
+									foldersToSave = append([]Folder(nil), cp...)
+								}
+							}
+							if updateSingleMeta {
+								singleMetaUnread = exactUnread
+							}
+							break
+						}
+					}
+				}
+			}
 			if res.TotalMessages == 0 || len(res.Messages) == 0 {
 				page.OldestSeq = res.OldestSeq
 				page.OldestUID = resOldestUID
@@ -1451,7 +1475,7 @@ func (e *Engine) SyncAccount(ctx context.Context, accountID string, opts SyncOpt
 		}
 	}
 	if e.db != nil && updateSingleMeta {
-		if err := e.db.UpdateFolderSyncState(accountID, targetBox, int(res.TotalMessages), res.UIDValidity, res.SyncedAt); err != nil {
+		if err := e.db.UpdateFolderSyncState(accountID, targetBox, int(res.TotalMessages), singleMetaUnread, res.UIDValidity, res.SyncedAt); err != nil {
 			log.Printf("[mail] 更新 SQLite 文件夹同步状态失败 (account=%s, folder=%s): %v", accountID, targetBox, err)
 		}
 	}
@@ -2323,6 +2347,143 @@ func applyFolderUnreadDelta(folders []Folder, deltas map[string]int) {
 	}
 }
 
+func messageCountsForFolderUnread(m Message) bool {
+	return m.Unread && !m.Deleted && !m.Archived
+}
+
+func messageFolderIDsForCount(m Message) []string {
+	if len(m.FolderIDs) > 0 {
+		out := make([]string, 0, len(m.FolderIDs))
+		seen := make(map[string]struct{}, len(m.FolderIDs))
+		for _, fid := range m.FolderIDs {
+			fid = strings.TrimSpace(fid)
+			if fid == "" {
+				continue
+			}
+			low := strings.ToLower(fid)
+			if _, ok := seen[low]; ok {
+				continue
+			}
+			seen[low] = struct{}{}
+			out = append(out, fid)
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	if box, _, err := splitRemoteID(m.RemoteID); err == nil && strings.TrimSpace(box) != "" {
+		return []string{strings.TrimSpace(box)}
+	}
+	return nil
+}
+
+func recordFolderDeltaTransition(unreadDeltas, totalDeltas map[string]int, before, after *Message) {
+	if before != nil {
+		beforeUnread := messageCountsForFolderUnread(*before)
+		for _, fid := range messageFolderIDsForCount(*before) {
+			totalDeltas[fid]--
+			if beforeUnread {
+				unreadDeltas[fid]--
+			}
+		}
+	}
+	if after != nil {
+		afterUnread := messageCountsForFolderUnread(*after)
+		for _, fid := range messageFolderIDsForCount(*after) {
+			totalDeltas[fid]++
+			if afterUnread {
+				unreadDeltas[fid]++
+			}
+		}
+	}
+}
+
+func countFolderUnreadInMessages(msgs []Message, folderID string) int {
+	target := strings.TrimSpace(folderID)
+	if target == "" {
+		return 0
+	}
+	unread := 0
+	for i := range msgs {
+		m := &msgs[i]
+		if !messageCountsForFolderUnread(*m) {
+			continue
+		}
+		for _, fid := range m.FolderIDs {
+			if strings.EqualFold(strings.TrimSpace(fid), target) {
+				unread++
+				break
+			}
+		}
+	}
+	return unread
+}
+
+// applyFolderCountDeltasLocked 在持有 e.mu 时按净差值更新指定账号受影响文件夹的 Unread / Total，
+// 返回发生变更的文件夹切片供锁外落盘 SQLite。
+func (e *Engine) applyFolderCountDeltasLocked(accountID string, unreadDeltas, totalDeltas map[string]int) []Folder {
+	if len(unreadDeltas) == 0 && len(totalDeltas) == 0 {
+		return nil
+	}
+	folders := e.folders[accountID]
+	if len(folders) == 0 {
+		return nil
+	}
+	resolveDelta := func(m map[string]int, folderID string) int {
+		if d, ok := m[folderID]; ok {
+			return d
+		}
+		total := 0
+		for k, v := range m {
+			if v != 0 && strings.EqualFold(k, folderID) {
+				total += v
+			}
+		}
+		return total
+	}
+	var (
+		nextFolders []Folder
+		updated     []Folder
+	)
+	for i := range folders {
+		ud := resolveDelta(unreadDeltas, folders[i].ID)
+		td := resolveDelta(totalDeltas, folders[i].ID)
+		if ud == 0 && td == 0 {
+			continue
+		}
+		nextUnread := folders[i].Unread + ud
+		if nextUnread < 0 {
+			nextUnread = 0
+		}
+		nextTotal := folders[i].Total + td
+		if nextTotal < 0 {
+			nextTotal = 0
+		}
+		if nextUnread == folders[i].Unread && nextTotal == folders[i].Total {
+			continue
+		}
+		if nextFolders == nil {
+			nextFolders = append([]Folder(nil), folders...)
+		}
+		nextFolders[i].Unread = nextUnread
+		nextFolders[i].Total = nextTotal
+		updated = append(updated, nextFolders[i])
+	}
+	if nextFolders != nil {
+		e.folders[accountID] = nextFolders
+	}
+	return updated
+}
+
+func (e *Engine) persistFolderCounts(accountID string, updatedFolders []Folder) {
+	if e.db == nil || len(updatedFolders) == 0 {
+		return
+	}
+	if err := e.db.UpdateFoldersCounts(accountID, updatedFolders); err != nil {
+		log.Printf("[mail] 更新 SQLite 文件夹未读计数失败 (account=%s): %v", accountID, err)
+	}
+}
+
 // mergeFolderSyncMetadata 将已有文件夹缓存中的 UIDValidity / LastSyncedAt / Total 合并进新拉取的目录列表，
 // 并对本次刚完成常规同步的 targetBox 写入最新同步时间戳、远端总数与 UIDVALIDITY。
 func mergeFolderSyncMetadata(prev, incoming []Folder, targetBox string, res *SyncResult, recordTargetSync bool) []Folder {
@@ -2968,19 +3129,30 @@ func (e *Engine) updateCachedMessagesBatch(accountID string, remoteIDs []string,
 		return
 	}
 
-	var updated []Message
+	var (
+		updated        []Message
+		updatedFolders []Folder
+	)
 	e.mu.Lock()
 	list := e.messages[accountID]
 	if len(list) > 0 {
+		unreadDeltas := make(map[string]int)
+		totalDeltas := make(map[string]int)
 		next := make([]Message, len(list))
 		copy(next, list)
 		for i := range next {
-			if targetSet[next[i].RemoteID] && mutate(&next[i]) {
-				updated = append(updated, next[i])
+			if targetSet[next[i].RemoteID] {
+				before := next[i]
+				if mutate(&next[i]) {
+					after := next[i]
+					recordFolderDeltaTransition(unreadDeltas, totalDeltas, &before, &after)
+					updated = append(updated, after)
+				}
 			}
 		}
 		if len(updated) > 0 {
 			e.messages[accountID] = next
+			updatedFolders = e.applyFolderCountDeltasLocked(accountID, unreadDeltas, totalDeltas)
 			e.bumpDataVersion()
 		}
 	}
@@ -2989,6 +3161,7 @@ func (e *Engine) updateCachedMessagesBatch(accountID string, remoteIDs []string,
 	if len(updated) > 0 && e.db != nil {
 		_ = e.db.UpdateMessagesFlagsBatch(updated)
 	}
+	e.persistFolderCounts(accountID, updatedFolders)
 }
 
 func (e *Engine) Unarchive(ctx context.Context, accountID, remoteID string) error {
@@ -3354,14 +3527,20 @@ func (e *Engine) updateCachedMessage(accountID, remoteID string, mutate func(*Me
 	next := make([]Message, 0, len(list))
 	var updatedMsgs []Message
 	var removedIDs []string
+	unreadDeltas := make(map[string]int)
+	totalDeltas := make(map[string]int)
 	for _, m := range list {
 		if m.RemoteID == remoteID {
 			changed = true
+			before := m
 			if mutate(&m) {
-				next = append(next, m)
-				updatedMsgs = append(updatedMsgs, m)
+				after := m
+				recordFolderDeltaTransition(unreadDeltas, totalDeltas, &before, &after)
+				next = append(next, after)
+				updatedMsgs = append(updatedMsgs, after)
 			} else {
-				removedIDs = append(removedIDs, m.ID)
+				recordFolderDeltaTransition(unreadDeltas, totalDeltas, &before, nil)
+				removedIDs = append(removedIDs, before.ID)
 			}
 			continue
 		}
@@ -3372,6 +3551,7 @@ func (e *Engine) updateCachedMessage(accountID, remoteID string, mutate func(*Me
 		return
 	}
 	e.messages[accountID] = next
+	updatedFolders := e.applyFolderCountDeltasLocked(accountID, unreadDeltas, totalDeltas)
 	e.bumpDataVersion()
 	e.mu.Unlock()
 
@@ -3383,6 +3563,7 @@ func (e *Engine) updateCachedMessage(accountID, remoteID string, mutate func(*Me
 			_ = e.db.DeleteMessagesByIDs(removedIDs)
 		}
 	}
+	e.persistFolderCounts(accountID, updatedFolders)
 }
 
 // SetOnNewMail 注册新邮件实时到达回调，由 IMAP IDLE 推送触发后在后台 goroutine 中调用。
@@ -4116,16 +4297,29 @@ func (e *Engine) PermanentDeleteMessage(ctx context.Context, msg Message) error 
 	e.mu.Lock()
 	cur := e.messages[msg.AccountID]
 	kept := make([]Message, 0, len(cur))
+	unreadDeltas := make(map[string]int)
+	totalDeltas := make(map[string]int)
+	removedAny := false
 	for _, it := range cur {
 		if it.ID != msg.ID {
 			kept = append(kept, it)
+		} else {
+			removedAny = true
+			before := it
+			recordFolderDeltaTransition(unreadDeltas, totalDeltas, &before, nil)
 		}
 	}
 	e.messages[msg.AccountID] = kept
+	var updatedFolders []Folder
+	if removedAny {
+		updatedFolders = e.applyFolderCountDeltasLocked(msg.AccountID, unreadDeltas, totalDeltas)
+		e.bumpDataVersion()
+	}
 	e.mu.Unlock()
 	if e.db != nil {
 		_ = e.db.DeleteMessageByID(msg.ID)
 	}
+	e.persistFolderCounts(msg.AccountID, updatedFolders)
 	return nil
 }
 
@@ -4424,18 +4618,31 @@ func (e *Engine) removeCachedMessagesByID(accountID string, ids []string) {
 	e.mu.Lock()
 	cur := e.messages[accountID]
 	kept := make([]Message, 0, len(cur))
+	unreadDeltas := make(map[string]int)
+	totalDeltas := make(map[string]int)
+	removedAny := false
 	for _, m := range cur {
 		if !idSet[m.ID] {
 			kept = append(kept, m)
+		} else {
+			removedAny = true
+			before := m
+			recordFolderDeltaTransition(unreadDeltas, totalDeltas, &before, nil)
 		}
 	}
 	e.messages[accountID] = kept
+	var updatedFolders []Folder
+	if removedAny {
+		updatedFolders = e.applyFolderCountDeltasLocked(accountID, unreadDeltas, totalDeltas)
+		e.bumpDataVersion()
+	}
 	e.mu.Unlock()
 	if e.db != nil {
 		if err := e.db.ApplySyncBatch(accountID, nil, false, nil, ids); err != nil {
 			log.Printf("[mail] 批量删除 SQLite 邮件缓存失败 (account=%s): %v", accountID, err)
 		}
 	}
+	e.persistFolderCounts(accountID, updatedFolders)
 }
 
 func (e *Engine) applyTrashedBatchLocal(accountID string, remoteIDs []string, trashFolderID string) {
@@ -4447,20 +4654,25 @@ func (e *Engine) applyTrashedBatchLocal(accountID string, remoteIDs []string, tr
 		remSet[rid] = true
 	}
 	var (
-		updated   []Message
-		deleteIDs []string
-		movedMsgs []Message
+		updated        []Message
+		deleteIDs      []string
+		movedMsgs      []Message
+		updatedFolders []Folder
 	)
 	e.mu.Lock()
 	cur := e.messages[accountID]
 	next := make([]Message, 0, len(cur))
+	unreadDeltas := make(map[string]int)
+	totalDeltas := make(map[string]int)
 	for _, m := range cur {
 		if !remSet[m.RemoteID] {
 			next = append(next, m)
 			continue
 		}
+		before := m
 		// 已在废纸篓中的邮件已从云端彻底清除，直接移出本地缓存
 		if m.Deleted || m.FolderRole == RoleTrash {
+			recordFolderDeltaTransition(unreadDeltas, totalDeltas, &before, nil)
 			deleteIDs = append(deleteIDs, m.ID)
 			continue
 		}
@@ -4472,11 +4684,14 @@ func (e *Engine) applyTrashedBatchLocal(accountID string, remoteIDs []string, tr
 		} else {
 			m.FolderIDs = nil
 		}
-		next = append(next, m)
-		updated = append(updated, m)
-		movedMsgs = append(movedMsgs, m)
+		after := m
+		recordFolderDeltaTransition(unreadDeltas, totalDeltas, &before, &after)
+		next = append(next, after)
+		updated = append(updated, after)
+		movedMsgs = append(movedMsgs, after)
 	}
 	e.messages[accountID] = next
+	updatedFolders = e.applyFolderCountDeltasLocked(accountID, unreadDeltas, totalDeltas)
 	e.bumpDataVersion()
 	e.mu.Unlock()
 
@@ -4497,6 +4712,7 @@ func (e *Engine) applyTrashedBatchLocal(accountID string, remoteIDs []string, tr
 			}
 		}
 	}
+	e.persistFolderCounts(accountID, updatedFolders)
 }
 
 type clearFolderAllProvider interface {

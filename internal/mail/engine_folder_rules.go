@@ -528,20 +528,32 @@ func (e *Engine) applyMovedMessagesLocally(accountID string, movedRemoteIDs []st
 	}
 	targetRole := e.folderRoleByID(accountID, destFolderID)
 
-	var updated []Message
+	var (
+		updated        []Message
+		updatedFolders []Folder
+	)
 	e.mu.Lock()
 	list := e.messages[accountID]
+	unreadDeltas := make(map[string]int)
+	totalDeltas := make(map[string]int)
 	for i := range list {
 		if _, ok := movedSet[list[i].RemoteID]; !ok {
 			continue
 		}
+		before := list[i]
 		list[i].Deleted = targetRole == RoleTrash
 		list[i].Archived = targetRole == RoleArchive
 		list[i].FolderRole = targetRole
 		list[i].FolderIDs = []string{destFolderID}
-		updated = append(updated, list[i])
+		after := list[i]
+		recordFolderDeltaTransition(unreadDeltas, totalDeltas, &before, &after)
+		updated = append(updated, after)
 	}
 	e.messages[accountID] = list
+	if len(updated) > 0 {
+		updatedFolders = e.applyFolderCountDeltasLocked(accountID, unreadDeltas, totalDeltas)
+		e.bumpDataVersion()
+	}
 	e.mu.Unlock()
 
 	for _, m := range updated {
@@ -550,6 +562,7 @@ func (e *Engine) applyMovedMessagesLocally(accountID string, movedRemoteIDs []st
 	if e.db != nil && len(updated) > 0 {
 		_ = e.db.UpdateMessagesFlagsBatch(updated)
 	}
+	e.persistFolderCounts(accountID, updatedFolders)
 	e.invalidateFolderSyncCooldown(accountID, destFolderID)
 	for box := range srcBoxes {
 		e.invalidateFolderSyncCooldown(accountID, box)

@@ -739,6 +739,12 @@ func (p *IMAPProvider) TestConnection(ctx context.Context) error {
 	})
 }
 
+func (p *IMAPProvider) invalidateFolderCache() {
+	p.foldersMu.Lock()
+	p.foldersAt = time.Time{}
+	p.foldersMu.Unlock()
+}
+
 func (p *IMAPProvider) listFoldersLocked(c *imapclient.Client, forceRefresh bool, allowStale bool) ([]Folder, error) {
 	p.foldersMu.Lock()
 	if !forceRefresh && len(p.cachedFolders) > 0 && (allowStale || time.Since(p.foldersAt) < imapFolderCacheTTL) {
@@ -1923,13 +1929,21 @@ func (p *IMAPProvider) storeFlag(ctx context.Context, remoteID string, flag imap
 }
 
 func (p *IMAPProvider) SetRead(ctx context.Context, remoteID string, read bool) error {
-	return p.storeFlag(ctx, remoteID, imap.FlagSeen, read)
+	err := p.storeFlag(ctx, remoteID, imap.FlagSeen, read)
+	if err == nil {
+		p.invalidateFolderCache()
+	}
+	return err
 }
 
 // SetReadBatch 按文件夹聚合 UID，单次 SELECT 后按每批 100 封使用 UID STORE 批量标记已读/未读，
 // 返回本次已成功确认提交到远端的 remoteID 列表，大幅降低批量标已读的网络往返与丢单风险。
 func (p *IMAPProvider) SetReadBatch(ctx context.Context, remoteIDs []string, read bool) ([]string, error) {
-	return p.storeFlagBatch(ctx, remoteIDs, imap.FlagSeen, read)
+	done, err := p.storeFlagBatch(ctx, remoteIDs, imap.FlagSeen, read)
+	if len(done) > 0 {
+		p.invalidateFolderCache()
+	}
+	return done, err
 }
 
 // SetStarredBatch 按文件夹聚合 UID，单次 SELECT 后按每批 100 封使用 UID STORE 批量设置或取消红旗标记。
@@ -2109,6 +2123,9 @@ func (p *IMAPProvider) ArchiveBatch(ctx context.Context, remoteIDs []string) ([]
 		}
 		return nil
 	})
+	if len(succeeded) > 0 {
+		p.invalidateFolderCache()
+	}
 	if err != nil {
 		return succeeded, err
 	}
@@ -2120,7 +2137,7 @@ func (p *IMAPProvider) Archive(ctx context.Context, remoteID string) error {
 	if err != nil {
 		return err
 	}
-	return p.withPriorityClient(ctx, func(c *imapclient.Client) error {
+	err = p.withPriorityClient(ctx, func(c *imapclient.Client) error {
 		acct := p.accountConfig()
 		var archiveBox string
 		if acct.Provider != ProviderGmail {
@@ -2148,6 +2165,10 @@ func (p *IMAPProvider) Archive(ctx context.Context, remoteID string) error {
 			Flags:  []imap.Flag{imap.FlagSeen},
 		}, nil).Close()
 	})
+	if err == nil {
+		p.invalidateFolderCache()
+	}
+	return err
 }
 
 func (p *IMAPProvider) Unarchive(ctx context.Context, remoteID string) error {
@@ -2158,7 +2179,7 @@ func (p *IMAPProvider) Unarchive(ctx context.Context, remoteID string) error {
 	if strings.EqualFold(box, "INBOX") {
 		return nil
 	}
-	return p.withPriorityClient(ctx, func(c *imapclient.Client) error {
+	err = p.withPriorityClient(ctx, func(c *imapclient.Client) error {
 		if _, err := c.Select(box, nil).Wait(); err != nil {
 			return err
 		}
@@ -2166,6 +2187,10 @@ func (p *IMAPProvider) Unarchive(ctx context.Context, remoteID string) error {
 		uidSet.AddNum(uid)
 		return p.moveUIDLocked(c, uidSet, "INBOX")
 	})
+	if err == nil {
+		p.invalidateFolderCache()
+	}
+	return err
 }
 
 func (p *IMAPProvider) Trash(ctx context.Context, remoteID string) error {
@@ -2173,7 +2198,7 @@ func (p *IMAPProvider) Trash(ctx context.Context, remoteID string) error {
 	if err != nil {
 		return err
 	}
-	return p.withPriorityClient(ctx, func(c *imapclient.Client) error {
+	err = p.withPriorityClient(ctx, func(c *imapclient.Client) error {
 		trashBox, folders, err := p.resolveRoleBoxLocked(c, RoleTrash)
 		if err != nil {
 			return fmt.Errorf("定位云端废纸篓目录失败: %w", err)
@@ -2199,6 +2224,10 @@ func (p *IMAPProvider) Trash(ctx context.Context, remoteID string) error {
 		log.Printf("[mail] IMAP Trash 未匹配废纸篓目录，拒绝静默永久删除: src=%q uid=%d", box, uid)
 		return ErrNoTrashFolder
 	})
+	if err == nil {
+		p.invalidateFolderCache()
+	}
+	return err
 }
 
 // PermanentDelete 直接在云端对邮件标记 \Deleted 并执行 EXPUNGE，立即永久删除以释放邮箱服务器配额。
@@ -2278,6 +2307,7 @@ func (p *IMAPProvider) PermanentDeleteBatch(ctx context.Context, remoteIDs []str
 				if err := p.markAndExpungeUIDLocked(c, uidSet); err != nil {
 					return err
 				}
+				p.invalidateFolderCache()
 				if onChunkDone != nil {
 					onChunkDone(doneIDs)
 				}
@@ -2345,6 +2375,7 @@ func (p *IMAPProvider) TrashBatch(ctx context.Context, remoteIDs []string, onChu
 						return err
 					}
 				}
+				p.invalidateFolderCache()
 				if onChunkDone != nil {
 					onChunkDone(doneIDs)
 				}
@@ -2442,6 +2473,9 @@ func (p *IMAPProvider) ClearFolderAll(ctx context.Context, folderID string, perm
 		log.Printf("[mail] 清空文件夹完成: folder=%q permanent=%v count=%d", targetBox, permanent || inTrash, clearedCount)
 		return nil
 	})
+	if err == nil && clearedCount > 0 {
+		p.invalidateFolderCache()
+	}
 	return clearedCount, err
 }
 
@@ -2470,6 +2504,9 @@ func (p *IMAPProvider) MarkSpam(ctx context.Context, remoteID string) (string, e
 		}
 		return nil
 	})
+	if err == nil {
+		p.invalidateFolderCache()
+	}
 	return targetBox, err
 }
 
@@ -2511,6 +2548,9 @@ func (p *IMAPProvider) MarkPromotion(ctx context.Context, remoteID string) (stri
 		}
 		return nil
 	})
+	if err == nil {
+		p.invalidateFolderCache()
+	}
 	return targetBox, err
 }
 
@@ -2542,7 +2582,7 @@ func (p *IMAPProvider) UntrashTo(ctx context.Context, remoteID, destBox string) 
 	if targetBox == "" {
 		targetBox = "INBOX"
 	}
-	return p.withPriorityClient(ctx, func(c *imapclient.Client) error {
+	err = p.withPriorityClient(ctx, func(c *imapclient.Client) error {
 		trashBox, folders, _ := p.resolveRoleBoxLocked(c, RoleTrash)
 		inTrash := (trashBox != "" && strings.EqualFold(box, trashBox)) || roleForIMAPMailbox(box, folders) == RoleTrash
 		if _, err := c.Select(box, nil).Wait(); err != nil {
@@ -2560,6 +2600,10 @@ func (p *IMAPProvider) UntrashTo(ctx context.Context, remoteID, destBox string) 
 			Flags:  []imap.Flag{imap.FlagDeleted},
 		}, nil).Close()
 	})
+	if err == nil {
+		p.invalidateFolderCache()
+	}
+	return err
 }
 
 const (
@@ -2832,6 +2876,9 @@ func (p *IMAPProvider) MoveBatch(ctx context.Context, remoteIDs []string, destBo
 		}
 		return nil
 	})
+	if len(moved) > 0 {
+		p.invalidateFolderCache()
+	}
 	return moved, err
 }
 
@@ -2886,6 +2933,9 @@ func (p *IMAPProvider) SearchAndMove(ctx context.Context, srcBox, destBox string
 		}
 		return nil
 	})
+	if len(moved) > 0 {
+		p.invalidateFolderCache()
+	}
 	return moved, err
 }
 
