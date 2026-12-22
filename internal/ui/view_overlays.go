@@ -3147,8 +3147,8 @@ func renderSettingsRow(title, desc string, control func()) {
 	})
 }
 
-func renderSettingsToggle(checked *myui.Signal[bool], onChange func(bool)) {
-	renderArcSwitch(checked, onChange)
+func renderSettingsToggle(checked *myui.Signal[bool], onChange func(bool), label ...string) {
+	renderArcSwitch(checked, onChange, label...)
 }
 
 func renderSettingsSegmentOption(label string, active func() bool, onClick func()) {
@@ -3264,17 +3264,8 @@ func renderSettingsGeneralTab(m *MailModel) {
 				})
 			})
 			renderSettingsDivider()
-			renderSettingsRow("发件人头像", "隐藏头像可为邮件标题和摘要留出更多空间", func() {
-				renderSettingsSegmentTrack(func() {
-					renderSettingsSegmentOption("显示", func() bool { return !m.hideListAvatars.Get() }, func() {
-						m.hideListAvatars.Set(false)
-						m.SavePrefs()
-					})
-					renderSettingsSegmentOption("隐藏", m.hideListAvatars.Get, func() {
-						m.hideListAvatars.Set(true)
-						m.SavePrefs()
-					})
-				})
+			renderSettingsRow("显示发件人头像", "关闭后可为邮件标题和摘要留出更多空间", func() {
+				renderSettingsToggle(m.showListAvatars, m.SetShowListAvatars, "显示发件人头像开关")
 			})
 			renderSettingsDivider()
 			renderSettingsRow("邮箱标识", "在邮件列表右侧标明所属邮箱，悬停图标可查看地址", func() {

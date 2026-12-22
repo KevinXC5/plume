@@ -3,6 +3,7 @@ package ui
 import (
 	"strings"
 	"sync"
+	"time"
 
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
@@ -137,6 +138,9 @@ func buildAppTheme(dark, smartisan bool) *myui.Theme {
 		t.TextMuted = s.Hex("#7D7F86")
 		t.Accent = s.Hex("#5C9EFF")
 		t.AccentText = s.Hex("#FFFFFF")
+		t.Inverse = s.Hex("#2B2D33")
+		t.InverseText = s.Hex("#F2F3F6")
+		t.TooltipDelay = 300 * time.Millisecond
 		t.Radius = 8
 		t.ScrollbarWidth = 4
 		t.Scrollbar = s.RGBA(255, 255, 255, 0.18)
@@ -161,6 +165,9 @@ func buildAppTheme(dark, smartisan bool) *myui.Theme {
 	t.TextMuted = s.Hex("#8A8780")
 	t.Accent = s.Hex("#3B82F6")
 	t.AccentText = s.Hex("#FFFFFF")
+	t.Inverse = s.Hex("#FFFFFF")
+	t.InverseText = s.Hex("#1F2329")
+	t.TooltipDelay = 300 * time.Millisecond
 	t.Radius = 8
 	t.ScrollbarWidth = 4
 	t.Scrollbar = s.RGBA(42, 38, 32, 0.22)
@@ -742,7 +749,7 @@ func renderStatusLed(col s.Color, size float32, glow bool) {
 
 // renderSmartisanSwitch 1:1 复刻锤子 OS 标志性 44x24 经典发光蓝灯立体拨动开关：
 // 深凹槽轨道 + 左侧发光蓝 LED 灯珠 + 金属/瓷釉渐变立体圆钮，使用 myui.Spring 零空转自动收敛滑移。
-func renderSmartisanSwitch(checked *myui.Signal[bool], onChange func(bool)) {
+func renderSmartisanSwitch(checked *myui.Signal[bool], onChange func(bool), label ...string) {
 	const (
 		trackW  float32 = 44
 		trackH  float32 = 24
@@ -768,7 +775,7 @@ func renderSmartisanSwitch(checked *myui.Signal[bool], onChange func(bool)) {
 	ledOnShadow := []s.BoxShadow{{X: 0, Y: 0, Blur: 5.5, Spread: 0.7, Color: smSwLedGlow}}
 	ledOffShadow := []s.BoxShadow{}
 
-	myui.Box().Style(
+	el := myui.Box().Style(
 		s.Width(trackW),
 		s.Height(trackH),
 		s.NoShrink(true),
@@ -786,7 +793,11 @@ func renderSmartisanSwitch(checked *myui.Signal[bool], onChange func(bool)) {
 			s.BoxShadow{X: 0, Y: -1, Blur: 1, Color: smPressBotHi, Inset: true},
 		),
 		s.Cursor(s.CursorPointer),
-	).OnClick(func() {
+	)
+	if len(label) > 0 && label[0] != "" {
+		el.Label(label[0])
+	}
+	el.OnClick(func() {
 		if onChange != nil {
 			onChange(!checked.Peek())
 		}

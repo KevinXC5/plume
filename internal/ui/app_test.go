@@ -49,12 +49,12 @@ func TestListAppearancePreferences(t *testing.T) {
 	m := NewMailModel(eng, true)
 	tt := myui.NewTester(BuildAppView(m), 1440, 900)
 	tt.Advance(400 * time.Millisecond)
-	if m.hideListAvatars.Peek() || m.listServiceIcons.Peek() {
+	if !m.showListAvatars.Peek() || m.listServiceIcons.Peek() {
 		t.Fatal("默认应显示头像和颜色标签")
 	}
 	m.OpenSettingsTab("general")
 	tt.Advance(400 * time.Millisecond)
-	for _, label := range []string{"隐藏", "服务图标"} {
+	for _, label := range []string{"显示发件人头像开关", "服务图标"} {
 		if err := tt.Click(label); err != nil {
 			t.Fatal(err)
 		}
@@ -62,12 +62,35 @@ func TestListAppearancePreferences(t *testing.T) {
 	}
 	m.CloseSettings()
 	tt.Advance(400 * time.Millisecond)
-	if _, ok := tt.Find("所属邮箱"); !ok || !m.hideListAvatars.Peek() {
+	if _, ok := tt.Find("所属邮箱"); !ok || m.showListAvatars.Peek() {
 		t.Fatal("列表外观未切换")
 	}
+	// 隐藏头像进入多选模式后，勾选前后整行正文水平位置应保持稳定不跳动
+	m.ToggleMultiSelectMode()
+	tt.Advance(250 * time.Millisecond)
+	beforeSel, ok := tt.Find("所属邮箱")
+	if !ok {
+		t.Fatal("多选模式下应仍显示所属邮箱服务图标")
+	}
+	m.ToggleSelectMessage("demo:craft")
+	tt.Advance(250 * time.Millisecond)
+	afterSel, ok := tt.Find("所属邮箱")
+	if !ok || beforeSel.X != afterSel.X {
+		t.Fatalf("隐藏头像多选勾选前后列表行水平位置发生跳动: %v → %v", beforeSel.X, afterSel.X)
+	}
+	m.ClearMultiSelection()
+	tt.Advance(200 * time.Millisecond)
+
+	// 验证侧边栏收起状态持久化
+	m.ToggleSidebarCollapsed()
+	tt.Advance(300 * time.Millisecond)
 	prefs := st.LoadPrefs()
-	if !prefs.HideListAvatars || !prefs.ListServiceIcons {
-		t.Fatal("列表偏好未保存")
+	if !prefs.HideListAvatars || !prefs.ListServiceIcons || !prefs.SidebarCollapsed {
+		t.Fatalf("列表与侧栏偏好未保存: %+v", prefs)
+	}
+	restarted := NewMailModel(eng, true)
+	if !restarted.sidebarCollapsed.Peek() {
+		t.Fatal("重启后应恢复侧边栏收起状态")
 	}
 	assertZeroSignalViolations(t, tt)
 }
@@ -167,41 +190,70 @@ func TestPlumeUIInteractionsAndZeroViolations(t *testing.T) {
 
 	width := m.sidebarWidth.Peek()
 	for _, label := range []string{"收起侧边栏", "展开侧边栏"} {
-		before, _ := tt.Find("同步")
+		before, _ := tt.Find("同步全部")
 		if err := tt.Click(label); err != nil {
 			t.Fatal(err)
 		}
 		tt.Advance(110 * time.Millisecond)
-		mid, _ := tt.Find("同步")
+		mid, _ := tt.Find("同步全部")
 		tt.Advance(140 * time.Millisecond)
-		after, _ := tt.Find("同步")
+		after, _ := tt.Find("同步全部")
 		if mid.X <= min(before.X, after.X) || mid.X >= max(before.X, after.X) {
 			t.Fatalf("%s 未平滑移动: %v → %v → %v", label, before.X, mid.X, after.X)
 		}
+		nextLabel := "收起侧边栏"
 		if m.sidebarCollapsed.Peek() {
-			button, ok := tt.Find("展开侧边栏")
-			if !ok || button.Y+button.H/2 != after.Y+after.H/2 {
-				t.Fatalf("展开按钮与同步按钮未居中对齐: %v, %v", button, after)
-			}
+			nextLabel = "展开侧边栏"
+		}
+		button, ok := tt.Find(nextLabel)
+		if !ok || button.Y+button.H/2 != after.Y+after.H/2 {
+			t.Fatalf("侧栏切换按钮与同步全部按钮未居中对齐: %v, %v", button, after)
 		}
 		if m.sidebarCollapsed.Peek() != (label == "收起侧边栏") || m.sidebarWidth.Peek() != width {
 			t.Fatalf("%s 后侧栏状态或宽度不正确", label)
 		}
+		if m.sidebarCollapsed.Peek() {
+			// 收起后细图标栏应保留写邮件、同步、快捷视图及悬停邮箱子文件夹菜单
+			if _, ok := tt.Find("写邮件"); !ok {
+				t.Fatal("收起为细图标栏后应仍保留「写邮件」入口")
+			}
+			if _, ok := tt.Find("红旗邮件"); !ok {
+				t.Fatal("收起为细图标栏后应仍保留系统视图图标入口")
+			}
+			if err := tt.Hover("邮箱：工作"); err != nil {
+				t.Fatalf("悬停细栏邮箱图标失败: %v", err)
+			}
+			tt.Advance(300 * time.Millisecond)
+			if err := tt.Click("工作：已发送"); err != nil {
+				t.Fatalf("点击细栏悬停弹出的子文件夹失败: %v", err)
+			}
+			tt.Advance(200 * time.Millisecond)
+			if m.activeScope.Peek() != ScopeAccountFolder || m.activeAccountID.Peek() != "demo-work" {
+				t.Fatalf("点击细栏子文件夹后未切换到目标账号文件夹: scope=%v acct=%s", m.activeScope.Peek(), m.activeAccountID.Peek())
+			}
+			// 单击邮箱图标应直接切回该邮箱收件箱
+			if err := tt.Click("邮箱：iCloud"); err != nil {
+				t.Fatalf("单击细栏邮箱图标直达收件箱失败: %v", err)
+			}
+			tt.Advance(200 * time.Millisecond)
+			if m.activeAccountID.Peek() != "demo-icloud" || m.activeFolderID.Peek() != "INBOX" {
+				t.Fatalf("单击细栏邮箱图标未直达收件箱: acct=%s folder=%s", m.activeAccountID.Peek(), m.activeFolderID.Peek())
+			}
+			m.SelectQuickView(ViewAllInbox)
+			tt.Advance(150 * time.Millisecond)
+		}
+	}
+	// 左栏「同步」单击直接全局刷新，中栏「同步全部」独立保留
+	if _, ok := tt.Find("同步全部"); !ok {
+		t.Fatal("中栏应保留独立的「同步全部」按钮")
 	}
 	angle := m.refreshAngle.Peek()
-	if err := tt.Hover("同步"); err != nil {
+	if err := tt.Click("同步"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Advance(300 * time.Millisecond)
-	if _, ok := tt.Find("同步全部"); !ok || m.refreshAngle.Peek() != angle {
-		t.Fatal("悬停应仅展开同步菜单")
-	}
-	if err := tt.Click("刷新"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Advance(300 * time.Millisecond)
-	if _, ok := tt.Find("刷新"); ok || m.refreshAngle.Peek() != angle+360 {
-		t.Fatal("刷新应执行一次并关闭菜单")
+	if m.refreshAngle.Peek() != angle+360 {
+		t.Fatalf("点击左栏同步应直接执行一次全局刷新，实际角度=%v (期望=%v)", m.refreshAngle.Peek(), angle+360)
 	}
 
 	// 5. 切换深色模式（零重建换肤）

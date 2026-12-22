@@ -66,6 +66,7 @@ type AIProviderConfig struct {
 type Prefs struct {
 	ThemeMode           string                      `json:"themeMode"`         // "light" | "dark" | "system"
 	UIStyle             string                      `json:"uiStyle,omitempty"` // "smartisan" | "classic"
+	SidebarCollapsed    bool                        `json:"sidebarCollapsed,omitempty"`
 	SidebarWidth        float32                     `json:"sidebarWidth,omitempty"`
 	ListWidth           float32                     `json:"listWidth,omitempty"`
 	AggregatedSenders   map[string]bool             `json:"aggregatedSenders,omitempty"`

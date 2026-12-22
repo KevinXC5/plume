@@ -372,14 +372,14 @@ func estimateExpandedPillWidthWithPad(label string, iconPadX float32) float32 {
 // renderArcSwitch 双风格自适应拨动开关：
 // 拟物风使用锤子 OS 标志性 44x24 经典发光蓝灯立体拨动开关；
 // 简约风 1:1 复刻 uiarc.dev/r/switch.json 单色按压拉伸开关（均零高负载空转）。
-func renderArcSwitch(checked *myui.Signal[bool], onChange func(bool)) {
+func renderArcSwitch(checked *myui.Signal[bool], onChange func(bool), label ...string) {
 	if isSmartisanUI() {
-		renderSmartisanSwitch(checked, onChange)
+		renderSmartisanSwitch(checked, onChange, label...)
 		return
 	}
 	pressed := myui.NewSignal(false)
 	hovered := myui.NewSignal(false)
-	myui.Row().Style(
+	el := myui.Row().Style(
 		s.Width(42),
 		s.Height(24),
 		s.Padding(3),
@@ -396,7 +396,11 @@ func renderArcSwitch(checked *myui.Signal[bool], onChange func(bool)) {
 			return colArcSwitchTrackOff
 		}),
 		myui.Animate(trSwitch),
-	).OnPointer(func(ev myui.PointerEvent) {
+	)
+	if len(label) > 0 && label[0] != "" {
+		el.Label(label[0])
+	}
+	el.OnPointer(func(ev myui.PointerEvent) {
 		switch ev.Kind {
 		case myui.PointerPress:
 			pressed.Set(true)

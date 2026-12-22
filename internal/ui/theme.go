@@ -406,6 +406,9 @@ func arcTheme(dark bool) *myui.Theme {
 		t.TextMuted = s.Hex("#8A8F9D")
 		t.Accent = s.Hex("#818CF8")
 		t.AccentText = s.Hex("#141517")
+		t.Inverse = s.Hex("#2B2D33")
+		t.InverseText = s.Hex("#F2F3F6")
+		t.TooltipDelay = 300 * time.Millisecond
 		t.ScrollbarWidth = 4
 		t.Scrollbar = s.RGBA(148, 163, 184, 0.22)
 		t.ScrollbarStyle = myui.ScrollbarStyle{
@@ -428,6 +431,9 @@ func arcTheme(dark bool) *myui.Theme {
 	t.TextMuted = s.Hex("#8A8D96")
 	t.Accent = s.Hex("#5462EA")
 	t.AccentText = s.Hex("#FFFFFF")
+	t.Inverse = s.Hex("#FFFFFF")
+	t.InverseText = s.Hex("#1F2329")
+	t.TooltipDelay = 300 * time.Millisecond
 	t.ScrollbarWidth = 4
 	t.Scrollbar = s.RGBA(100, 116, 139, 0.20)
 	t.ScrollbarStyle = myui.ScrollbarStyle{
