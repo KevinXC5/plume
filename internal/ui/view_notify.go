@@ -474,6 +474,15 @@ func notifyAccentGradient(pt mail.ProviderType) myui.LinearGradient {
 				{Color: s.Hex("#3B82F6"), At: 1},
 			},
 		}
+	case mail.ProviderOutlook:
+		return myui.LinearGradient{
+			Angle: 90,
+			Oklab: true,
+			Stops: []myui.GradientStop{
+				{Color: s.Hex("#0078D4"), At: 0},
+				{Color: s.Hex("#28A8EA"), At: 1},
+			},
+		}
 	case mail.Provider163:
 		return myui.LinearGradient{
 			Angle: 90,

@@ -461,6 +461,10 @@ var (
 		bg:     s.LightDark(s.RGBA(220, 38, 38, 0.08), s.RGBA(220, 38, 38, 0.16)),
 		border: s.LightDark(s.RGBA(220, 38, 38, 0.24), s.RGBA(248, 113, 113, 0.34)),
 	}
+	providerTintOutlook = providerTintPalette{
+		bg:     s.LightDark(s.RGBA(0, 120, 212, 0.08), s.RGBA(40, 168, 234, 0.16)),
+		border: s.LightDark(s.RGBA(0, 120, 212, 0.24), s.RGBA(40, 168, 234, 0.34)),
+	}
 	providerTintICloud = providerTintPalette{
 		bg:     s.LightDark(s.RGBA(2, 132, 199, 0.08), s.RGBA(14, 165, 233, 0.16)),
 		border: s.LightDark(s.RGBA(2, 132, 199, 0.24), s.RGBA(56, 189, 248, 0.34)),
@@ -475,6 +479,8 @@ func providerTintFor(pt mail.ProviderType) providerTintPalette {
 	switch pt {
 	case mail.ProviderGmail:
 		return providerTintGmail
+	case mail.ProviderOutlook:
+		return providerTintOutlook
 	case mail.ProviderQQ:
 		return providerTintQQ
 	case mail.Provider163:

@@ -10,12 +10,13 @@ import (
 type ProviderType string
 
 const (
-	ProviderGmail  ProviderType = "gmail"
-	ProviderQQ     ProviderType = "qq"
-	Provider163    ProviderType = "163"
-	ProviderICloud ProviderType = "icloud"
-	ProviderIMAP   ProviderType = "imap"
-	ProviderDemo   ProviderType = "demo"
+	ProviderGmail   ProviderType = "gmail"
+	ProviderOutlook ProviderType = "outlook"
+	ProviderQQ      ProviderType = "qq"
+	Provider163     ProviderType = "163"
+	ProviderICloud  ProviderType = "icloud"
+	ProviderIMAP    ProviderType = "imap"
+	ProviderDemo    ProviderType = "demo"
 )
 
 // FolderRole 表示系统标准文件夹角色。
@@ -55,17 +56,26 @@ type AccountConfig struct {
 	LastError     string       `json:"lastError,omitempty"`
 }
 
-// AccountSecrets 保存账号对应的敏感凭据（存于系统钥匙串）。
+// AccountSecrets 保存账号对应的敏感凭据（存于本地加密保险箱 vault.enc）。
 type AccountSecrets struct {
 	// 授权码或 IMAP/SMTP 密码
 	Password string `json:"password,omitempty"`
 
-	// OAuth 2.0 令牌（Gmail）
+	// OAuth 2.0 令牌（Outlook / Microsoft 365 等）
 	AccessToken  string    `json:"accessToken,omitempty"`
 	RefreshToken string    `json:"refreshToken,omitempty"`
 	TokenExpiry  time.Time `json:"tokenExpiry,omitempty"`
 	ClientID     string    `json:"clientId,omitempty"`
 	ClientSecret string    `json:"clientSecret,omitempty"`
+	TenantID     string    `json:"tenantId,omitempty"`
+}
+
+// IsOAuthAccount 判断该账号是否使用 OAuth2（XOAUTH2）认证。
+func IsOAuthAccount(cfg AccountConfig, sec AccountSecrets) bool {
+	if cfg.Provider == ProviderOutlook {
+		return true
+	}
+	return strings.TrimSpace(sec.AccessToken) != "" || strings.TrimSpace(sec.RefreshToken) != ""
 }
 
 // Folder 表示单个邮箱账号下的文件夹或 Gmail 标签。

@@ -15,14 +15,15 @@ func lucideSVG(inner string) *myui.SVG {
 	return myui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">` + inner + `</svg>`))
 }
 
-//go:embed assets/providers/gmail.png assets/providers/qq.png assets/providers/163.png assets/providers/icloud.png assets/providers/custom.png
+//go:embed assets/providers/gmail.png assets/providers/outlook.png assets/providers/qq.png assets/providers/163.png assets/providers/icloud.png assets/providers/custom.png
 var providerLogoFS embed.FS
 
 // 官方邮箱品牌与自定义邮局高清 64×64 PNG 图标源（init 阶段一次性解码复用）。
 var (
-	imgLogoGmail  myui.ImageSource
-	imgLogoQQ     myui.ImageSource
-	imgLogo163    myui.ImageSource
+	imgLogoGmail    myui.ImageSource
+	imgLogoOutlook  myui.ImageSource
+	imgLogoQQ       myui.ImageSource
+	imgLogo163      myui.ImageSource
 	imgLogoICloud   myui.ImageSource
 	imgLogoCustom   myui.ImageSource
 	imgAppIconLight myui.ImageSource
@@ -42,6 +43,7 @@ func init() {
 		return src
 	}
 	imgLogoGmail = decode("assets/providers/gmail.png")
+	imgLogoOutlook = decode("assets/providers/outlook.png")
 	imgLogoQQ = decode("assets/providers/qq.png")
 	imgLogo163 = decode("assets/providers/163.png")
 	imgLogoICloud = decode("assets/providers/icloud.png")
@@ -86,6 +88,8 @@ func providerLogoSource(pt mail.ProviderType) myui.ImageSource {
 	switch pt {
 	case mail.ProviderGmail:
 		return imgLogoGmail
+	case mail.ProviderOutlook:
+		return imgLogoOutlook
 	case mail.ProviderQQ:
 		return imgLogoQQ
 	case mail.Provider163:

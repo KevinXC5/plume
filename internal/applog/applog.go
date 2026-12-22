@@ -22,12 +22,13 @@ const (
 
 var (
 	// 兜底脱敏规则：防止第三方库、HTTP 头、IMAP/SMTP 命令或错误堆栈意外带出 OAuth 令牌、API Key、授权码或密码。
-	reQuerySecret = regexp.MustCompile(`(?i)([?&](?:password|passwd|token|access_token|refresh_token|client_secret|code|secret|api_key|apikey)=)([^&\s"']+)`)
+	reQuerySecret = regexp.MustCompile(`(?i)([?&](?:password|passwd|token|access_token|refresh_token|id_token|client_secret|code|code_verifier|secret|api_key|apikey)=)([^&\s"']+)`)
+	reFormSecret  = regexp.MustCompile(`(?i)(\b(?:access_token|refresh_token|id_token|client_secret|code_verifier|password|passwd)=)([^&\s"']+)`)
 	reURLAuth     = regexp.MustCompile(`(?i)(https?://|socks5h?://|imaps?://|smtps?://)([^:@\s/]*):([^@\s/]+)@`)
 	reAuthHeader  = regexp.MustCompile(`(?i)((?:Proxy-)?Authorization\s*:\s*(?:Basic|Digest|Bearer)\s+)([A-Za-z0-9._\-+/=]+)`)
 	reBearerToken = regexp.MustCompile(`(?i)(Bearer\s+)([A-Za-z0-9._\-+/=]{8,})`)
-	reMailAuth    = regexp.MustCompile(`(?i)(\b(?:AUTH\s+PLAIN|AUTH\s+LOGIN|LOGIN|PASS)\s+)([^\r\n]+)`)
-	reJSONSecret  = regexp.MustCompile(`(?i)("(?:access_token|refresh_token|client_secret|password|passwd|proxyPassword|proxy_password|authCode|api_key|apiKey|secret_key|secretKey|token)"\s*:\s*")([^"]+)(")`)
+	reMailAuth    = regexp.MustCompile(`(?i)(\b(?:AUTHENTICATE\s+XOAUTH2|AUTH\s+XOAUTH2|AUTH\s+PLAIN|AUTH\s+LOGIN|LOGIN|PASS)\s+)([^\r\n]+)`)
+	reJSONSecret  = regexp.MustCompile(`(?i)("(?:access_token|refresh_token|id_token|code_verifier|client_secret|password|passwd|proxyPassword|proxy_password|authCode|api_key|apiKey|secret_key|secretKey|token)"\s*:\s*")([^"]+)(")`)
 	reAPIKeyToken = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_\-]{16,}|ghp_[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_\-]{20,})\b`)
 )
 
@@ -130,6 +131,7 @@ func Sanitize(s string) string {
 		return s
 	}
 	s = reQuerySecret.ReplaceAllString(s, "${1}***")
+	s = reFormSecret.ReplaceAllString(s, "${1}***")
 	s = reURLAuth.ReplaceAllString(s, "${1}${2}:***@")
 	s = reAuthHeader.ReplaceAllString(s, "${1}***")
 	s = reBearerToken.ReplaceAllString(s, "${1}***")

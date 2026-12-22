@@ -147,3 +147,44 @@ func TestStoreProxyPrefsAndEncryptedPassword(t *testing.T) {
 		t.Fatalf("清除后密码应为空，实际=%q", gotPwd)
 	}
 }
+
+func TestStoreMicrosoftOAuthClientEncryptedReuseAndEnvOverride(t *testing.T) {
+	t.Setenv("PLUME_OUTLOOK_CLIENT_ID", "")
+	t.Setenv("PLUME_OUTLOOK_TENANT", "")
+
+	tmp := t.TempDir()
+	st, err := New(tmp)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	const sampleID = "12345678-aaaa-bbbb-cccc-1234567890ab"
+	if err := st.SaveMicrosoftOAuthClient(sampleID, "organizations"); err != nil {
+		t.Fatalf("SaveMicrosoftOAuthClient failed: %v", err)
+	}
+	rawVault, err := os.ReadFile(filepath.Join(tmp, vaultFileName))
+	if err != nil {
+		t.Fatalf("读取 vault.enc 失败: %v", err)
+	}
+	if strings.Contains(string(rawVault), sampleID) {
+		t.Fatal("vault.enc 不应包含明文 Client ID")
+	}
+
+	// 模拟重启重新加载
+	st2, err := New(tmp)
+	if err != nil {
+		t.Fatalf("reopen store failed: %v", err)
+	}
+	gotID, gotTenant := st2.LoadMicrosoftOAuthClient()
+	if gotID != sampleID || gotTenant != "organizations" {
+		t.Fatalf("重启后读取微软 OAuth 配置失败: id=%q tenant=%q", gotID, gotTenant)
+	}
+
+	// 环境变量优先级高于本地保存配置
+	t.Setenv("PLUME_OUTLOOK_CLIENT_ID", "env-override-client-id")
+	t.Setenv("PLUME_OUTLOOK_TENANT", "consumers")
+	gotID, gotTenant = st2.LoadMicrosoftOAuthClient()
+	if gotID != "env-override-client-id" || gotTenant != "consumers" {
+		t.Fatalf("环境变量覆盖未生效: id=%q tenant=%q", gotID, gotTenant)
+	}
+}

@@ -559,6 +559,25 @@ func (e *Engine) AllMessages() []Message {
 	return out
 }
 
+func (e *Engine) newProviderForAccount(cfg AccountConfig, sec AccountSecrets) *IMAPProvider {
+	prov := NewIMAPProvider(cfg, sec)
+	accountID := cfg.ID
+	if accountID != "" {
+		prov.SetSecretsUpdatedCallback(func(updated AccountSecrets) {
+			e.mu.RLock()
+			exists := e.accountExistsLocked(accountID)
+			e.mu.RUnlock()
+			if !exists {
+				return
+			}
+			if err := e.saveSecret(accountID, updated); err != nil {
+				log.Printf("[mail] 持久化账号 %s 刷新后的 OAuth 令牌失败: %v", accountID, err)
+			}
+		})
+	}
+	return prov
+}
+
 // AddIMAPAccount 测试连接通过后保存 Gmail / QQ / 163 / iCloud / 自定义 IMAP 账号与授权码。
 func (e *Engine) AddIMAPAccount(ctx context.Context, cfg AccountConfig, password string) (AccountConfig, error) {
 	cfg.Email = strings.TrimSpace(cfg.Email)
@@ -581,7 +600,7 @@ func (e *Engine) AddIMAPAccount(ctx context.Context, cfg AccountConfig, password
 	}
 
 	sec := AccountSecrets{Password: password}
-	prov := NewIMAPProvider(cfg, sec)
+	prov := e.newProviderForAccount(cfg, sec)
 	if err := prov.TestConnection(ctx); err != nil {
 		prov.Close()
 		return AccountConfig{}, err
@@ -628,6 +647,183 @@ func (e *Engine) AddIMAPAccount(ctx context.Context, cfg AccountConfig, password
 	// 若实时推送已启动，为新增/更新的账号自动开启或重启 IDLE 监听
 	e.ensureAccountWatcher(cfg)
 	return cfg, nil
+}
+
+// AddOAuthAccount 验证 IMAP XOAUTH2 连通性后保存 OAuth2 邮箱账号（如 Outlook / Microsoft 365）并将令牌加密写入 vault.enc。
+func (e *Engine) AddOAuthAccount(ctx context.Context, cfg AccountConfig, sec AccountSecrets) (AccountConfig, error) {
+	cfg.Email = strings.TrimSpace(cfg.Email)
+	if cfg.Email == "" {
+		return AccountConfig{}, errors.New("未能从微软授权响应中识别邮箱地址，请手动填写邮箱地址后重试")
+	}
+	if strings.TrimSpace(sec.AccessToken) == "" && strings.TrimSpace(sec.RefreshToken) == "" {
+		return AccountConfig{}, errors.New("缺少 OAuth2 访问令牌，请重新授权登录")
+	}
+	ApplyPreset(&cfg)
+	if cfg.IMAPHost == "" {
+		return AccountConfig{}, errors.New("请填写 IMAP 服务器地址")
+	}
+
+	e.mu.RLock()
+	for _, a := range e.accounts {
+		if strings.EqualFold(a.Email, cfg.Email) && a.Provider == cfg.Provider {
+			cfg.ID = a.ID
+			if cfg.CreatedAt.IsZero() {
+				cfg.CreatedAt = a.CreatedAt
+			}
+			cfg.LastSyncAt = a.LastSyncAt
+			break
+		}
+	}
+	e.mu.RUnlock()
+
+	if cfg.ID == "" {
+		cfg.ID = fmt.Sprintf("%s-%d", cfg.Provider, time.Now().UnixNano())
+	}
+	if cfg.CreatedAt.IsZero() {
+		cfg.CreatedAt = time.Now()
+	}
+
+	prov := e.newProviderForAccount(cfg, sec)
+	if err := prov.TestConnection(ctx); err != nil {
+		prov.Close()
+		return AccountConfig{}, err
+	}
+	// TestConnection 期间如触发过刷新，落盘使用最新令牌快照
+	latestSec := prov.secretsSnapshot()
+
+	e.mu.Lock()
+	if len(e.accounts) == 0 {
+		cfg.IsDefault = true
+	}
+	replaced := false
+	for i, a := range e.accounts {
+		if a.ID == cfg.ID {
+			if a.IsDefault {
+				cfg.IsDefault = true
+			}
+			e.accounts[i] = cfg
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		e.accounts = append(e.accounts, cfg)
+	}
+	if err := e.saveSecret(cfg.ID, latestSec); err != nil {
+		e.mu.Unlock()
+		prov.Close()
+		return AccountConfig{}, fmt.Errorf("保存 OAuth 令牌失败: %w", err)
+	}
+	if err := e.saveAccountsLocked(); err != nil {
+		e.mu.Unlock()
+		prov.Close()
+		return AccountConfig{}, fmt.Errorf("保存账号配置失败: %w", err)
+	}
+	var oldProv Provider
+	if old, ok := e.providers[cfg.ID]; ok {
+		oldProv = old
+	}
+	e.providers[cfg.ID] = prov
+	e.mu.Unlock()
+
+	if oldProv != nil {
+		if c, cok := oldProv.(interface{ Close() }); cok {
+			c.Close()
+		}
+	}
+	e.ensureAccountWatcher(cfg)
+	return cfg, nil
+}
+
+// ReauthorizeOAuthAccount 为已有 OAuth2 账号替换新授权令牌并验证连通性（保留原账号 ID 与本地邮件缓存）。
+func (e *Engine) ReauthorizeOAuthAccount(ctx context.Context, accountID string, sec AccountSecrets, authEmail string) (AccountConfig, error) {
+	e.mu.RLock()
+	var prev AccountConfig
+	found := false
+	for _, a := range e.accounts {
+		if a.ID == accountID {
+			prev = a
+			found = true
+			break
+		}
+	}
+	e.mu.RUnlock()
+	if !found {
+		return AccountConfig{}, errors.New("账号不存在")
+	}
+	if trimmed := strings.TrimSpace(authEmail); trimmed != "" && !strings.EqualFold(trimmed, prev.Email) {
+		return AccountConfig{}, fmt.Errorf("浏览器登录的微软账号（%s）与当前账号（%s）不一致，请使用原邮箱账号重新授权", trimmed, prev.Email)
+	}
+	prov := e.newProviderForAccount(prev, sec)
+	if err := prov.TestConnection(ctx); err != nil {
+		prov.Close()
+		return AccountConfig{}, err
+	}
+	latestSec := prov.secretsSnapshot()
+
+	e.mu.Lock()
+	if !e.accountExistsLocked(accountID) {
+		e.mu.Unlock()
+		prov.Close()
+		return AccountConfig{}, errors.New("账号已被移除")
+	}
+	if err := e.saveSecret(accountID, latestSec); err != nil {
+		e.mu.Unlock()
+		prov.Close()
+		return AccountConfig{}, fmt.Errorf("保存新 OAuth 令牌失败: %w", err)
+	}
+	var oldProv Provider
+	if old, ok := e.providers[accountID]; ok {
+		oldProv = old
+	}
+	e.providers[accountID] = prov
+	e.mu.Unlock()
+
+	if oldProv != nil {
+		if c, cok := oldProv.(interface{ Close() }); cok {
+			c.Close()
+		}
+	}
+	e.ensureAccountWatcher(prev)
+	return prev, nil
+}
+
+// AccountOAuthMeta 返回账号的非敏感 OAuth 配置元数据，供 UI 展示授权状态（绝不返回任何令牌明文）。
+type AccountOAuthMeta struct {
+	IsOAuth         bool
+	HasRefreshToken bool
+	ClientID        string
+	TenantID        string
+	TokenExpiry     time.Time
+}
+
+// LoadAccountOAuthMeta 读取指定账号的非敏感 OAuth 状态元数据。
+func (e *Engine) LoadAccountOAuthMeta(accountID string) AccountOAuthMeta {
+	e.mu.RLock()
+	var acct AccountConfig
+	found := false
+	for _, a := range e.accounts {
+		if a.ID == accountID {
+			acct = a
+			found = true
+			break
+		}
+	}
+	e.mu.RUnlock()
+	if !found {
+		return AccountOAuthMeta{}
+	}
+	sec, err := e.loadSecret(accountID)
+	if err != nil {
+		return AccountOAuthMeta{IsOAuth: acct.Provider == ProviderOutlook}
+	}
+	return AccountOAuthMeta{
+		IsOAuth:         IsOAuthAccount(acct, sec),
+		HasRefreshToken: strings.TrimSpace(sec.RefreshToken) != "",
+		ClientID:        strings.TrimSpace(sec.ClientID),
+		TenantID:        strings.TrimSpace(sec.TenantID),
+		TokenExpiry:     sec.TokenExpiry,
+	}
 }
 
 // ReorderAccounts 将 fromID 账号拖动移动到 toID 账号所在位置，并持久化保存最新顺序。
@@ -695,12 +891,16 @@ func (e *Engine) UpdateAccount(ctx context.Context, cfg AccountConfig, newPasswo
 	if err != nil {
 		sec = AccountSecrets{}
 	}
-	passwordChanged := strings.TrimSpace(newPassword) != ""
+	isOAuth := IsOAuthAccount(cfg, sec)
+	passwordChanged := !isOAuth && strings.TrimSpace(newPassword) != ""
 	if passwordChanged {
 		sec.Password = strings.TrimSpace(newPassword)
 	}
-	if strings.TrimSpace(sec.Password) == "" {
+	if !isOAuth && strings.TrimSpace(sec.Password) == "" {
 		return AccountConfig{}, errors.New("请输入授权码或密码")
+	}
+	if isOAuth && strings.TrimSpace(sec.AccessToken) == "" && strings.TrimSpace(sec.RefreshToken) == "" {
+		return AccountConfig{}, ErrOAuthReauthRequired
 	}
 
 	connChanged := passwordChanged ||
@@ -715,7 +915,7 @@ func (e *Engine) UpdateAccount(ctx context.Context, cfg AccountConfig, newPasswo
 
 	var newProv Provider
 	if connChanged {
-		prov := NewIMAPProvider(cfg, sec)
+		prov := e.newProviderForAccount(cfg, sec)
 		if err := prov.TestConnection(ctx); err != nil {
 			prov.Close()
 			return AccountConfig{}, err
@@ -789,19 +989,37 @@ func (e *Engine) UpdateAccount(ctx context.Context, cfg AccountConfig, newPasswo
 	return cfg, nil
 }
 
-// TestAccountConnection 使用当前表单参数（未输入新密码则沿用原密码）测试账号连通性。
+// TestAccountConnection 使用当前表单参数（未输入新密码则沿用原密码/OAuth 令牌）测试账号连通性。
 func (e *Engine) TestAccountConnection(ctx context.Context, cfg AccountConfig, newPassword string) error {
 	ApplyPreset(&cfg)
-	pw := strings.TrimSpace(newPassword)
-	if pw == "" && cfg.ID != "" {
-		if sec, err := e.loadSecret(cfg.ID); err == nil {
-			pw = strings.TrimSpace(sec.Password)
+	var sec AccountSecrets
+	if cfg.ID != "" {
+		if loaded, err := e.loadSecret(cfg.ID); err == nil {
+			sec = loaded
 		}
+	}
+	if IsOAuthAccount(cfg, sec) {
+		if strings.TrimSpace(sec.AccessToken) == "" && strings.TrimSpace(sec.RefreshToken) == "" {
+			return ErrOAuthReauthRequired
+		}
+		prov := e.newProviderForAccount(cfg, sec)
+		defer prov.Close()
+		if err := prov.TestConnection(ctx); err != nil {
+			return err
+		}
+		if cfg.SMTPHost != "" {
+			return prov.testSMTP(ctx)
+		}
+		return nil
+	}
+	pw := strings.TrimSpace(newPassword)
+	if pw == "" {
+		pw = strings.TrimSpace(sec.Password)
 	}
 	if pw == "" {
 		return errors.New("请填写授权码或密码")
 	}
-	prov := NewIMAPProvider(cfg, AccountSecrets{Password: pw})
+	prov := e.newProviderForAccount(cfg, AccountSecrets{Password: pw})
 	defer prov.Close()
 	if err := prov.TestConnection(ctx); err != nil {
 		return err
@@ -943,7 +1161,7 @@ func (e *Engine) providerFor(accountID string) (Provider, AccountConfig, error) 
 	if err != nil {
 		return nil, acct, fmt.Errorf("读取账号凭据失败: %w", err)
 	}
-	prov = NewIMAPProvider(acct, sec)
+	prov = e.newProviderForAccount(acct, sec)
 	e.mu.Lock()
 	if existing := e.providers[accountID]; existing != nil {
 		e.mu.Unlock()

@@ -268,6 +268,7 @@ type MailModel struct {
 	imapTestState     *myui.Signal[ActionBtnState]
 	imapSaveState     *myui.Signal[ActionBtnState]
 	imapAddState      *myui.Signal[ActionBtnState]
+	oauthReauthState  *myui.Signal[ActionBtnState]
 	updateCheckState  *myui.Signal[ActionBtnState]
 	cleanupTrashState *myui.Signal[ActionBtnState]
 	cleanupPermState  *myui.Signal[ActionBtnState]
@@ -352,6 +353,10 @@ type MailModel struct {
 	imapPendingHint    *myui.Signal[string]
 	imapError          *myui.Signal[string]
 	imapSuccess        *myui.Signal[string]
+	oauthClientID      *myui.Signal[string]
+	oauthTenantID      *myui.Signal[string]
+	oauthGuideOpen     *myui.Signal[bool]
+	oauthStatusText    *myui.Signal[string]
 
 	// 设置与关于/在线更新弹窗（左右分栏）
 	settingsOpen           *myui.Signal[bool]
@@ -418,6 +423,7 @@ type MailModel struct {
 	onExecComposeEditorCmd      func(cmd, value string)
 	onApplyComposeEditorMention func(mention string)
 	onReadComposeEditorSnapshot func(ctx context.Context) (string, string, bool)
+	onAuthorizeMicrosoft        func(ctx context.Context, req mail.MicrosoftAuthRequest) (*mail.MicrosoftAuthResult, error)
 	onSnoozeWakeNotify          func(mail.NewMailEvent)
 	onMenuSync                  func()
 
@@ -872,6 +878,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		imapTestState:          myui.NewSignal(ActionIdle),
 		imapSaveState:          myui.NewSignal(ActionIdle),
 		imapAddState:           myui.NewSignal(ActionIdle),
+		oauthReauthState:       myui.NewSignal(ActionIdle),
 		updateCheckState:       myui.NewSignal(ActionIdle),
 		cleanupTrashState:      myui.NewSignal(ActionIdle),
 		cleanupPermState:       myui.NewSignal(ActionIdle),
@@ -940,6 +947,10 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		imapPendingHint:        myui.NewSignal(""),
 		imapError:              myui.NewSignal(""),
 		imapSuccess:            myui.NewSignal(""),
+		oauthClientID:          myui.NewSignal(""),
+		oauthTenantID:          myui.NewSignal(""),
+		oauthGuideOpen:         myui.NewSignal(false),
+		oauthStatusText:        myui.NewSignal(""),
 		settingsOpen:           myui.NewSignal(false),
 		settingsTab:            myui.NewSignal("general"),
 		settingsAccountsMode:   myui.NewSignal(""),
@@ -5532,6 +5543,7 @@ func (m *MailModel) cancelPendingIMAPOp() {
 	m.imapTestState.Set(ActionIdle)
 	m.imapSaveState.Set(ActionIdle)
 	m.imapAddState.Set(ActionIdle)
+	m.oauthReauthState.Set(ActionIdle)
 	m.imapPendingHint.Set("")
 	m.imapError.Set("")
 	m.imapSuccess.Set("")
@@ -5707,7 +5719,31 @@ func (m *MailModel) SelectManageAccount(acctID string) {
 			m.smtpTLS.Set(a.SMTPTLS)
 			m.smtpHost.Set(a.SMTPHost)
 			m.smtpPort.Set(strconv.Itoa(a.SMTPPort))
-			m.imapAdvancedOpen.Set(true)
+			m.imapAdvancedOpen.Set(a.Provider != mail.ProviderOutlook)
+			if a.Provider == mail.ProviderOutlook {
+				var st *store.Store
+				if m.engine != nil {
+					st = m.engine.Store()
+				}
+				var meta mail.AccountOAuthMeta
+				if m.engine != nil {
+					meta = m.engine.LoadAccountOAuthMeta(a.ID)
+				}
+				cid, tid := mail.ResolveMicrosoftClientConfig(st, meta.ClientID, meta.TenantID)
+				m.oauthClientID.Set(cid)
+				if strings.EqualFold(tid, mail.DefaultMicrosoftTenantID) {
+					m.oauthTenantID.Set("")
+				} else {
+					m.oauthTenantID.Set(tid)
+				}
+				if meta.HasRefreshToken {
+					m.oauthStatusText.Set("已通过 Microsoft OAuth2 授权 · 令牌加密存于本地保险箱并自动刷新")
+				} else {
+					m.oauthStatusText.Set("未检测到刷新令牌，如收发异常请点击右侧「重新授权登录」")
+				}
+			} else {
+				m.oauthStatusText.Set("")
+			}
 			return
 		}
 	}
@@ -5752,7 +5788,23 @@ func (m *MailModel) SelectAddProvider(pt mail.ProviderType) {
 	} else {
 		m.smtpPort.Set("465")
 	}
-	m.imapAdvancedOpen.Set(true)
+	if pt == mail.ProviderOutlook {
+		var st *store.Store
+		if m.engine != nil {
+			st = m.engine.Store()
+		}
+		cid, tid := mail.ResolveMicrosoftClientConfig(st, "", "")
+		m.oauthClientID.Set(cid)
+		if strings.EqualFold(tid, mail.DefaultMicrosoftTenantID) {
+			m.oauthTenantID.Set("")
+		} else {
+			m.oauthTenantID.Set(tid)
+		}
+		m.oauthGuideOpen.Set(false)
+		m.imapAdvancedOpen.Set(false)
+	} else {
+		m.imapAdvancedOpen.Set(true)
+	}
 }
 
 // 添加、保存和测试共用同一份表单快照，避免测试与实际连接的加密方式不一致。
@@ -5872,6 +5924,266 @@ func (m *MailModel) SubmitIMAPAccount() {
 	}()
 }
 
+// CopyMicrosoftRedirectURI 将 Microsoft Entra 桌面端回环回调地址 http://localhost 复制到剪贴板。
+func (m *MailModel) CopyMicrosoftRedirectURI() {
+	mygo.Clipboard.WriteText("http://localhost")
+	m.Notify("已复制重定向 URI：http://localhost")
+}
+
+// StartMicrosoftOAuthLogin 启动浏览器 OAuth2（PKCE）登录并添加 Outlook / Microsoft 365 邮箱账号。
+func (m *MailModel) StartMicrosoftOAuthLogin() {
+	if m.imapBusy.Peek() || m.engine == nil {
+		return
+	}
+	cfg, ok := m.accountFormConfig()
+	if !ok {
+		return
+	}
+	cfg.Provider = mail.ProviderOutlook
+
+	st := m.engine.Store()
+	rawClientID := strings.TrimSpace(m.oauthClientID.Peek())
+	rawTenant := strings.TrimSpace(m.oauthTenantID.Peek())
+	clientID, resolvedTenant := mail.ResolveMicrosoftClientConfig(st, rawClientID, rawTenant)
+	if clientID == "" {
+		m.imapError.Set("请先填写 Microsoft Client ID（可点击上方「如何获取」按指引免费创建并复用）")
+		m.flashActionState(m.imapAddState, ActionError, 2200*time.Millisecond)
+		return
+	}
+	tenant, err := mail.NormalizeMicrosoftTenant(resolvedTenant)
+	if err != nil {
+		m.imapError.Set(err.Error())
+		m.flashActionState(m.imapAddState, ActionError, 2200*time.Millisecond)
+		return
+	}
+	if st != nil && rawClientID != "" {
+		_ = st.SaveMicrosoftOAuthClient(clientID, rawTenant)
+	}
+
+	const authTimeout = 3 * time.Minute
+	seq, ctx, cancel := m.beginIMAPOp(authTimeout)
+	m.imapBusy.Set(true)
+	m.imapAddState.Set(ActionPending)
+	m.imapError.Set("")
+	m.imapSuccess.Set("")
+	m.startIMAPCountdown(seq, ctx, "请在已打开的浏览器中登录并授权微软账号", authTimeout)
+
+	authFn := m.onAuthorizeMicrosoft
+	if authFn == nil {
+		authFn = mail.AuthorizeMicrosoft
+	}
+	hintEmail := strings.TrimSpace(cfg.Email)
+	userCustomizedSMTP := cfg.SMTPHost != "" && !strings.EqualFold(cfg.SMTPHost, "smtp-mail.outlook.com")
+
+	go func() {
+		defer cancel()
+		res, err := authFn(ctx, mail.MicrosoftAuthRequest{
+			ClientID:  clientID,
+			TenantID:  tenant,
+			LoginHint: hintEmail,
+			OpenBrowser: func(authURL string) error {
+				return mygo.Shell.OpenExternal(authURL)
+			},
+		})
+		if !m.isCurrentIMAPOp(seq) {
+			return
+		}
+		if err != nil {
+			log.Printf("[mail] 微软 OAuth2 授权失败: %s", applog.Sanitize(err.Error()))
+			m.dispatch(func() {
+				if !m.isCurrentIMAPOp(seq) {
+					return
+				}
+				m.imapBusy.Set(false)
+				m.imapPendingHint.Set("")
+				m.imapError.Set(err.Error())
+				m.flashActionState(m.imapAddState, ActionError, 2400*time.Millisecond)
+			})
+			return
+		}
+
+		if strings.TrimSpace(res.Email) != "" {
+			cfg.Email = strings.TrimSpace(res.Email)
+			cfg.Username = cfg.Email
+		}
+		if strings.TrimSpace(cfg.DisplayName) == "" && strings.TrimSpace(res.DisplayName) != "" {
+			cfg.DisplayName = strings.TrimSpace(res.DisplayName)
+		}
+		if !userCustomizedSMTP {
+			cfg.SMTPHost = mail.DefaultOutlookSMTPHost(cfg.Email, res.TokenTenantID)
+		}
+
+		m.dispatch(func() {
+			if m.isCurrentIMAPOp(seq) {
+				m.imapPendingHint.Set("微软授权成功，正在验证 IMAP 连接…")
+			}
+		})
+
+		verifyCtx, verifyCancel := context.WithTimeout(ctx, 25*time.Second)
+		defer verifyCancel()
+		acct, err := m.engine.AddOAuthAccount(verifyCtx, cfg, res.Secrets)
+		if !m.isCurrentIMAPOp(seq) {
+			return
+		}
+		if err != nil {
+			log.Printf("[mail] 添加 Outlook 账号 %s 失败: %s", cfg.Email, applog.Sanitize(err.Error()))
+			m.dispatch(func() {
+				if !m.isCurrentIMAPOp(seq) {
+					return
+				}
+				m.imapBusy.Set(false)
+				m.imapPendingHint.Set("")
+				m.imapError.Set(err.Error())
+				m.flashActionState(m.imapAddState, ActionError, 2400*time.Millisecond)
+			})
+			return
+		}
+
+		m.reloadFromEngine()
+		m.dispatch(func() {
+			if !m.isCurrentIMAPOp(seq) {
+				return
+			}
+			prevExp := m.expandedAcct.Peek()
+			exp := make(map[string]bool, len(prevExp)+1)
+			for k, v := range prevExp {
+				exp[k] = v
+			}
+			exp[acct.ID] = true
+			m.expandedAcct.Set(exp)
+			m.imapEmail.Set("")
+			m.imapPassword.Set("")
+			m.imapDisplayName.Set("")
+			m.imapBusy.Set(false)
+			m.imapPendingHint.Set("")
+			m.imapSuccess.Set("已添加 " + acct.Email + "，正在后台同步，可继续添加其他邮箱")
+			m.flashActionState(m.imapAddState, ActionSuccess, 1800*time.Millisecond)
+			m.Notify("已添加 Outlook 邮箱 " + acct.Email + "，正在后台同步")
+		})
+		m.beginSyncOp()
+		syncCtx, syncCancel := context.WithTimeout(context.Background(), 35*time.Second)
+		defer syncCancel()
+		_, syncErr := m.engine.SyncAccount(syncCtx, acct.ID, mail.SyncOptions{
+			FolderID:   "INBOX",
+			MaxResults: 28,
+			OnBatch: func(_ []mail.Message) {
+				m.reloadFromEngine()
+			},
+		})
+		m.reloadFromEngine()
+		m.endSyncOp(syncErr == nil)
+		go m.presyncAllAccounts()
+	}()
+}
+
+// ReauthorizeMicrosoftAccount 为当前编辑中的 Outlook / Microsoft 365 账号发起浏览器重新授权并刷新本地加密令牌。
+func (m *MailModel) ReauthorizeMicrosoftAccount() {
+	if m.imapBusy.Peek() || m.imapTesting.Peek() || m.engine == nil {
+		return
+	}
+	acctID := strings.TrimSpace(m.manageSelectedID.Peek())
+	if acctID == "" {
+		m.StartMicrosoftOAuthLogin()
+		return
+	}
+	st := m.engine.Store()
+	rawClientID := strings.TrimSpace(m.oauthClientID.Peek())
+	rawTenant := strings.TrimSpace(m.oauthTenantID.Peek())
+	clientID, resolvedTenant := mail.ResolveMicrosoftClientConfig(st, rawClientID, rawTenant)
+	if clientID == "" {
+		m.imapError.Set("请先填写 Microsoft Client ID 再重新授权登录")
+		m.flashActionState(m.oauthReauthState, ActionError, 2200*time.Millisecond)
+		return
+	}
+	tenant, err := mail.NormalizeMicrosoftTenant(resolvedTenant)
+	if err != nil {
+		m.imapError.Set(err.Error())
+		m.flashActionState(m.oauthReauthState, ActionError, 2200*time.Millisecond)
+		return
+	}
+	if st != nil && rawClientID != "" {
+		_ = st.SaveMicrosoftOAuthClient(clientID, rawTenant)
+	}
+
+	const authTimeout = 3 * time.Minute
+	seq, ctx, cancel := m.beginIMAPOp(authTimeout)
+	m.imapBusy.Set(true)
+	m.oauthReauthState.Set(ActionPending)
+	m.imapError.Set("")
+	m.imapSuccess.Set("")
+	m.startIMAPCountdown(seq, ctx, "请在浏览器中重新登录并授权微软账号", authTimeout)
+
+	authFn := m.onAuthorizeMicrosoft
+	if authFn == nil {
+		authFn = mail.AuthorizeMicrosoft
+	}
+	hintEmail := strings.TrimSpace(m.imapEmail.Peek())
+
+	go func() {
+		defer cancel()
+		res, err := authFn(ctx, mail.MicrosoftAuthRequest{
+			ClientID:  clientID,
+			TenantID:  tenant,
+			LoginHint: hintEmail,
+			OpenBrowser: func(authURL string) error {
+				return mygo.Shell.OpenExternal(authURL)
+			},
+		})
+		if !m.isCurrentIMAPOp(seq) {
+			return
+		}
+		if err != nil {
+			log.Printf("[mail] 重新授权 Outlook 账号 %s 失败: %s", hintEmail, applog.Sanitize(err.Error()))
+			m.dispatch(func() {
+				if !m.isCurrentIMAPOp(seq) {
+					return
+				}
+				m.imapBusy.Set(false)
+				m.imapPendingHint.Set("")
+				m.imapError.Set(err.Error())
+				m.flashActionState(m.oauthReauthState, ActionError, 2400*time.Millisecond)
+			})
+			return
+		}
+
+		m.dispatch(func() {
+			if m.isCurrentIMAPOp(seq) {
+				m.imapPendingHint.Set("授权成功，正在验证 IMAP 连接…")
+			}
+		})
+		verifyCtx, verifyCancel := context.WithTimeout(ctx, 25*time.Second)
+		defer verifyCancel()
+		updated, err := m.engine.ReauthorizeOAuthAccount(verifyCtx, acctID, res.Secrets, res.Email)
+		if !m.isCurrentIMAPOp(seq) {
+			return
+		}
+		if err != nil {
+			log.Printf("[mail] 更新 Outlook 账号 %s 令牌失败: %s", hintEmail, applog.Sanitize(err.Error()))
+			m.dispatch(func() {
+				if !m.isCurrentIMAPOp(seq) {
+					return
+				}
+				m.imapBusy.Set(false)
+				m.imapPendingHint.Set("")
+				m.imapError.Set(err.Error())
+				m.flashActionState(m.oauthReauthState, ActionError, 2400*time.Millisecond)
+			})
+			return
+		}
+		m.dispatch(func() {
+			if !m.isCurrentIMAPOp(seq) {
+				return
+			}
+			m.imapBusy.Set(false)
+			m.imapPendingHint.Set("")
+			m.oauthStatusText.Set("已通过 Microsoft OAuth2 授权 · 令牌加密存于本地保险箱并自动刷新")
+			m.flashTransientMessage(m.imapSuccess, "已完成微软账号重新授权", 3500*time.Millisecond)
+			m.flashActionState(m.oauthReauthState, ActionSuccess, 2000*time.Millisecond)
+			m.Notify("已重新授权 Outlook 邮箱：" + updated.Email)
+		})
+	}()
+}
+
 // ShowNewMailPopup 在窗口右上角优雅弹出实时新邮件通知卡片（8 秒后自动收敛关闭，零轮询）。
 func (m *MailModel) ShowNewMailPopup(ev mail.NewMailEvent) {
 	m.showMailPopupWithKind(ev, false)
@@ -5937,6 +6249,14 @@ func (m *MailModel) SaveManagedAccount() {
 		return
 	}
 	newPass := strings.TrimSpace(m.imapPassword.Peek())
+	if cfg.Provider == mail.ProviderOutlook {
+		newPass = ""
+		if st := m.engine.Store(); st != nil {
+			if cid := strings.TrimSpace(m.oauthClientID.Peek()); cid != "" {
+				_ = st.SaveMicrosoftOAuthClient(cid, strings.TrimSpace(m.oauthTenantID.Peek()))
+			}
+		}
+	}
 
 	const saveTimeout = 22 * time.Second
 	seq, ctx, cancel := m.beginIMAPOp(saveTimeout)
@@ -6001,7 +6321,7 @@ func (m *MailModel) TestManagedAccount() {
 	m.imapError.Set("")
 	m.imapSuccess.Set("")
 	hint := fmt.Sprintf("正在测试连接 %s:%d", cfg.IMAPHost, cfg.IMAPPort)
-	if cfg.Provider == mail.ProviderIMAP && cfg.SMTPHost != "" {
+	if (cfg.Provider == mail.ProviderIMAP || cfg.Provider == mail.ProviderOutlook) && cfg.SMTPHost != "" {
 		hint = "正在测试 IMAP 和 SMTP 连接"
 	}
 	m.startIMAPCountdown(seq, ctx, hint, testTimeout)

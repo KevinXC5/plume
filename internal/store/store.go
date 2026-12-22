@@ -132,6 +132,12 @@ type OAuthClientFile struct {
 	} `json:"installed,omitempty"`
 }
 
+// MicrosoftOAuthClientFile 保存本地复用的 Microsoft Entra ID 公开客户端配置（走 PKCE，不含 Client Secret）。
+type MicrosoftOAuthClientFile struct {
+	ClientID string `json:"client_id,omitempty"`
+	TenantID string `json:"tenant_id,omitempty"`
+}
+
 // Store 负责管理应用配置目录、独立缓存目录、日志目录、配置原子写入和本地加密凭据保险箱。
 // 默认采用平台标准路径（配置与缓存/日志分离）：
 //   - macOS: 配置 ~/Library/Application Support/Plume，缓存 ~/Library/Caches/Plume，日志 ~/Library/Logs/Plume
@@ -756,6 +762,60 @@ func (s *Store) SaveGoogleOAuthClient(clientID, clientSecret string) error {
 		return err
 	}
 	return s.SetSecret("google-oauth-client", payload)
+}
+
+// LoadMicrosoftOAuthClient 按优先级加载 Microsoft Entra ID 公开客户端配置：
+// 1. 环境变量 PLUME_OUTLOOK_CLIENT_ID / PLUME_OUTLOOK_TENANT
+// 2. 本地加密保险箱保存的配置（microsoft-oauth-client）
+// 3. 数据目录 oauth-microsoft.json
+func (s *Store) LoadMicrosoftOAuthClient() (clientID, tenantID string) {
+	envID := strings.TrimSpace(os.Getenv("PLUME_OUTLOOK_CLIENT_ID"))
+	envTenant := strings.TrimSpace(os.Getenv("PLUME_OUTLOOK_TENANT"))
+	if envID != "" {
+		return envID, envTenant
+	}
+	if raw, err := s.GetSecret("microsoft-oauth-client"); err == nil && len(raw) > 0 {
+		var f MicrosoftOAuthClientFile
+		if json.Unmarshal(raw, &f) == nil {
+			cid := strings.TrimSpace(f.ClientID)
+			tid := strings.TrimSpace(f.TenantID)
+			if envTenant != "" {
+				tid = envTenant
+			}
+			if cid != "" || tid != "" {
+				return cid, tid
+			}
+		}
+	}
+	var f MicrosoftOAuthClientFile
+	if err := s.LoadJSON("oauth-microsoft.json", &f); err == nil {
+		cid := strings.TrimSpace(f.ClientID)
+		tid := strings.TrimSpace(f.TenantID)
+		if envTenant != "" {
+			tid = envTenant
+		}
+		if cid != "" || tid != "" {
+			return cid, tid
+		}
+	}
+	return "", envTenant
+}
+
+// SaveMicrosoftOAuthClient 将用户填写的 Microsoft Client ID 与可选租户安全加密保存到 vault.enc 供后续复用。
+func (s *Store) SaveMicrosoftOAuthClient(clientID, tenantID string) error {
+	cid := strings.TrimSpace(clientID)
+	tid := strings.TrimSpace(tenantID)
+	if cid == "" && tid == "" {
+		return s.DeleteSecret("microsoft-oauth-client")
+	}
+	payload, err := json.Marshal(MicrosoftOAuthClientFile{
+		ClientID: cid,
+		TenantID: tid,
+	})
+	if err != nil {
+		return err
+	}
+	return s.SetSecret("microsoft-oauth-client", payload)
 }
 
 func extractOAuthClient(f OAuthClientFile) (string, string) {

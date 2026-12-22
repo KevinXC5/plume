@@ -26,7 +26,7 @@ type ProviderPreset struct {
 	IsOAuth       bool
 }
 
-// AllPresets 返回 Plume 支持的全部 5 种邮箱接入方式（统一授权码/IMAP 零门槛体系）。
+// AllPresets 返回 Plume 支持的全部邮箱接入方式（含密码/授权码与 OAuth2 体系）。
 var AllPresets = []ProviderPreset{
 	{
 		Type:       ProviderGmail,
@@ -43,6 +43,23 @@ var AllPresets = []ProviderPreset{
 		SMTPHost:   "smtp.gmail.com",
 		SMTPPort:   465,
 		SMTPTLS:    "tls",
+	},
+	{
+		Type:       ProviderOutlook,
+		Title:      "Outlook / Microsoft 365",
+		Subtitle:   "outlook.office365.com",
+		AuthHint:   "通过微软 OAuth2 浏览器安全授权登录（支持个人版 Outlook / Hotmail 与 Microsoft 365），首次填写 Microsoft Entra Client ID 即可复用。",
+		HelpURL:    "https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade",
+		HelpLabel:  "打开 Entra 注册页",
+		ColorHex:   "#0078D4",
+		ShortLabel: "Outlook",
+		IMAPHost:   "outlook.office365.com",
+		IMAPPort:   993,
+		IMAPTLS:    "tls",
+		SMTPHost:   "smtp-mail.outlook.com",
+		SMTPPort:   587,
+		SMTPTLS:    "starttls",
+		IsOAuth:    true,
 	},
 	{
 		Type:       ProviderQQ,
@@ -151,6 +168,46 @@ func DefaultSMTPPort(mode string) int {
 		return 25
 	}
 	return 465
+}
+
+// MicrosoftConsumerTenantID 是微软个人版账号（Outlook.com / Hotmail / Live / MSN）在 id_token 中固定的租户 GUID。
+const MicrosoftConsumerTenantID = "9188040d-6c67-4c5b-b112-36a304b66dad"
+
+// IsMicrosoftPersonalEmail 判断邮箱域名是否为常见微软个人邮箱域名。
+func IsMicrosoftPersonalEmail(email string) bool {
+	at := strings.LastIndexByte(strings.TrimSpace(email), '@')
+	if at < 0 {
+		return false
+	}
+	domain := strings.ToLower(strings.TrimSpace(email[at+1:]))
+	switch {
+	case domain == "outlook.com", strings.HasPrefix(domain, "outlook."):
+		return true
+	case domain == "hotmail.com", strings.HasPrefix(domain, "hotmail."):
+		return true
+	case domain == "live.com", strings.HasPrefix(domain, "live."):
+		return true
+	case domain == "msn.com":
+		return true
+	default:
+		return false
+	}
+}
+
+// DefaultOutlookSMTPHost 根据授权识别到的租户 ID 与邮箱域名推荐更稳妥的微软 SMTP 发信主机：
+// 个人版 Outlook.com / Hotmail 优先使用 smtp-mail.outlook.com，Microsoft 365 组织账号使用 smtp.office365.com。
+func DefaultOutlookSMTPHost(email, tokenTenantID string) string {
+	tid := strings.ToLower(strings.TrimSpace(tokenTenantID))
+	if tid != "" && tid != "common" && tid != "consumers" {
+		if tid == MicrosoftConsumerTenantID {
+			return "smtp-mail.outlook.com"
+		}
+		return "smtp.office365.com"
+	}
+	if strings.TrimSpace(email) == "" || IsMicrosoftPersonalEmail(email) {
+		return "smtp-mail.outlook.com"
+	}
+	return "smtp.office365.com"
 }
 
 // ApplyPreset 根据预设补全账号中未填写的默认服务器参数与配色。

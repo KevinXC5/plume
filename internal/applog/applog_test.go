@@ -59,6 +59,21 @@ func TestSanitizeCoversAllSecretPatterns(t *testing.T) {
 			input:  "C: LOGIN user@example.com TopSecretPwd123\r\nC: AUTH PLAIN AGFsaWNlAHNlY3JldA==",
 			secret: "TopSecretPwd123",
 		},
+		{
+			name:   "IMAP/SMTP XOAUTH2 认证串",
+			input:  "C: A01 AUTHENTICATE XOAUTH2 dXNlcj1hbGljZUBvdXRsb29rLmNvbQFhdXRoPUJlYXJlciBzZWNyZXQtdG9rZW4tOTk5AQE=\r\nC: AUTH XOAUTH2 dXNlcj1ib2JAb3V0bG9vay5jb20BYXV0aD1CZWFyZXIgc210cC10b2tlbi04ODgBAQ==",
+			secret: "dXNlcj1hbGljZUBvdXRsb29rLmNvbQFhdXRoPUJlYXJlciBzZWNyZXQtdG9rZW4tOTk5AQE=",
+		},
+		{
+			name:   "JSON id_token 与 code_verifier",
+			input:  `{"id_token":"eyJhbGciOiJSUzI1NiJ9.secret-jwt.sig","code_verifier":"pkce-verifier-secret-123456"}`,
+			secret: "pkce-verifier-secret-123456",
+		},
+		{
+			name:   "表单编码 refresh_token 与 code_verifier",
+			input:  "grant_type=refresh_token&refresh_token=M.C512_SECRET_REFRESH&code_verifier=PKCE_VERIFIER_SECRET",
+			secret: "M.C512_SECRET_REFRESH",
+		},
 	}
 
 	for _, tc := range cases {
