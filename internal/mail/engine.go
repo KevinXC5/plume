@@ -124,6 +124,8 @@ type Engine struct {
 	folderPages       map[string]FolderPageState   // "accountID\x00folderID" -> 远端历史分页状态
 	pendingRead       map[string]pendingReadOp     // "accountID\x00remoteID" -> 待同步/刚同步的已读状态保护
 	pendingReadSeq    uint64                       // 已读状态操作单调递增序号，防止旧请求覆盖新操作
+	pendingDeletes    map[string]pendingDeleteOp   // "accountID\x00remoteID" -> 在途/刚完成的移至废纸篓或彻底删除保护
+	pendingDeleteSeq  uint64                       // 删除操作单调递增序号，防止旧回滚误清新操作
 	pendingMoves      map[string]pendingMoveOp     // "accountID\x00folderID\x00matchKey" -> 刚迁移邮件的异步索引保护
 	trashOrigins      map[string]TrashOriginRecord // "accountID\x00matchKey" -> 移入废纸篓前的原文件夹记录
 	rules             []AutoMoveRule               // 自动移动分类规则列表（持久化于 rules.json）
@@ -237,6 +239,7 @@ func NewEngine(st *store.Store) (*Engine, error) {
 		defaultSyncLimit:  syncLimit,
 		folderPages:       map[string]FolderPageState{},
 		pendingRead:       map[string]pendingReadOp{},
+		pendingDeletes:    map[string]pendingDeleteOp{},
 		pendingMoves:      map[string]pendingMoveOp{},
 		trashOrigins:      map[string]TrashOriginRecord{},
 		pushWatchers:      map[string]pushWatcherEntry{},
@@ -584,14 +587,25 @@ func (e *Engine) FoldersFor(accountID string) []Folder {
 	src := e.folders[accountID]
 	out := make([]Folder, len(src))
 	copy(out, src)
+	e.applyPendingDeleteFolderDeltasLocked(accountID, out)
 	return out
 }
 
 func (e *Engine) AllMessages() []Message {
 	e.mu.RLock()
 	var out []Message
-	for _, list := range e.messages {
-		out = append(out, list...)
+	if len(e.pendingDeletes) == 0 {
+		for _, list := range e.messages {
+			out = append(out, list...)
+		}
+	} else {
+		for _, list := range e.messages {
+			for _, m := range list {
+				if projected, keep := e.projectMessageForPendingDeleteLocked(m); keep {
+					out = append(out, projected)
+				}
+			}
+		}
 	}
 	e.mu.RUnlock()
 	sort.SliceStable(out, func(i, j int) bool {
@@ -1120,6 +1134,11 @@ func (e *Engine) RemoveAccount(accountID string) error {
 			delete(e.pendingRead, k)
 		}
 	}
+	for k := range e.pendingDeletes {
+		if strings.HasPrefix(k, prefix) {
+			delete(e.pendingDeletes, k)
+		}
+	}
 	for k := range e.pendingMoves {
 		if strings.HasPrefix(k, prefix) {
 			delete(e.pendingMoves, k)
@@ -1589,6 +1608,11 @@ func (e *Engine) syncAccount(ctx context.Context, accountID string, opts SyncOpt
 				if !uidValidityReset.Load() {
 					resolved = e.preserveExistingFullBodiesLocked(accountID, batch)
 				}
+				resolved = e.filterPendingDeletesLocked(accountID, syncStartedAt, resolved)
+				if len(resolved) == 0 {
+					e.mu.Unlock()
+					return
+				}
 				e.applyPendingReadOverridesLocked(accountID, syncStartedAt, resolved, false)
 				newForContacts := e.filterNewMessagesLocked(accountID, resolved)
 				e.mu.Unlock()
@@ -1601,6 +1625,11 @@ func (e *Engine) syncAccount(ctx context.Context, accountID string, opts SyncOpt
 				}
 				e.mu.Lock()
 				if !e.accountExistsLocked(accountID) {
+					e.mu.Unlock()
+					return
+				}
+				resolved = e.filterPendingDeletesLocked(accountID, syncStartedAt, resolved)
+				if len(resolved) == 0 {
 					e.mu.Unlock()
 					return
 				}
@@ -1666,11 +1695,15 @@ func (e *Engine) syncAccount(ctx context.Context, accountID string, opts SyncOpt
 			resolvedRes = e.preserveExistingFullBodiesLocked(accountID, res.Messages)
 		}
 		if len(resolvedRes) > 0 {
+			resolvedRes = e.filterPendingDeletesLocked(accountID, syncStartedAt, resolvedRes)
+		}
+		if len(resolvedRes) > 0 {
 			mergeFolderUnreadDelta(folderUnreadDelta, e.applyPendingReadOverridesLocked(accountID, syncStartedAt, resolvedRes, false))
 		}
 		resolvedOlder := res.UpdatedOlder
 		if !uidChanged && len(resolvedOlder) > 0 {
 			resolvedOlder = e.preserveExistingFullBodiesLocked(accountID, res.UpdatedOlder)
+			resolvedOlder = e.filterPendingDeletesLocked(accountID, syncStartedAt, resolvedOlder)
 			mergeFolderUnreadDelta(folderUnreadDelta, e.applyPendingReadOverridesLocked(accountID, syncStartedAt, resolvedOlder, false))
 		}
 		var changedIdxs []int
@@ -1730,6 +1763,8 @@ func (e *Engine) syncAccount(ctx context.Context, accountID string, opts SyncOpt
 		return nil, context.Canceled
 	}
 	if syncOpts.Query == "" && (len(res.Messages) > 0 || len(res.UpdatedOlder) > 0) {
+		res.Messages = e.filterPendingDeletesLocked(accountID, syncStartedAt, res.Messages)
+		res.UpdatedOlder = e.filterPendingDeletesLocked(accountID, syncStartedAt, res.UpdatedOlder)
 		prunePending := !isHistoryPaging
 		if len(res.UpdatedOlder) > 0 && !uidChanged {
 			mergeFolderUnreadDelta(folderUnreadDelta, e.applyPendingReadOverridesLocked(accountID, syncStartedAt, res.UpdatedOlder, false))
@@ -1741,6 +1776,9 @@ func (e *Engine) syncAccount(ctx context.Context, accountID string, opts SyncOpt
 		}
 	} else if syncOpts.Query == "" && !isHistoryPaging {
 		e.pruneCompletedPendingReadsLocked(accountID, syncStartedAt)
+	}
+	if syncOpts.Query == "" && !isHistoryPaging {
+		e.pruneExpiredPendingDeletesLocked(time.Now())
 	}
 	if syncOpts.Query == "" && res.UIDValidity > 0 {
 		e.folderUIDValidity[flightKey] = res.UIDValidity
@@ -1810,6 +1848,7 @@ func (e *Engine) syncAccount(ctx context.Context, accountID string, opts SyncOpt
 					nextMsgs = applyOlderMessageFlagUpdates(nextMsgs, res.UpdatedOlder)
 				}
 				nextMsgs = e.reconcilePendingMovesLocked(accountID, targetBox, res.Messages, nextMsgs)
+				nextMsgs = e.preserveInFlightDeletedLocked(accountID, prevMsgs, nextMsgs)
 			}
 			e.messages[accountID] = nextMsgs
 			deleteIDs = diffRemovedMessageIDs(prevMsgs, nextMsgs)
@@ -3836,6 +3875,9 @@ func (e *Engine) Trash(ctx context.Context, accountID, remoteID string) error {
 	if err != nil {
 		return err
 	}
+	pendingTarget := []Message{{AccountID: accountID, RemoteID: remoteID}}
+	delSeq := e.beginPendingDeletes(pendingTarget, pendingDeleteTrash)
+	defer e.EndPendingDeletes(pendingTarget, delSeq)
 	// 在移动前捕获原邮件快照与原文件夹，以便后续从废纸篓还原回原位置
 	var (
 		origMsg      Message
@@ -3887,6 +3929,7 @@ func (e *Engine) Trash(ctx context.Context, accountID, remoteID string) error {
 	if hasMoved && trashFolderID != "" {
 		e.registerPendingMove(accountID, trashFolderID, movedMsg)
 	}
+	e.markPendingDeleteDone(accountID, []string{remoteID}, pendingDeleteTrash)
 	if trashFolderID != "" {
 		e.invalidateFolderSyncCooldown(accountID, trashFolderID)
 	}
@@ -3899,6 +3942,7 @@ func (e *Engine) Untrash(ctx context.Context, accountID, remoteID string) error 
 
 // UntrashTo 将废纸篓中的指定邮件移回目标文件夹（destBox 为空时默认移回 INBOX），并同步更新本地缓存与冷却。
 func (e *Engine) UntrashTo(ctx context.Context, accountID, remoteID, destBox string) error {
+	e.ClearPendingDelete(accountID, remoteID)
 	prov, _, err := e.providerFor(accountID)
 	if err != nil {
 		return err
@@ -4730,6 +4774,9 @@ func (e *Engine) PermanentDeleteMessage(ctx context.Context, msg Message) error 
 	if err != nil {
 		return err
 	}
+	pendingTarget := []Message{msg}
+	delSeq := e.beginPendingDeletes(pendingTarget, pendingDeletePermanent)
+	defer e.EndPendingDeletes(pendingTarget, delSeq)
 	if pd, ok := prov.(interface {
 		PermanentDelete(context.Context, string) error
 	}); ok {
@@ -4765,6 +4812,7 @@ func (e *Engine) PermanentDeleteMessage(ctx context.Context, msg Message) error 
 	if e.db != nil {
 		_ = e.db.DeleteMessageByID(msg.ID)
 	}
+	e.markPendingDeleteDone(msg.AccountID, []string{msg.RemoteID}, pendingDeletePermanent)
 	e.persistFolderCounts(msg.AccountID, updatedFolders)
 	return nil
 }
@@ -4799,6 +4847,8 @@ func (e *Engine) PermanentDeleteMessagesBatch(ctx context.Context, msgs []Messag
 	if len(acctOrder) == 0 {
 		return 0, 0
 	}
+	batchSeq := e.beginPendingDeletes(msgs, pendingDeletePermanent)
+	defer e.EndPendingDeletes(msgs, batchSeq)
 
 	var (
 		wg        sync.WaitGroup
@@ -4865,6 +4915,9 @@ func (e *Engine) PermanentDeleteMessagesBatch(ctx context.Context, msgs []Messag
 					if len(chunkDelIDs) > 0 {
 						e.removeCachedMessagesByID(id, chunkDelIDs)
 					}
+					if len(doneRemoteIDs) > 0 {
+						e.markPendingDeleteDone(id, doneRemoteIDs, pendingDeletePermanent)
+					}
 					reportProgress(chunkCount)
 				})
 				if batchErr != nil {
@@ -4920,6 +4973,8 @@ func (e *Engine) TrashMessagesBatch(ctx context.Context, msgs []Message, onProgr
 	if len(acctOrder) == 0 {
 		return 0, 0, nil
 	}
+	batchSeq := e.beginPendingDeletes(msgs, pendingDeleteTrash)
+	defer e.EndPendingDeletes(msgs, batchSeq)
 
 	var (
 		wg        sync.WaitGroup
@@ -5007,6 +5062,7 @@ func (e *Engine) TrashMessagesBatch(ctx context.Context, msgs []Message, onProgr
 					}
 					if len(chunkRemotes) > 0 {
 						e.applyTrashedBatchLocal(id, chunkRemotes, trashFolderID)
+						e.markPendingDeleteDone(id, chunkRemotes, pendingDeleteTrash)
 						doneCount += chunkCount
 						reportProgress(chunkCount)
 					}
@@ -5417,6 +5473,7 @@ func (e *Engine) ClearLocalCache() error {
 	e.folderUIDValidity = map[string]uint32{}
 	e.folderPages = map[string]FolderPageState{}
 	e.pendingRead = map[string]pendingReadOp{}
+	e.pendingDeletes = map[string]pendingDeleteOp{}
 	e.pendingMoves = map[string]pendingMoveOp{}
 	e.trashOrigins = map[string]TrashOriginRecord{}
 	e.bumpDataVersion()

@@ -4,11 +4,8 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
-	"image/png"
 	"io"
 	"net"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -206,66 +203,4 @@ func TestOutlookOAuthAddAndEditUIZeroViolations(t *testing.T) {
 	m.CloseManageAccounts()
 	tt.Advance(250 * time.Millisecond)
 	assertZeroSignalViolations(t, tt)
-}
-
-func TestOutlookOAuthVisualPreview(t *testing.T) {
-	outDir := strings.TrimSpace(os.Getenv("PLUME_OUTLOOK_PREVIEW_DIR"))
-	if outDir == "" {
-		t.Skip("设置 PLUME_OUTLOOK_PREVIEW_DIR 以导出 Outlook UI 视觉走查截图")
-	}
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	save := func(tt *myui.Tester, name string) {
-		t.Helper()
-		tt.Advance(400 * time.Millisecond)
-		img := tt.Image()
-		if img == nil {
-			t.Fatalf("渲染 %s 失败", name)
-		}
-		f, err := os.Create(filepath.Join(outDir, name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer f.Close()
-		if err := png.Encode(f, img); err != nil {
-			t.Fatal(err)
-		}
-		assertZeroSignalViolations(t, tt)
-	}
-
-	// 1. 浅色添加向导（默认态 + 展开 4 步指引）
-	mLight := NewMailModel(nil, true)
-	mLight.darkMode.Set(false)
-	mLight.OpenAddAccount()
-	mLight.SelectAddProvider(mail.ProviderOutlook)
-	ttLight := myui.NewTester(BuildAppView(mLight), 1320, 860)
-	ttLight.SetScale(2)
-	ttLight.SetDark(false)
-	save(ttLight, "outlook-add-light.png")
-
-	mLight.oauthGuideOpen.Set(true)
-	save(ttLight, "outlook-add-guide-light.png")
-
-	// 2. 深色编辑态（OAuth2 授权状态 + 重新授权登录）
-	mDark := NewMailModel(nil, true)
-	mDark.darkMode.Set(true)
-	mDark.isDemoMode.Set(false)
-	mDark.accounts.Set([]mail.AccountConfig{{
-		ID:          "demo-outlook",
-		Provider:    mail.ProviderOutlook,
-		Email:       "alex@outlook.com",
-		DisplayName: "Alex",
-		Label:       "Outlook",
-		ColorHex:    "#0078D4",
-		IsDefault:   true,
-	}})
-	mDark.SelectManageAccount("demo-outlook")
-	mDark.oauthStatusText.Set("已通过 Microsoft OAuth2 授权 · 令牌加密存于本地保险箱并自动刷新")
-	mDark.manageAccountsOpen.Set(true)
-	ttDark := myui.NewTester(BuildAppView(mDark), 1320, 860)
-	ttDark.SetScale(2)
-	ttDark.SetDark(true)
-	save(ttDark, "outlook-edit-dark.png")
 }

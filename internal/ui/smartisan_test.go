@@ -1,9 +1,6 @@
 package ui
 
 import (
-	"image/png"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -11,7 +8,6 @@ import (
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 
-	"github.com/KevinXC5/plume/internal/mail"
 	"github.com/KevinXC5/plume/internal/store"
 )
 
@@ -258,120 +254,4 @@ func TestMenuUIStyleRadioSync(t *testing.T) {
 	if !itemClassic.IsChecked() || itemSmartisan.IsChecked() {
 		t.Fatalf("代码侧切回 classic 后菜单勾选态未同步: smartisan=%v classic=%v", itemSmartisan.IsChecked(), itemClassic.IsChecked())
 	}
-}
-
-// TestRenderSmartisanAuditScreenshots 仅在设置 PLUME_VERIFY_SHOTS_DIR 时离屏渲染多张锤子 OS 视觉验收图。
-func TestRenderSmartisanAuditScreenshots(t *testing.T) {
-	outDir := os.Getenv("PLUME_VERIFY_SHOTS_DIR")
-	if outDir == "" {
-		t.Skip("设置 PLUME_VERIFY_SHOTS_DIR 以导出锤子 OS 视觉走查截图")
-	}
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		t.Fatalf("创建走查目录失败: %v", err)
-	}
-	save := func(tt *myui.Tester, name string, dark bool) {
-		t.Helper()
-		tt.Advance(500 * time.Millisecond)
-		raw := tt.Image()
-		if raw == nil {
-			t.Fatalf("渲染 %s 失败: Image() 为空", name)
-		}
-		framed := frameAsMacOSWindow(raw, dark, 2.0)
-		f, err := os.Create(filepath.Join(outDir, name))
-		if err != nil {
-			t.Fatalf("创建 %s 失败: %v", name, err)
-		}
-		defer f.Close()
-		if err := png.Encode(f, framed); err != nil {
-			t.Fatalf("编码 %s 失败: %v", name, err)
-		}
-	}
-	makeModel := func(dark bool) (*MailModel, *myui.Tester) {
-		m := NewMailModel(nil, true)
-		m.uiStyle.Set(store.UIStyleSmartisan)
-		m.darkMode.Set(dark)
-		if dark {
-			m.themeMode.Set("dark")
-		} else {
-			m.themeMode.Set("light")
-		}
-		m.isDemoMode.Set(false)
-		m.accounts.Set([]mail.AccountConfig{
-			{ID: "demo-work", Provider: mail.ProviderGmail, Email: "alex@studio.dev", DisplayName: "Alex Chen", Label: "Gmail", ColorHex: "#EA4335", IsDefault: true},
-			{ID: "demo-personal", Provider: mail.Provider163, Email: "alex_mail@163.example", DisplayName: "Alex", Label: "163", ColorHex: "#DC2626"},
-			{ID: "demo-icloud", Provider: mail.ProviderICloud, Email: "alex@icloud.example", DisplayName: "Alex", Label: "iCloud", ColorHex: "#0284C7"},
-		})
-		msgs := mail.DemoMessages()
-		for i := range msgs {
-			switch msgs[i].AccountID {
-			case "demo-work":
-				msgs[i].AccountLabel = "Gmail"
-				msgs[i].AccountColorHex = "#EA4335"
-			case "demo-personal":
-				msgs[i].AccountLabel = "163"
-				msgs[i].AccountColorHex = "#DC2626"
-			case "demo-icloud":
-				msgs[i].AccountLabel = "iCloud"
-				msgs[i].AccountColorHex = "#0284C7"
-			}
-			if msgs[i].ID == "demo:craft" {
-				msgs[i].HasAttach = true
-				msgs[i].Attachments = []mail.Attachment{
-					{ID: "att-1", Filename: "Q4-Design-System-Tokens.pdf", ContentType: "application/pdf", Size: 2516582},
-					{ID: "att-2", Filename: "Component-Metrics.xlsx", ContentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", Size: 700416},
-				}
-			}
-		}
-		m.messages.Set(msgs)
-		m.expandedAcct.Set(map[string]bool{"demo-work": true})
-		m.selectedID.Set("demo:craft")
-		m.metaExpanded.Set(true)
-		tt := myui.NewTester(BuildAppView(m), 1320, 880)
-		tt.SetScale(2)
-		tt.SetDark(dark)
-		tt.Advance(500 * time.Millisecond)
-		return m, tt
-	}
-
-	// 1. 浅色锤子 OS 主界面 + Toast
-	mLight, ttLight := makeModel(false)
-	mLight.Notify("已切换为锤子 OS 拟物风格")
-	save(ttLight, "sm-light-home.png", false)
-
-	// 2. 深色锤子 OS 主界面
-	_, ttDark := makeModel(true)
-	save(ttDark, "sm-dark-home.png", true)
-
-	// 3. 浅色设置中心（通用与外观 + 双风格预览选择器 + 分段器）
-	mSetL, ttSetL := makeModel(false)
-	mSetL.settingsTab.Set("general")
-	mSetL.settingsOpen.Set(true)
-	save(ttSetL, "sm-light-settings-general.png", false)
-
-	// 4. 深色设置中心（通用与外观）
-	mSetD, ttSetD := makeModel(true)
-	mSetD.settingsTab.Set("general")
-	mSetD.settingsOpen.Set(true)
-	save(ttSetD, "sm-dark-settings-general.png", true)
-
-	// 5. 浅色 AI 助手设置页（Chip / 输入框 / 按钮 / 模型搜索槽 / 状态铭牌）
-	mAI, ttAI := makeModel(false)
-	mAI.aiProvider.Set("deepseek")
-	mAI.aiBaseURL.Set("https://api.deepseek.com/v1")
-	mAI.aiModel.Set("deepseek-chat")
-	mAI.aiKeyConfigured.Set(true)
-	mAI.aiAvailableModels.Set([]string{"deepseek-chat", "deepseek-reasoner", "deepseek-v3.2"})
-	mAI.settingsTab.Set("ai")
-	mAI.settingsOpen.Set(true)
-	save(ttAI, "sm-light-ai-settings.png", false)
-
-	// 6. 浅色撰写邮件弹窗 + 阅读与聚合开关页
-	mComp, ttComp := makeModel(false)
-	mComp.OpenCompose("alex@studio.dev", "锤子 OS 轻拟物视觉细节走查", "正文排布与微凹输入框、实体按键帽、发光蓝灯开关、金属铭牌标签均已就位。")
-	save(ttComp, "sm-light-compose.png", false)
-
-	mRead, ttRead := makeModel(true)
-	mRead.settingsTab.Set("reading")
-	mRead.settingsOpen.Set(true)
-	save(ttRead, "sm-dark-reading-switches.png", true)
 }

@@ -2,12 +2,8 @@ package ui
 
 import (
 	"bytes"
-	"image"
 	"image/color"
-	"image/draw"
 	"image/png"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -279,83 +275,4 @@ func TestUnreadChangeHookReactsToReadToggle(t *testing.T) {
 	}
 
 	assertZeroSignalViolations(t, tt)
-}
-
-// TestExportTrayVisualPreview 按需导出菜单栏图标对比图与弹出卡片预览图（仅在 PLUME_TRAY_PREVIEW_DIR 设置时运行）。
-func TestExportTrayVisualPreview(t *testing.T) {
-	outDir := os.Getenv("PLUME_TRAY_PREVIEW_DIR")
-	if outDir == "" {
-		return
-	}
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. 导出浅色与深色菜单栏图标条（覆盖 0~9 全部数字与两位数、99+）
-	counts := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 48, 99, 128}
-	sheet := image.NewNRGBA(image.Rect(0, 0, 1780, 260))
-	// 上半深色菜单栏（类似用户截图灰蓝背景），下半浅色菜单栏
-	draw.Draw(sheet, image.Rect(0, 0, 1780, 130), &image.Uniform{C: color.NRGBA{R: 78, G: 88, B: 100, A: 255}}, image.Point{}, draw.Src)
-	draw.Draw(sheet, image.Rect(0, 130, 1780, 260), &image.Uniform{C: color.NRGBA{R: 238, G: 240, B: 244, A: 255}}, image.Point{}, draw.Src)
-
-	for rowIdx, dark := range []bool{true, false} {
-		curX := 28
-		baseY := rowIdx*130 + 29
-		for _, n := range counts {
-			raw, isTpl := macTrayIconPNG(dark, n)
-			src, err := png.Decode(bytes.NewReader(raw))
-			if err != nil {
-				t.Fatal(err)
-			}
-			sb := src.Bounds()
-			for y := 0; y < sb.Dy(); y++ {
-				for x := 0; x < sb.Dx(); x++ {
-					c := color.NRGBAModel.Convert(src.At(x, y)).(color.NRGBA)
-					if isTpl && dark && c.A > 0 {
-						// 模拟 macOS 深色菜单栏自动将模板图标着为白色
-						c.R, c.G, c.B = 255, 255, 255
-					}
-					blendOver(sheet, curX+x, baseY+y, c)
-				}
-			}
-			curX += sb.Dx() + 34
-		}
-	}
-
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, sheet); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(outDir, "tray_icons_preview.png"), buf.Bytes(), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// 2. 导出弹出卡片浅色与深色预览
-	m := NewMailModel(nil, true)
-	snap := buildTrayPopoverSnapshot(m)
-	snap.UnreadCount = 6
-	for _, tc := range []struct {
-		name string
-		dark bool
-		snap trayPopoverSnapshot
-	}{
-		{"popover_unread_light.png", false, snap},
-		{"popover_unread_dark.png", true, snap},
-		{"popover_empty_light.png", false, trayPopoverSnapshot{UnreadCount: 0, HasAccounts: true}},
-	} {
-		state := newTrayPopoverSignal(tc.snap)
-		h := estimateTrayPopoverHeight(tc.snap)
-		tt := myui.NewTester(buildTrayPopoverView(state, trayPopoverActions{}), trayPopoverWidth, float32(h))
-		tt.SetScale(2)
-		tt.SetDark(tc.dark)
-		tt.Advance(250 * time.Millisecond)
-		shot := tt.Image()
-		var pbuf bytes.Buffer
-		if err := png.Encode(&pbuf, shot); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(outDir, tc.name), pbuf.Bytes(), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
 }

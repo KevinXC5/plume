@@ -4679,11 +4679,15 @@ func (m *MailModel) DeleteMessage(id string) {
 	m.selectNextAfterRemoval(snap, map[string]bool{id: true})
 	if target != nil && m.engine != nil && target.Provider != mail.ProviderDemo {
 		acctID, remoteID := target.AccountID, target.RemoteID
+		pendingTarget := []mail.Message{*target}
+		delSeq := m.engine.BeginPendingTrash(pendingTarget)
 		go func() {
+			defer m.engine.EndPendingDeletes(pendingTarget, delSeq)
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			err := m.engine.Trash(ctx, acctID, remoteID)
 			cancel()
 			if err != nil {
+				m.engine.EndPendingDeletes(pendingTarget, delSeq)
 				log.Printf("[mail] 移至废纸篓失败 (%s): %s", target.ID, applog.Sanitize(err.Error()))
 				m.reloadFromEngine()
 				m.dispatch(func() {
@@ -4705,6 +4709,7 @@ func (m *MailModel) DeleteMessage(id string) {
 		m.selectedID.Set(id)
 		m.activeReaderID.Set(id)
 		if target != nil && m.engine != nil && target.Provider != mail.ProviderDemo {
+			m.engine.ClearPendingDelete(target.AccountID, target.RemoteID)
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 				defer cancel()
@@ -8818,7 +8823,10 @@ func (m *MailModel) DeleteMessages(primary mail.Message) {
 	m.selectNextAfterRemoval(snap, idSet)
 	if m.engine != nil {
 		cpTargets := append([]mail.Message(nil), targets...)
+		// 同步登记在途删除保护，彻底封死 goroutine 启动到云端批量删除完成期间 IMAP IDLE / 定时同步回刷导致的闪回
+		delSeq := m.engine.BeginPendingTrash(cpTargets)
 		go func() {
+			defer m.engine.EndPendingDeletes(cpTargets, delSeq)
 			timeout := max(45*time.Second, time.Duration(len(cpTargets)/100+2)*25*time.Second)
 			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
@@ -8830,6 +8838,7 @@ func (m *MailModel) DeleteMessages(primary mail.Message) {
 				}
 			}()
 			_, failedCount, touchedAccts := m.engine.TrashMessagesBatch(ctx, cpTargets, nil)
+			m.engine.EndPendingDeletes(cpTargets, delSeq)
 			for _, acctID := range touchedAccts {
 				m.syncAccountTrashFolderSilent(acctID)
 			}
@@ -9012,7 +9021,10 @@ func (m *MailModel) PermanentDeleteMessages(primary mail.Message) {
 	m.selectNextAfterRemoval(snap, idSet)
 	if m.engine != nil {
 		cpTargets := append([]mail.Message(nil), targets...)
+		// 同步登记在途彻底删除保护，避免远端批量 EXPUNGE 执行期间并发同步把待删邮件重新刷回列表
+		delSeq := m.engine.BeginPendingPermanentDelete(cpTargets)
 		go func() {
+			defer m.engine.EndPendingDeletes(cpTargets, delSeq)
 			timeout := max(45*time.Second, time.Duration(len(cpTargets)/100+2)*25*time.Second)
 			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
@@ -9024,6 +9036,7 @@ func (m *MailModel) PermanentDeleteMessages(primary mail.Message) {
 				}
 			}()
 			_, failedCount := m.engine.PermanentDeleteMessagesBatch(ctx, cpTargets, nil)
+			m.engine.EndPendingDeletes(cpTargets, delSeq)
 			if failedCount > 0 {
 				m.reloadFromEngine()
 				m.dispatch(func() {
