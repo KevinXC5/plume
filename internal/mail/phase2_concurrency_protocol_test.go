@@ -445,3 +445,39 @@ func TestEnsureFullMessagePreservesConcurrentReadState(t *testing.T) {
 		t.Fatalf("EnsureFullMessage 回写不得覆盖并发已读/加星状态: Unread=%v Starred=%v Full=%v", updated.Unread, updated.Starred, updated.BodyFullLoaded)
 	}
 }
+
+func TestSelectOlderUIDWindowSkipsCachedTailWithoutSkippingMiddleHoles(t *testing.T) {
+	// 模拟真实收件箱：前部有云端搜索遗留的旧 UID（1..3），中间 4..10 未缓存，尾部 11..20 为重启前已连续缓存的历史邮件
+	allUIDs := make([]imap.UID, 0, 20)
+	for i := 1; i <= 20; i++ {
+		allUIDs = append(allUIDs, imap.UID(i))
+	}
+	cached := map[uint32]Message{}
+	for _, u := range []uint32{1, 2, 3, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20} {
+		cached[u] = Message{ID: "cached"}
+	}
+
+	// 1. 首次分页（每页 4 封）：应跳过尾部 11..20，直接命中 7, 8, 9, 10，且 hasMore=true（4..6 仍未缓存）
+	win1, oldest1, more1 := selectOlderUIDWindow(allUIDs, 4, cached, true)
+	if len(win1) != 4 || win1[0] != 7 || win1[3] != 10 || oldest1 != 7 || !more1 {
+		t.Fatalf("第一页应直达 7..10 且 hasMore=true，实际 win=%v oldest=%d more=%v", win1, oldest1, more1)
+	}
+
+	// 2. 下一页（< 7）：候选 1..6，4..6 未缓存、1..3 已缓存；每页 4 封取出 3..6，但 1..2 已全在缓存，应直接 hasMore=false 触底
+	win2, oldest2, more2 := selectOlderUIDWindow(allUIDs[:6], 4, cached, true)
+	if len(win2) != 4 || win2[0] != 3 || win2[3] != 6 || oldest2 != 3 || more2 {
+		t.Fatalf("第二页拉完 4..6 后剩余 1..2 均已缓存，应直接 hasMore=false，实际 win=%v oldest=%d more=%v", win2, oldest2, more2)
+	}
+
+	// 3. 全部已缓存时应直接返回空窗口与 hasMore=false
+	winAll, oldestAll, moreAll := selectOlderUIDWindow(allUIDs[:3], 4, cached, true)
+	if len(winAll) != 0 || oldestAll != 1 || moreAll {
+		t.Fatalf("全部已缓存时应直接触底，实际 win=%v oldest=%d more=%v", winAll, oldestAll, moreAll)
+	}
+
+	// 4. UIDVALIDITY 变更（canUseCache=false）不得跳过任何 UID
+	winReset, oldestReset, moreReset := selectOlderUIDWindow(allUIDs, 4, cached, false)
+	if len(winReset) != 4 || winReset[0] != 17 || winReset[3] != 20 || oldestReset != 17 || !moreReset {
+		t.Fatalf("canUseCache=false 时应从尾部 17..20 重新拉取，实际 win=%v oldest=%d more=%v", winReset, oldestReset, moreReset)
+	}
+}

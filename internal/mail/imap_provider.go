@@ -1152,21 +1152,16 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 				allUIDs := sdata.AllUIDs()
 				sort.Slice(allUIDs, func(i, j int) bool { return allUIDs[i] < allUIDs[j] })
 				if len(allUIDs) > 0 {
-					winStart := 0
-					if len(allUIDs) > maxResults {
-						winStart = len(allUIDs) - maxResults
-					}
-					windowUIDs := allUIDs[winStart:]
-					hasMore = winStart > 0
-					oldestUID = uint32(windowUIDs[0])
+					canUseCache := len(opts.CachedUIDs) > 0 &&
+						(opts.CachedUIDValidity == 0 || sel.UIDValidity == 0 || opts.CachedUIDValidity == sel.UIDValidity)
+					var windowUIDs []imap.UID
+					windowUIDs, oldestUID, hasMore = selectOlderUIDWindow(allUIDs, maxResults, opts.CachedUIDs, canUseCache)
 
 					const (
 						firstBatchSize = 4
 						nextBatchSize  = 8
 					)
 					messages = make([]Message, 0, len(windowUIDs))
-					canUseCache := len(opts.CachedUIDs) > 0 &&
-						(opts.CachedUIDValidity == 0 || sel.UIDValidity == 0 || opts.CachedUIDValidity == sel.UIDValidity)
 					var (
 						missingUIDs   []imap.UID
 						cachedHitUIDs []imap.UID
@@ -4380,4 +4375,42 @@ func findAttachmentPart(e *message.Entity, targetID string, partIdx int, partPat
 		return data, true, nil
 	}
 	return nil, false, nil
+}
+
+// selectOlderUIDWindow 从按 UID 升序排列的历史候选集合中选取待拉取的一页窗口：
+// 重启后若本地已连续缓存大量较新历史邮件，跳过尾部连续已缓存 UID，一步定位到第一封未缓存邮件，
+// 避免「加载更早邮件」反复空转复用已缓存页；同时严格保留中间所有未缓存空洞。
+func selectOlderUIDWindow(allUIDs []imap.UID, maxResults int, cachedUIDs map[uint32]Message, canUseCache bool) (windowUIDs []imap.UID, oldestUID uint32, hasMore bool) {
+	if len(allUIDs) == 0 {
+		return nil, 0, false
+	}
+	winEnd := len(allUIDs)
+	if canUseCache {
+		for winEnd > 0 {
+			if _, ok := cachedUIDs[uint32(allUIDs[winEnd-1])]; !ok {
+				break
+			}
+			winEnd--
+		}
+		if winEnd == 0 {
+			// 更早的所有远端 UID 均已在本地缓存齐全，直接触底
+			return nil, uint32(allUIDs[0]), false
+		}
+	}
+	winStart := 0
+	if winEnd > maxResults {
+		winStart = winEnd - maxResults
+	}
+	windowUIDs = allUIDs[winStart:winEnd]
+	oldestUID = uint32(windowUIDs[0])
+	if !canUseCache {
+		return windowUIDs, oldestUID, winStart > 0
+	}
+	for i := winStart - 1; i >= 0; i-- {
+		if _, ok := cachedUIDs[uint32(allUIDs[i])]; !ok {
+			hasMore = true
+			break
+		}
+	}
+	return windowUIDs, oldestUID, hasMore
 }

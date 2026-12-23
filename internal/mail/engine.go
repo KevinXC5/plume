@@ -1974,13 +1974,54 @@ func (e *Engine) LoadOlderMessages(ctx context.Context, accountID, folderID stri
 	} else {
 		syncOpt.BeforeSeq = beforeSeq
 	}
-	res, syncErr := e.SyncAccount(ctx, accountID, syncOpt)
+	var (
+		res     *SyncResult
+		syncErr error
+	)
+	// 若当前目录正被定时同步或 IDLE 推送占用，先等待其在途同步结束再执行历史翻页，
+	// 避免 syncAccount 因 inFlight 去重直接返回 nil 造成按钮闪一下却没拉到数据。
+	for attempt := 0; attempt < 3; attempt++ {
+		if werr := e.waitInFlight(ctx, flightKey); werr != nil {
+			latest := e.FolderPage(accountID, targetBox)
+			return 0, latest.HasMore, werr
+		}
+		res, syncErr = e.SyncAccount(ctx, accountID, syncOpt)
+		if syncErr != nil || res != nil {
+			break
+		}
+	}
 	latest := e.FolderPage(accountID, targetBox)
 	if syncErr != nil {
 		return 0, latest.HasMore, syncErr
 	}
 	if res == nil {
 		return 0, latest.HasMore, nil
+	}
+	// 若重启后首次走 BeforeSeq 路径且整页均命中本地缓存，趁已建立的 OldestUID 立即用 BeforeUID 跳过已缓存段直达未缓存邮件
+	if beforeUID <= 1 && res.FetchedCount == 0 && latest.HasMore && latest.OldestUID > 1 {
+		syncOpt.BeforeSeq = 0
+		syncOpt.BeforeUID = latest.OldestUID
+		var (
+			res2 *SyncResult
+			err2 error
+		)
+		for attempt := 0; attempt < 3; attempt++ {
+			if werr := e.waitInFlight(ctx, flightKey); werr != nil {
+				latest = e.FolderPage(accountID, targetBox)
+				return len(res.Messages), latest.HasMore, werr
+			}
+			res2, err2 = e.SyncAccount(ctx, accountID, syncOpt)
+			if err2 != nil || res2 != nil {
+				break
+			}
+		}
+		latest = e.FolderPage(accountID, targetBox)
+		if err2 != nil {
+			return len(res.Messages), latest.HasMore, err2
+		}
+		if res2 != nil {
+			return len(res2.Messages), latest.HasMore, nil
+		}
 	}
 	return len(res.Messages), latest.HasMore, nil
 }
