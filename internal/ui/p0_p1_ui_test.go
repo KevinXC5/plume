@@ -146,3 +146,36 @@ func TestUILazyBodyTextFTSSearchAndBatchOpsZeroViolations(t *testing.T) {
 		t.Fatalf("批量归档后收件箱应为空，实际剩余=%d", len(m.filteredMessages.Peek()))
 	}
 }
+
+func TestLocalSearchIncludesOlderBodyOnlyMatches(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := mail.NewEngine(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	msgs := make([]mail.Message, 0, 501)
+	for i := 0; i <= 500; i++ {
+		id := time.Unix(int64(i+1), 0).UTC().Format(time.RFC3339)
+		acct := "new"
+		if i == 0 {
+			acct = "old"
+		}
+		msgs = append(msgs, mail.Message{ID: id, AccountID: acct, RemoteID: id, Date: time.Unix(int64(i+1), 0), BodyText: "排障记录", FolderIDs: []string{"Archive"}, FolderRole: mail.RoleArchive})
+	}
+	if err := e.MailDB().UpsertMessages(msgs); err != nil {
+		t.Fatal(err)
+	}
+	m := NewMailModel(e, false)
+	m.isDemoMode.Set(false)
+	m.searchQuery.Set("排障记录")
+	m.ScheduleLocalSearch()
+	m.contactDialogSearch.Set("记录")
+	m.ScheduleContactLocalSearch()
+	if !m.localSearchHits.Peek()[msgs[0].ID] || !m.contactSearchHits.Peek()[msgs[0].ID] {
+		t.Fatal("列表或联系人搜索遗漏旧账号的正文命中")
+	}
+}

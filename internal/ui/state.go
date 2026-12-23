@@ -318,18 +318,20 @@ type MailModel struct {
 	composeMentionContext *myui.Signal[string]
 	composeEditorSeq      *myui.Signal[uint64]
 	composeQuotedHeader   *myui.Signal[string]
-	composeQuotedMeta   *myui.Signal[string]
-	composeQuotedBody   *myui.Signal[string]
-	composeQuotedHTML   *myui.Signal[string]
-	composeIncludeQuote *myui.Signal[bool]
-	composeInReplyTo     *myui.Signal[string]
-	composeReferences    *myui.Signal[string]
-	composeThreadID      *myui.Signal[string]
-	composeSending     *myui.Signal[bool]
-	composeSigEnabled  *myui.Signal[bool]
-	composeSigText     *myui.Signal[string]
-	composeAttachments *myui.Signal[[]mail.OutgoingAttachment]
-	composeDraftSource *mail.Message
+	composeQuotedMeta     *myui.Signal[string]
+	composeQuotedBody     *myui.Signal[string]
+	composeQuotedHTML     *myui.Signal[string]
+	composeIncludeQuote   *myui.Signal[bool]
+	composeInReplyTo      *myui.Signal[string]
+	composeReferences     *myui.Signal[string]
+	composeThreadID       *myui.Signal[string]
+	composeSending        *myui.Signal[bool]
+	composeSigEnabled     *myui.Signal[bool]
+	composeSigText        *myui.Signal[string]
+	composeAttachments    *myui.Signal[[]mail.OutgoingAttachment]
+	composeDraftSource    *mail.Message
+	draftAttachmentStatus *myui.Signal[string]
+	draftMissing          *myui.Signal[[]draftAttachment]
 
 	// 邮箱账号管理大弹窗（左侧账号列表 + 右侧编辑/新建配置）
 	manageAccountsOpen *myui.Signal[bool]
@@ -439,9 +441,11 @@ type MailModel struct {
 	// 本地 FTS5 搜索与云端搜索防抖及并发取消控制（仅在用户输入/回车搜索时临时运行，零常驻轮询）
 	localSearchMu       sync.Mutex
 	localSearchSeq      uint64
+	localSearchCancel   context.CancelFunc
 	localSearchTimer    *time.Timer
 	contactSearchMu     sync.Mutex
 	contactSearchSeq    uint64
+	contactSearchCancel context.CancelFunc
 	contactSearchTimer  *time.Timer
 	searchOpMu          sync.Mutex
 	searchOpSeq         uint64
@@ -923,6 +927,8 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		composeReferences:      myui.NewSignal(""),
 		composeThreadID:        myui.NewSignal(""),
 		composeSending:         myui.NewSignal(false),
+		draftAttachmentStatus:  myui.NewSignal(""),
+		draftMissing:           myui.NewSignalFunc([]draftAttachment(nil), nil),
 		composeSigEnabled:      myui.NewSignal(false),
 		composeSigText:         myui.NewSignal(""),
 		composeAttachments:     myui.NewSignalFunc([]mail.OutgoingAttachment(nil), nil),
@@ -4059,6 +4065,7 @@ func (m *MailModel) SyncAllCurrentFolder() {
 		var (
 			lastSynced = -1
 			lastTotal  = -1
+			lastReload time.Time
 			progMu     sync.Mutex
 		)
 		prog, doneCount, syncErr := m.engine.SyncTargetsAll(ctx, targets, func(p mail.FolderAllSyncProgress) {
@@ -4083,6 +4090,14 @@ func (m *MailModel) SyncAllCurrentFolder() {
 				m.fullSyncTotal.Set(p.Total)
 			})
 		}, func() {
+			// 多账号共用刷新窗口，在创建全量快照前合并通知，退出时强制再刷新一次。
+			progMu.Lock()
+			if time.Since(lastReload) < 200*time.Millisecond {
+				progMu.Unlock()
+				return
+			}
+			lastReload = time.Now()
+			progMu.Unlock()
 			m.reloadFromEngine()
 		})
 
@@ -5094,6 +5109,10 @@ func (m *MailModel) ScheduleLocalSearch() {
 		m.localSearchTimer.Stop()
 		m.localSearchTimer = nil
 	}
+	if m.localSearchCancel != nil {
+		m.localSearchCancel()
+		m.localSearchCancel = nil
+	}
 	m.localSearchSeq++
 	seq := m.localSearchSeq
 	m.localSearchMu.Unlock()
@@ -5106,20 +5125,16 @@ func (m *MailModel) ScheduleLocalSearch() {
 		return
 	}
 
-	runQuery := func() map[string]bool {
-		ids, err := m.engine.SearchLocalIDs("", rawQ, 500)
-		if err != nil || len(ids) == 0 {
+	runQuery := func(ctx context.Context) map[string]bool {
+		hits, err := m.engine.LocalSearchHits(ctx, rawQ)
+		if err != nil {
 			return map[string]bool{}
-		}
-		hits := make(map[string]bool, len(ids))
-		for _, id := range ids {
-			hits[id] = true
 		}
 		return hits
 	}
 
 	if m.win == nil {
-		hits := runQuery()
+		hits := runQuery(context.Background())
 		m.localSearchQuery.Set(qLower)
 		m.localSearchHits.Set(hits)
 		return
@@ -5130,6 +5145,8 @@ func (m *MailModel) ScheduleLocalSearch() {
 		m.localSearchMu.Unlock()
 		return
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.localSearchCancel = cancel
 	m.localSearchTimer = time.AfterFunc(35*time.Millisecond, func() {
 		select {
 		case <-m.stopCh:
@@ -5142,7 +5159,11 @@ func (m *MailModel) ScheduleLocalSearch() {
 		if stale {
 			return
 		}
-		hits := runQuery()
+		defer cancel()
+		hits := runQuery(ctx)
+		if ctx.Err() != nil {
+			return
+		}
 		m.dispatch(func() {
 			m.localSearchMu.Lock()
 			stillCurrent := m.localSearchSeq == seq
@@ -5167,6 +5188,10 @@ func (m *MailModel) ScheduleContactLocalSearch() {
 		m.contactSearchTimer.Stop()
 		m.contactSearchTimer = nil
 	}
+	if m.contactSearchCancel != nil {
+		m.contactSearchCancel()
+		m.contactSearchCancel = nil
+	}
 	m.contactSearchSeq++
 	seq := m.contactSearchSeq
 	m.contactSearchMu.Unlock()
@@ -5179,20 +5204,16 @@ func (m *MailModel) ScheduleContactLocalSearch() {
 		return
 	}
 
-	runQuery := func() map[string]bool {
-		ids, err := m.engine.SearchLocalIDs("", rawQ, 500)
-		if err != nil || len(ids) == 0 {
+	runQuery := func(ctx context.Context) map[string]bool {
+		hits, err := m.engine.LocalSearchHits(ctx, rawQ)
+		if err != nil {
 			return map[string]bool{}
-		}
-		hits := make(map[string]bool, len(ids))
-		for _, id := range ids {
-			hits[id] = true
 		}
 		return hits
 	}
 
 	if m.win == nil {
-		hits := runQuery()
+		hits := runQuery(context.Background())
 		m.contactSearchQuery.Set(qLower)
 		m.contactSearchHits.Set(hits)
 		return
@@ -5203,6 +5224,8 @@ func (m *MailModel) ScheduleContactLocalSearch() {
 		m.contactSearchMu.Unlock()
 		return
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.contactSearchCancel = cancel
 	m.contactSearchTimer = time.AfterFunc(35*time.Millisecond, func() {
 		select {
 		case <-m.stopCh:
@@ -5215,7 +5238,11 @@ func (m *MailModel) ScheduleContactLocalSearch() {
 		if stale {
 			return
 		}
-		hits := runQuery()
+		defer cancel()
+		hits := runQuery(ctx)
+		if ctx.Err() != nil {
+			return
+		}
 		m.dispatch(func() {
 			m.contactSearchMu.Lock()
 			stillCurrent := m.contactSearchSeq == seq
@@ -6482,7 +6509,7 @@ func (m *MailModel) MarkAllCurrentRead() {
 // OpenReplyCompose 以标准邮件客户端撰写弹窗打开「回复 / 回复全部 / 转发」：
 // 自动填充收件人、抄送地址、主题前缀、对应发件账号及标准引用原文，光标聚焦顶部写正文。
 func (m *MailModel) OpenReplyCompose(mode, presetBody string) {
-	m.composeDraftSource = nil
+	m.beginComposeSession()
 	cur := m.selectedMessage.Peek()
 	if cur == nil {
 		m.OpenCompose("", "", presetBody)
@@ -7215,7 +7242,7 @@ func (m *MailModel) resolveDefaultAccountSignature(acctID string) (string, bool)
 }
 
 func (m *MailModel) OpenCompose(to, subject, body string) {
-	m.composeDraftSource = nil
+	m.beginComposeSession()
 	m.confirmSendPending.Set(false)
 	m.composeTitle.Set("新建邮件")
 	fromID := m.resolveComposeFromID("")
@@ -7284,7 +7311,7 @@ func (m *MailModel) CycleComposeAccount() {
 }
 
 func (m *MailModel) SendComposedEmail(asDraft bool) {
-	if m.composeSending.Peek() {
+	if m.composeSending.Peek() || m.draftAttachmentsBlocked() {
 		return
 	}
 	toRaw := strings.TrimSpace(m.composeTo.Peek())
@@ -7324,8 +7351,17 @@ func (m *MailModel) SendComposedEmail(asDraft bool) {
 	m.sendComposedEmailNow(asDraft)
 }
 
+// 为 SMTP 握手留出基础时间，再按较慢的上行带宽和 Base64 开销估算传输时间。
+func composeSendTimeout(attachments []mail.OutgoingAttachment) time.Duration {
+	var size int64
+	for _, att := range attachments {
+		size += max(att.Size, 0)
+	}
+	return time.Minute + time.Duration(min(size/(96<<10), int64(14*60)))*time.Second
+}
+
 func (m *MailModel) sendComposedEmailNow(asDraft bool) {
-	if m.composeSending.Peek() {
+	if m.composeSending.Peek() || m.draftAttachmentsBlocked() {
 		return
 	}
 	toRaw := strings.TrimSpace(m.composeTo.Peek())
@@ -7445,7 +7481,7 @@ func (m *MailModel) sendComposedEmailNow(asDraft bool) {
 		m.composeSendState.Set(ActionPending)
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), composeSendTimeout(attachments))
 		defer cancel()
 		sendHTML := bodyHTML
 		if m.engine != nil && strings.Contains(sendHTML, mail.InlineImageRefPrefix) {
@@ -7467,10 +7503,19 @@ func (m *MailModel) sendComposedEmailNow(asDraft bool) {
 			savedMsg *mail.Message
 			err      error
 		)
-		if asDraft {
-			savedMsg, err = m.engine.SaveDraft(ctx, req)
-		} else {
-			savedMsg, err = m.engine.Send(ctx, req)
+		// 附件选中后可能已被移动或清理，另存前再次确认，避免覆盖可恢复的旧草稿。
+		for _, att := range attachments {
+			if fi, statErr := os.Stat(att.Path); statErr != nil || !fi.Mode().IsRegular() {
+				err = fmt.Errorf("请重新添加附件 %q", att.Filename)
+				break
+			}
+		}
+		if err == nil {
+			if asDraft {
+				savedMsg, err = m.engine.SaveDraft(ctx, req)
+			} else {
+				savedMsg, err = m.engine.Send(ctx, req)
+			}
 		}
 		if err != nil {
 			m.dispatch(func() {
@@ -7487,7 +7532,8 @@ func (m *MailModel) sendComposedEmailNow(asDraft bool) {
 			})
 			return
 		}
-		if prevDraft != nil {
+		// 仅保存到本地时保留服务器原稿，避免另一设备失去可恢复的副本。
+		if prevDraft != nil && (!asDraft || prevDraft.IsLocalDraft()) {
 			keepID := ""
 			if savedMsg != nil {
 				keepID = savedMsg.ID
@@ -7504,7 +7550,7 @@ func (m *MailModel) sendComposedEmailNow(asDraft bool) {
 			m.composeSending.Set(false)
 			if asDraft {
 				m.composeDraftState.Set(ActionSuccess)
-				m.Notify("草稿已保存")
+				m.Notify("草稿已保存到本机")
 				time.AfterFunc(500*time.Millisecond, func() {
 					m.dispatch(func() {
 						if m.composeSessionID != opSessionID {
@@ -8206,8 +8252,7 @@ func (m *MailModel) hasSupersedingUpdate() bool {
 }
 
 func (m *MailModel) resetComposeFields() {
-	m.composeSessionID++
-	m.composeDraftSource = nil
+	m.beginComposeSession()
 	m.composeSending.Set(false)
 	m.composeTo.Set("")
 	m.composeCc.Set("")
@@ -9052,9 +9097,14 @@ func (m *MailModel) ClearLocalCacheNow() {
 		m.Notify("演示模式下无本地磁盘缓存")
 		return
 	}
-	m.engine.ClearLocalCache()
+	err := m.engine.ClearLocalCache()
 	m.reloadFromEngine()
 	m.RefreshLocalStorageStats()
+	if err != nil {
+		m.flashActionState(m.cacheClearState, ActionError, 2200*time.Millisecond)
+		m.Notify("缓存清理未完成，请稍后重试")
+		return
+	}
 	m.flashActionState(m.cacheClearState, ActionSuccess, 1800*time.Millisecond)
 	m.Notify("已清空本地邮件缓存，点击刷新可随时重新同步")
 }

@@ -144,6 +144,7 @@ type MicrosoftOAuthClientFile struct {
 //   - macOS: 配置 ~/Library/Application Support/Plume，缓存 ~/Library/Caches/Plume，日志 ~/Library/Logs/Plume
 //   - Windows: 配置 %AppData%\Plume，缓存 %LocalAppData%\Plume，日志 %LocalAppData%\Plume\logs
 //   - Linux: 配置 ~/.config/Plume，缓存 ~/.cache/Plume，日志 ~/.cache/Plume/logs
+//
 // 若显式指定 rootDir 或环境变量 PLUME_DATA_DIR，则统一收口至该目录下（含 cache/ 与 logs/）。
 type Store struct {
 	mu              sync.Mutex
@@ -246,10 +247,27 @@ func (s *Store) PartsDir() string { return filepath.Join(s.cacheDir, "parts") }
 func (s *Store) AttachmentsDir() string { return filepath.Join(s.cacheDir, "attachments") }
 
 // ClearAttachmentsDir 删除本地附件预览下载缓存目录。
-func (s *Store) ClearAttachmentsDir() error {
+func (s *Store) ClearAttachmentsDir() error { return s.ClearAttachmentsExcept(nil) }
+
+// ClearAttachmentsExcept 仅删除未被草稿引用的缓存文件，不跟随符号链接。
+func (s *Store) ClearAttachmentsExcept(keep map[string]bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return os.RemoveAll(s.AttachmentsDir())
+	if len(keep) == 0 {
+		return os.RemoveAll(s.AttachmentsDir())
+	}
+	return filepath.WalkDir(s.AttachmentsDir(), func(path string, d os.DirEntry, err error) error {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || keep[path] {
+			return nil
+		}
+		return os.Remove(path)
+	})
 }
 
 // LoadJSON 从数据目录相对路径读取 JSON；文件不存在返回 os.ErrNotExist。

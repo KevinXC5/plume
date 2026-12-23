@@ -287,7 +287,7 @@ func renderComposeDialog(m *MailModel) {
 				strings.TrimSpace(m.composeQuotedHTML.Get()) != ""
 		})
 		hasAttachments := myui.NewMemo(func() bool {
-			return len(m.composeAttachments.Get()) > 0
+			return len(m.composeAttachments.Get()) > 0 || m.draftAttachmentStatus.Get() != ""
 		})
 
 		// 1. 简洁顶部栏（左：弹窗标题；右：存草稿 + 发送 + 关闭）
@@ -695,6 +695,23 @@ func renderComposeDialog(m *MailModel) {
 				s.Wrap(true),
 				s.Align(s.Center),
 			).Children(func() {
+				myui.Show(func() bool { return m.draftAttachmentStatus.Get() != "" }, func() {
+					myui.Text(m.draftAttachmentStatus).Style(s.FontSize(12), s.TextColor(uiTextPrimaryCol()), s.Cursor(s.CursorPointer)).OnClick(m.retryDraftAttachments)
+				})
+				myui.Show(func() bool { return m.draftAttachmentStatus.Get() != draftLoading && len(m.draftMissing.Get()) > 0 }, func() {
+					myui.For(m.draftMissing, func(item draftAttachment) int { return item.index }, func(item draftAttachment) {
+						name := sanitizeAttachmentFilename(item.att.Filename)
+						label := name
+						if chars := []rune(name); len(chars) > 23 {
+							label = string(chars[:12]) + "…" + string(chars[len(chars)-9:])
+						}
+						myui.Row().Style(s.Height(26), s.Padding(0, 9), s.Radius(7), s.Align(s.Center), s.Background(colDangerSoft), s.Cursor(s.CursorPointer)).Tooltip("仅从当前编辑内容中移除 " + name).OnClick(func() {
+							m.removeFailedDraftAttachment(item)
+						}).Children(func() {
+							myui.Text("移除 "+label).Style(s.FontSize(12), s.TextColor(colAccentRed))
+						})
+					})
+				})
 				myui.For(m.composeAttachments, func(a mail.OutgoingAttachment) string { return a.Path }, func(att mail.OutgoingAttachment) {
 					item := att
 					var attPillSt s.Attr
@@ -4756,7 +4773,7 @@ func renderSettingsStorageTab(m *MailModel) {
 	myui.Column().Style(s.Width(s.Fill), s.Padding(22, 24), s.Gap(16)).Children(func() {
 		// 1. 本地磁盘占用概览与一键清理
 		renderSettingsCard(func() {
-			renderSettingsRow("本地邮件缓存", "离线加速阅读缓存，清理后不删除远端邮件，可随时重新同步", func() {
+			renderSettingsRow("本地邮件缓存", "清理离线邮件和预览文件，保留本地草稿及其附件", func() {
 				myui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 					myui.Text(func() string {
 						st := m.storageStats.Get()

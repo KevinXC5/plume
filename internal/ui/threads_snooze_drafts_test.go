@@ -431,3 +431,148 @@ func TestDraftContinueEditingRestoresAttachmentsAndCleansOldDraftOnSend(t *testi
 		t.Fatalf("真实引擎发送后旧草稿应自动从 SQLite 与内存清理，实际 draftsCount=%d", mReal.draftsCount.Peek())
 	}
 }
+
+type draftDownloadProvider struct {
+	snoozeAndDraftMockProvider
+	release chan struct{}
+	calls   atomic.Int32
+	saves   atomic.Int32
+	deletes atomic.Int32
+}
+
+func (p *draftDownloadProvider) DownloadAttachment(ctx context.Context, remote, id string) ([]byte, error) {
+	if p.calls.Add(1) == 1 {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-p.release:
+			return nil, os.ErrNotExist
+		}
+	}
+	return []byte("pdf"), nil
+}
+func (p *draftDownloadProvider) SaveDraft(ctx context.Context, r mail.SendRequest) (*mail.Message, error) {
+	p.saves.Add(1)
+	return p.snoozeAndDraftMockProvider.SaveDraft(ctx, r)
+}
+func (p *draftDownloadProvider) PermanentDelete(context.Context, string) error {
+	p.deletes.Add(1)
+	return nil
+}
+
+func TestDraftAttachmentGateAndRetry(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := mail.NewEngine(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	p := &draftDownloadProvider{release: make(chan struct{})}
+	a := mail.AccountConfig{ID: "draft-test", Provider: mail.ProviderIMAP, Email: "user@example.com"}
+	e.SetProviderForTest(a, p)
+	m := NewMailModel(e, false)
+	m.confirmBeforeSend.Set(false)
+	m.OpenDraftCompose(mail.Message{ID: "cloud", AccountID: a.ID, Provider: a.Provider, RemoteID: "Drafts\x0042", FolderRole: mail.RoleDrafts, Subject: "测试", BodyText: "测试", To: []string{"recipient@example.com"}, Attachments: []mail.Attachment{{ID: "1", Filename: "a.pdf"}, {ID: "2", Filename: "b.pdf"}}})
+	check := func() {
+		t.Helper()
+		for _, asDraft := range []bool{true, false} {
+			m.SendComposedEmail(asDraft)
+			if m.composeSending.Peek() || p.saves.Load() != 0 || p.sentCount.Load() != 0 || p.deletes.Load() != 0 {
+				t.Fatal("附件未就绪时不应提交或删除原稿")
+			}
+		}
+	}
+	wait := func(f func() bool) {
+		t.Helper()
+		until := time.Now().Add(2 * time.Second)
+		for !f() {
+			if time.Now().After(until) {
+				t.Fatal("等待附件状态超时")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	check()
+	close(p.release)
+	wait(func() bool { return strings.Contains(m.draftAttachmentStatus.Peek(), "重试") })
+	check()
+	m.retryDraftAttachments()
+	wait(func() bool { return m.draftAttachmentStatus.Peek() == "" })
+	if len(m.composeAttachments.Peek()) != 2 || p.calls.Load() != 3 {
+		t.Fatal("仅应重试失败的附件")
+	}
+	m.SendComposedEmail(true)
+	wait(func() bool { return !m.composeSending.Peek() })
+	if p.saves.Load() != 1 || p.deletes.Load() != 0 {
+		t.Fatal("另存到本机时应保留远端原稿")
+	}
+}
+
+func TestDraftZeroByteAttachment(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := mail.NewEngine(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	a := mail.AccountConfig{ID: "empty", Provider: mail.ProviderIMAP, Email: "user@example.com"}
+	e.SetProviderForTest(a, &snoozeAndDraftMockProvider{})
+	m := NewMailModel(e, false)
+	draft := mail.Message{AccountID: a.ID, Provider: a.Provider, RemoteID: "Drafts\x0042"}
+	att := mail.Attachment{ID: "1", Filename: "empty.txt"}
+	file, err := m.loadDraftAttachment(draft, att)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(file.Path); err != nil || fi.Size() != 0 || file.Filename != att.Filename {
+		t.Fatalf("空附件落盘异常 %v %v", file, err)
+	}
+	att.Size = 64
+	if _, err := m.loadDraftAttachment(draft, att); err == nil {
+		t.Fatal("服务器未返回已知非空文件的内容，不能标记为已就绪")
+	}
+}
+
+func TestDraftRemoveFailedAttachmentsIndividually(t *testing.T) {
+	m := NewMailModel(nil, true)
+	valid := filepath.Join(t.TempDir(), "valid.txt")
+	if err := os.WriteFile(valid, []byte("ok"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m.OpenDraftCompose(mail.Message{ID: "missing", Provider: mail.ProviderDemo, RemoteID: "Drafts\x00draft-1", FolderRole: mail.RoleDrafts, Subject: "编辑中的内容", BodyText: "保留正文", Attachments: []mail.Attachment{
+		{Filename: "a.pdf", LocalPath: valid + ".a"}, {Filename: "b.pdf", LocalPath: valid + ".b"}, {Filename: "valid.txt", LocalPath: valid},
+	}})
+	until := time.Now().Add(2 * time.Second)
+	for m.draftAttachmentStatus.Peek() == draftLoading && time.Now().Before(until) {
+		time.Sleep(time.Millisecond)
+	}
+	tt := myui.NewTester(BuildAppView(m), 1440, 900)
+	tt.Advance(250 * time.Millisecond)
+	for i, label := range []string{"移除 a.pdf", "移除 b.pdf"} {
+		m.SendComposedEmail(true)
+		if !m.composeOpen.Peek() || len(m.draftMissing.Peek()) != 2-i {
+			t.Fatal("未明确移除前不能另存")
+		}
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Advance(150 * time.Millisecond)
+		if tt.HasText(label) {
+			t.Fatal("未移除指定失效附件")
+		}
+		assertZeroSignalViolations(t, tt)
+	}
+	if m.draftAttachmentsBlocked() || len(m.composeAttachments.Peek()) != 1 || m.composeAttachments.Peek()[0].Path != valid || m.composeBody.Peek() != "保留正文" {
+		t.Fatal("移除失败项应保留正文及可用附件并解除拦截")
+	}
+	m.SendComposedEmail(true)
+	if m.composeOpen.Peek() {
+		t.Fatal("移除失效附件后应能另存")
+	}
+}

@@ -1,6 +1,7 @@
 package mail
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/rand"
 	"encoding/base64"
@@ -1967,6 +1968,14 @@ func formatRFC2822AddressList(addrs []string, fieldLabel string) (string, error)
 // - 含附件时自动外层封装 multipart/mixed（有 HTML 时内嵌 multipart/alternative）。
 // 任意邮件头非法控制字符或附件读取失败均返回明确错误，绝不静默丢弃附件发信。
 func BuildRFC2822Message(fromName, fromEmail string, req SendRequest) ([]byte, error) {
+	var out bytes.Buffer
+	if err := WriteRFC2822Message(&out, fromName, fromEmail, req); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+func messageHeaders(fromName, fromEmail string, req SendRequest) ([]byte, error) {
 	if hasHeaderControlChar(fromName) || hasHeaderControlChar(fromEmail) {
 		return nil, fmt.Errorf("发件人头包含非法控制字符")
 	}
@@ -2014,16 +2023,67 @@ func BuildRFC2822Message(fromName, fromEmail string, req SendRequest) ([]byte, e
 	fmt.Fprintf(&b, "MIME-Version: 1.0\r\n")
 	fmt.Fprintf(&b, "X-Mailer: Plume Mail\r\n")
 
-	writeBase64Lines := func(dst *bytes.Buffer, raw []byte) {
-		encoded := base64.StdEncoding.EncodeToString(raw)
-		for i := 0; i < len(encoded); i += 76 {
-			end := min(i+76, len(encoded))
-			dst.WriteString(encoded[i:end])
-			dst.WriteString("\r\n")
-		}
-	}
+	return b.Bytes(), nil
+}
 
-	writeAlternativeBody := func(dst *bytes.Buffer, altBoundary, plainText, htmlText string) {
+// 每 57 字节产生一行 76 字符的 Base64。除最后一块外，读取缓冲区必须是 57 的整数倍。
+func writeBase64Lines(dst *bufio.Writer, raw []byte) error {
+	var line [78]byte
+	for len(raw) > 0 {
+		n := min(len(raw), 57)
+		base64.StdEncoding.Encode(line[:], raw[:n])
+		end := base64.StdEncoding.EncodedLen(n)
+		line[end], line[end+1] = '\r', '\n'
+		if _, err := dst.Write(line[:end+2]); err != nil {
+			return err
+		}
+		raw = raw[n:]
+	}
+	return nil
+}
+
+func writeAttachment(dst *bufio.Writer, att OutgoingAttachment, buf []byte) error {
+	f, err := os.Open(att.Path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("不是普通文件")
+	}
+	for remaining := info.Size(); remaining > 0; {
+		chunk := buf[:min(int64(len(buf)), remaining)]
+		if _, err := io.ReadFull(f, chunk); err != nil {
+			return err
+		}
+		if err := writeBase64Lines(dst, chunk); err != nil {
+			return err
+		}
+		remaining -= int64(len(chunk))
+	}
+	return nil
+}
+
+// WriteRFC2822Message 顺序读取每个附件，编码后直接写入目标。写失败时调用者必须放弃整封邮件。
+func WriteRFC2822Message(w io.Writer, fromName, fromEmail string, req SendRequest) error {
+	header, err := messageHeaders(fromName, fromEmail, req)
+	if err != nil {
+		return err
+	}
+	return writeMessageBody(w, header, req)
+}
+
+func writeMessageBody(w io.Writer, header []byte, req SendRequest) error {
+	// bufio 会保留首次写失败，所有正常返回路径均检查 Flush。
+	b := bufio.NewWriterSize(w, 32<<10)
+	if _, err := b.Write(header); err != nil {
+		return err
+	}
+	writeAlternativeBody := func(dst *bufio.Writer, altBoundary, plainText, htmlText string) {
 		fmt.Fprintf(dst, "--%s\r\n", altBoundary)
 		fmt.Fprintf(dst, "Content-Type: text/plain; charset=UTF-8\r\n")
 		fmt.Fprintf(dst, "Content-Transfer-Encoding: base64\r\n\r\n")
@@ -2059,75 +2119,64 @@ func BuildRFC2822Message(fromName, fromEmail string, req SendRequest) ([]byte, e
 
 	hasHTML := strings.TrimSpace(req.BodyHTML) != ""
 
-	// 读取全部本地附件，任何读取失败立即中止发信防止静默漏发附件
-	type loadedAttach struct {
-		filename string
-		mimeType string
-		data     []byte
+	if len(req.Attachments) == 0 && !hasHTML {
+		fmt.Fprintf(b, "Content-Type: text/plain; charset=UTF-8\r\n")
+		fmt.Fprintf(b, "Content-Transfer-Encoding: base64\r\n")
+		fmt.Fprintf(b, "\r\n")
+		writeBase64Lines(b, []byte(req.BodyText))
+		return b.Flush()
 	}
-	var loaded []loadedAttach
+
+	if len(req.Attachments) == 0 && hasHTML {
+		altBoundary := multipart.NewWriter(&bytes.Buffer{}).Boundary()
+		fmt.Fprintf(b, "Content-Type: multipart/alternative; boundary=%q\r\n\r\n", altBoundary)
+		writeAlternativeBody(b, altBoundary, req.BodyText, req.BodyHTML)
+		return b.Flush()
+	}
+
+	mw := multipart.NewWriter(b)
+	boundary := mw.Boundary()
+	fmt.Fprintf(b, "Content-Type: multipart/mixed; boundary=%q\r\n\r\n", boundary)
+
+	// 第一部分：正文（纯文本或内嵌 multipart/alternative）
+	fmt.Fprintf(b, "--%s\r\n", boundary)
+	if hasHTML {
+		altBoundary := multipart.NewWriter(&bytes.Buffer{}).Boundary()
+		fmt.Fprintf(b, "Content-Type: multipart/alternative; boundary=%q\r\n\r\n", altBoundary)
+		writeAlternativeBody(b, altBoundary, req.BodyText, req.BodyHTML)
+	} else {
+		fmt.Fprintf(b, "Content-Type: text/plain; charset=UTF-8\r\n")
+		fmt.Fprintf(b, "Content-Transfer-Encoding: base64\r\n\r\n")
+		writeBase64Lines(b, []byte(req.BodyText))
+	}
+
+	buf := make([]byte, 57*512)
 	for _, att := range req.Attachments {
-		fname := strings.TrimSpace(att.Filename)
-		if fname == "" {
-			fname = filepath.Base(att.Path)
-		}
-		raw, err := os.ReadFile(att.Path)
-		if err != nil {
-			return nil, fmt.Errorf("读取附件 %q 失败: %w", fname, err)
+		name := strings.TrimSpace(att.Filename)
+		if name == "" {
+			name = filepath.Base(att.Path)
 		}
 		mt := strings.TrimSpace(att.MIMEType)
 		if mt == "" {
-			if byExt := mime.TypeByExtension(filepath.Ext(fname)); byExt != "" {
-				mt = byExt
-			} else {
-				mt = "application/octet-stream"
-			}
+			mt = mime.TypeByExtension(filepath.Ext(name))
 		}
-		loaded = append(loaded, loadedAttach{filename: fname, mimeType: mt, data: raw})
+		if mt == "" {
+			mt = "application/octet-stream"
+		}
+		if hasHeaderControlChar(mt) || hasHeaderControlChar(name) {
+			return fmt.Errorf("附件头包含非法控制字符")
+		}
+		encName := mime.QEncoding.Encode("utf-8", name)
+		fmt.Fprintf(b, "\r\n--%s\r\n", boundary)
+		fmt.Fprintf(b, "Content-Type: %s; name=%q\r\n", mt, encName)
+		fmt.Fprintf(b, "Content-Disposition: attachment; filename=%q\r\n", encName)
+		fmt.Fprintf(b, "Content-Transfer-Encoding: base64\r\n\r\n")
+		if err := writeAttachment(b, att, buf); err != nil {
+			return fmt.Errorf("写入附件 %q 失败: %w", name, err)
+		}
 	}
-
-	if len(loaded) == 0 && !hasHTML {
-		fmt.Fprintf(&b, "Content-Type: text/plain; charset=UTF-8\r\n")
-		fmt.Fprintf(&b, "Content-Transfer-Encoding: base64\r\n")
-		fmt.Fprintf(&b, "\r\n")
-		writeBase64Lines(&b, []byte(req.BodyText))
-		return b.Bytes(), nil
-	}
-
-	if len(loaded) == 0 && hasHTML {
-		altBoundary := multipart.NewWriter(&bytes.Buffer{}).Boundary()
-		fmt.Fprintf(&b, "Content-Type: multipart/alternative; boundary=%q\r\n\r\n", altBoundary)
-		writeAlternativeBody(&b, altBoundary, req.BodyText, req.BodyHTML)
-		return b.Bytes(), nil
-	}
-
-	mw := multipart.NewWriter(&b)
-	boundary := mw.Boundary()
-	fmt.Fprintf(&b, "Content-Type: multipart/mixed; boundary=%q\r\n\r\n", boundary)
-
-	// 第一部分：正文（纯文本或内嵌 multipart/alternative）
-	fmt.Fprintf(&b, "--%s\r\n", boundary)
-	if hasHTML {
-		altBoundary := multipart.NewWriter(&bytes.Buffer{}).Boundary()
-		fmt.Fprintf(&b, "Content-Type: multipart/alternative; boundary=%q\r\n\r\n", altBoundary)
-		writeAlternativeBody(&b, altBoundary, req.BodyText, req.BodyHTML)
-	} else {
-		fmt.Fprintf(&b, "Content-Type: text/plain; charset=UTF-8\r\n")
-		fmt.Fprintf(&b, "Content-Transfer-Encoding: base64\r\n\r\n")
-		writeBase64Lines(&b, []byte(req.BodyText))
-	}
-
-	// 其余部分：本地文件附件
-	for _, att := range loaded {
-		encName := mime.QEncoding.Encode("utf-8", att.filename)
-		fmt.Fprintf(&b, "\r\n--%s\r\n", boundary)
-		fmt.Fprintf(&b, "Content-Type: %s; name=%q\r\n", att.mimeType, encName)
-		fmt.Fprintf(&b, "Content-Disposition: attachment; filename=%q\r\n", encName)
-		fmt.Fprintf(&b, "Content-Transfer-Encoding: base64\r\n\r\n")
-		writeBase64Lines(&b, att.data)
-	}
-	fmt.Fprintf(&b, "\r\n--%s--\r\n", boundary)
-	return b.Bytes(), nil
+	fmt.Fprintf(b, "\r\n--%s--\r\n", boundary)
+	return b.Flush()
 }
 
 // FormatMessageTimes 生成列表短时间、阅读区完整时间与中文详情时间。

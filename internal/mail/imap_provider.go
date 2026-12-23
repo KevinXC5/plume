@@ -3297,7 +3297,7 @@ func (p *IMAPProvider) Send(ctx context.Context, req SendRequest) (*Message, err
 	} else {
 		req.MessageID = normalizeRFC2822MessageID(req.MessageID, acct.Email)
 	}
-	rawMsg, err := BuildRFC2822Message(acct.DisplayName, acct.Email, req)
+	header, err := messageHeaders(acct.DisplayName, acct.Email, req)
 	if err != nil {
 		return nil, err
 	}
@@ -3329,8 +3329,9 @@ func (p *IMAPProvider) Send(ctx context.Context, req SendRequest) (*Message, err
 		if err != nil {
 			return err
 		}
-		if _, err = w.Write(rawMsg); err != nil {
-			_ = w.Close()
+		if err = writeMessageBody(w, header, req); err != nil {
+			// DATA 的 Close 会提交邮件。读取或编码中断时直接断开连接，避免提交残缺的邮件。
+			_ = conn.Close()
 			return err
 		}
 		if err := w.Close(); err != nil {
@@ -3389,7 +3390,7 @@ func (p *IMAPProvider) Send(ctx context.Context, req SendRequest) (*Message, err
 
 func (p *IMAPProvider) SaveDraft(_ context.Context, req SendRequest) (*Message, error) {
 	acct := p.accountConfig()
-	remoteID := fmt.Sprintf("Drafts\x00draft-%d", time.Now().UnixNano())
+	remoteID := fmt.Sprintf("%s%d", localDraftPrefix, time.Now().UnixNano())
 	var atts []Attachment
 	for i, a := range req.Attachments {
 		fname := strings.TrimSpace(a.Filename)

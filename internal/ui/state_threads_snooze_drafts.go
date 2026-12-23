@@ -669,9 +669,15 @@ func cleanDraftSubjectForEdit(sub string) string {
 }
 
 // OpenDraftCompose 从草稿箱打开指定草稿继续编辑，完整恢复收件人、抄送、主题、正文、引用链与附件，
-// 并在最终发送或重新保存新版草稿后自动清理旧草稿。
+// 另存到本机时保留云端原稿。
 func (m *MailModel) OpenDraftCompose(draft mail.Message) {
 	if m == nil {
+		return
+	}
+	// 部分正文可能缺少后续 MIME 分段，不能用不完整的附件清单开启编辑。
+	if draft.BodyTruncated && !draft.BodyFullLoaded && !draft.IsLocalDraft() {
+		m.ensureFullBodyForID(draft.ID)
+		m.Notify("正在加载完整草稿，请稍后再编辑")
 		return
 	}
 	draftCopy := draft
@@ -684,16 +690,16 @@ func (m *MailModel) OpenDraftCompose(draft mail.Message) {
 	}
 
 	var (
-		localAtts      []mail.OutgoingAttachment
-		remoteFetchAtt []mail.Attachment
+		localAtts []mail.OutgoingAttachment
+		missing   []draftAttachment
 	)
-	for _, att := range draft.Attachments {
+	for i, att := range draft.Attachments {
 		if att.Inline {
 			continue
 		}
 		lp := strings.TrimSpace(att.LocalPath)
 		if lp != "" {
-			if fi, err := os.Stat(lp); err == nil && !fi.IsDir() {
+			if fi, err := os.Stat(lp); err == nil && fi.Mode().IsRegular() {
 				mt := strings.TrimSpace(att.ContentType)
 				if mt == "" {
 					mt = mime.TypeByExtension(filepath.Ext(att.Filename))
@@ -707,8 +713,8 @@ func (m *MailModel) OpenDraftCompose(draft mail.Message) {
 				continue
 			}
 		}
-		if m.engine != nil && draft.Provider != mail.ProviderDemo && draft.RemoteID != "" && !strings.Contains(draft.RemoteID, "\x00draft-") {
-			remoteFetchAtt = append(remoteFetchAtt, att)
+		if draft.Provider != mail.ProviderDemo || lp != "" {
+			missing = append(missing, draftAttachment{index: i, att: att})
 		}
 	}
 
@@ -728,8 +734,7 @@ func (m *MailModel) OpenDraftCompose(draft mail.Message) {
 		inReplyToHeader = "<" + inReplyToHeader + ">"
 	}
 
-	m.composeSessionID++
-	opSession := m.composeSessionID
+	m.beginComposeSession()
 	m.composeDraftSource = &draftCopy
 	m.confirmSendPending.Set(false)
 	m.composeTitle.Set("编辑草稿")
@@ -759,47 +764,133 @@ func (m *MailModel) OpenDraftCompose(draft mail.Message) {
 	m.composeFromMenuOpen.Set(false)
 	m.composeOpen.Set(true)
 
-	// 若该草稿来自其他客户端同步至云端的真实 IMAP 草稿，后台按需拉取其远端附件到本地缓存目录供继续发送
-	if len(remoteFetchAtt) > 0 && m.engine != nil && m.engine.Store() != nil {
-		cacheDir := filepath.Join(m.engine.Store().AttachmentsDir(), "drafts")
-		go func() {
-			_ = os.MkdirAll(cacheDir, 0o700)
-			var fetched []mail.OutgoingAttachment
-			for i, att := range remoteFetchAtt {
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				data, err := m.engine.DownloadAttachment(ctx, draftCopy.AccountID, draftCopy.RemoteID, att.ID)
-				cancel()
-				if err != nil || len(data) == 0 {
-					continue
-				}
-				safeName := filepath.Base(strings.TrimSpace(att.Filename))
-				if safeName == "" || safeName == "." || safeName == "/" {
-					safeName = fmt.Sprintf("draft-attachment-%d", i+1)
-				}
-				dst := filepath.Join(cacheDir, fmt.Sprintf("%d_%s", time.Now().UnixNano(), safeName))
-				if wErr := os.WriteFile(dst, data, 0o600); wErr != nil {
-					continue
-				}
-				fetched = append(fetched, mail.OutgoingAttachment{
-					Path:     dst,
-					Filename: safeName,
-					MIMEType: att.ContentType,
-					Size:     int64(len(data)),
-				})
+	m.draftMissing.Set(missing)
+	m.retryDraftAttachments()
+}
+
+// 每次打开新撰写窗口都使旧的编辑器快照和附件回调失效。
+func (m *MailModel) beginComposeSession() {
+	m.composeSessionID++
+	m.composeDraftSource = nil
+	m.composeSending.Set(false)
+	m.draftAttachmentStatus.Set("")
+	m.draftMissing.Set(nil)
+}
+
+// 以原始位置区分同名、缺少 ID 的附件。重试与移除都只影响当前编辑副本。
+type draftAttachment struct {
+	index int
+	att   mail.Attachment
+}
+
+func (m *MailModel) setFailedDraftAttachments(failed []draftAttachment) {
+	m.draftMissing.Set(failed)
+	if len(failed) > 0 {
+		m.draftAttachmentStatus.Set(fmt.Sprintf("%d 个附件未就绪，点击重试", len(failed)))
+		return
+	}
+	m.draftAttachmentStatus.Set("")
+}
+
+func (m *MailModel) removeFailedDraftAttachment(item draftAttachment) {
+	if m.draftAttachmentStatus.Peek() == draftLoading {
+		return
+	}
+	missing := m.draftMissing.Peek()
+	if i := slices.Index(missing, item); i >= 0 {
+		m.setFailedDraftAttachments(slices.Delete(slices.Clone(missing), i, i+1))
+		m.confirmSendPending.Set(false)
+	}
+}
+
+const draftLoading = "正在加载草稿附件…"
+
+func (m *MailModel) draftAttachmentsBlocked() bool {
+	if status := m.draftAttachmentStatus.Peek(); status != "" {
+		m.confirmSendPending.Set(false)
+		m.Notify(status)
+		return true
+	}
+	return false
+}
+
+// 仅重试缺少的文件，保留用户已编辑的正文及本次新增或删除的附件。
+func (m *MailModel) retryDraftAttachments() {
+	if m.composeDraftSource == nil || len(m.draftMissing.Peek()) == 0 || m.draftAttachmentStatus.Peek() == draftLoading {
+		return
+	}
+	draft := *m.composeDraftSource
+	missing := m.draftMissing.Peek()
+	session := m.composeSessionID
+	m.draftAttachmentStatus.Set(draftLoading)
+	go func() {
+		var failed []draftAttachment
+		var fetched []mail.OutgoingAttachment
+		for _, att := range missing {
+			file, err := m.loadDraftAttachment(draft, att.att)
+			if err != nil {
+				failed = append(failed, att)
+				continue
 			}
-			if len(fetched) == 0 {
+			fetched = append(fetched, file)
+		}
+		m.dispatch(func() {
+			if session != m.composeSessionID || !m.composeOpen.Peek() {
 				return
 			}
-			m.dispatch(func() {
-				if m.composeSessionID != opSession || !m.composeOpen.Peek() {
-					return
-				}
-				curAtts := append([]mail.OutgoingAttachment(nil), m.composeAttachments.Peek()...)
-				curAtts = append(curAtts, fetched...)
-				m.composeAttachments.Set(curAtts)
-			})
-		}()
+			if len(fetched) > 0 {
+				cur := slices.Clone(m.composeAttachments.Peek())
+				m.composeAttachments.Set(append(cur, fetched...))
+			}
+			m.setFailedDraftAttachments(failed)
+		})
+	}()
+}
+
+func (m *MailModel) loadDraftAttachment(draft mail.Message, att mail.Attachment) (mail.OutgoingAttachment, error) {
+	var empty mail.OutgoingAttachment
+	if draft.IsLocalDraft() || draft.Provider == mail.ProviderDemo {
+		fi, err := os.Stat(att.LocalPath)
+		if err != nil || !fi.Mode().IsRegular() {
+			return empty, os.ErrNotExist
+		}
+		return mail.OutgoingAttachment{Path: att.LocalPath, Filename: att.Filename, MIMEType: att.ContentType, Size: fi.Size()}, nil
 	}
+	if m.engine == nil || m.engine.Store() == nil || draft.RemoteID == "" {
+		return empty, os.ErrNotExist
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	data, err := m.engine.DownloadAttachment(ctx, draft.AccountID, draft.RemoteID, att.ID)
+	if err != nil {
+		return empty, err
+	}
+	// 服务器允许合法的空文件。仅在已知附件非空却没有收到数据时阻止提交。
+	if len(data) == 0 && att.Size > 0 {
+		return empty, fmt.Errorf("未收到草稿附件内容")
+	}
+	dir := filepath.Join(m.engine.Store().AttachmentsDir(), "drafts")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return empty, err
+	}
+	f, err := os.CreateTemp(dir, "draft-*")
+	if err != nil {
+		return empty, err
+	}
+	_, err = f.Write(data)
+	closeErr := f.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+		return empty, err
+	}
+	name := filepath.Base(strings.TrimSpace(att.Filename))
+	if name == "." || name == "" || name == string(filepath.Separator) {
+		name = "附件"
+	}
+	return mail.OutgoingAttachment{Path: f.Name(), Filename: name, MIMEType: att.ContentType, Size: int64(len(data))}, nil
 }
 
 // removeReplacedDraft 在草稿成功发送或另存为新版草稿后自动清理原草稿记录。
