@@ -1438,6 +1438,10 @@ func renderEmailListPane(m *MailModel, collapse *myui.Animated) {
 										return "正在加载更早邮件…"
 									}
 									total := m.folderTotalCount.Get()
+									loaded := m.folderLoadedCount.Get()
+									if total > 0 && loaded > 0 && loaded < total {
+										return "加载更早邮件 · 已加载 " + strconv.Itoa(loaded) + " / " + strconv.Itoa(total) + " 封"
+									}
 									if total > 0 {
 										return "加载更早邮件 · 共 " + strconv.Itoa(total) + " 封"
 									}

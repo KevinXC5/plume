@@ -83,13 +83,14 @@ type pendingMoveOp struct {
 	expiresAt time.Time
 }
 
-// FolderPageState 记录单个账号某文件夹的远端邮件总数与历史分页游标状态。
+// FolderPageState 记录单个账号某文件夹的远端邮件总数、本地已加载封数与历史分页游标状态。
 type FolderPageState struct {
-	TotalMessages uint32
-	OldestSeq     uint32
-	OldestUID     uint32
-	HasMore       bool
-	LoadingMore   bool
+	TotalMessages  uint32
+	LoadedMessages int
+	OldestSeq      uint32
+	OldestUID      uint32
+	HasMore        bool
+	LoadingMore    bool
 }
 
 func clampSyncLimit(limit int) int {
@@ -268,7 +269,7 @@ func (e *Engine) DefaultSyncLimit() int {
 	return clampSyncLimit(n)
 }
 
-// FolderPage 返回指定账号文件夹当前的远端历史分页状态。
+// FolderPage 返回指定账号文件夹当前的远端历史分页状态与本地已加载封数。
 func (e *Engine) FolderPage(accountID, folderID string) FolderPageState {
 	targetBox := strings.TrimSpace(folderID)
 	if targetBox == "" {
@@ -277,7 +278,17 @@ func (e *Engine) FolderPage(accountID, folderID string) FolderPageState {
 	key := accountID + "\x00" + targetBox
 	e.mu.RLock()
 	st := e.folderPages[key]
+	loaded := 0
+	for _, msg := range e.messages[accountID] {
+		if msg.IsLocalDraft() {
+			continue
+		}
+		if slices.Contains(msg.FolderIDs, targetBox) {
+			loaded++
+		}
+	}
 	e.mu.RUnlock()
+	st.LoadedMessages = loaded
 	return st
 }
 
@@ -1778,9 +1789,9 @@ func (e *Engine) syncAccount(ctx context.Context, accountID string, opts SyncOpt
 				page.OldestSeq = res.OldestSeq
 			}
 			if !res.HasMore || (syncOpts.BeforeUID > 0 && (resOldestUID <= 1 || len(res.Messages) == 0)) || (syncOpts.BeforeUID == 0 && res.OldestSeq <= 1) {
-				if page.OldestSeq == 0 || res.OldestSeq == 1 {
-					page.OldestSeq = 1
-				}
+				// 无论是按序列号还是按 BeforeUID 翻页，确认已经触底后一律将 OldestSeq 归 1，
+				// 防止后续首屏常规同步在目录删信后因 res.OldestSeq < page.OldestSeq 把 HasMore 误翻回 true。
+				page.OldestSeq = 1
 				page.HasMore = false
 			} else {
 				page.HasMore = true

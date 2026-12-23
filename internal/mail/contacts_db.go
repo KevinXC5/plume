@@ -257,6 +257,23 @@ func fallbackContactDisplayName(name, email string) string {
 	return email
 }
 
+// normalizeContactNameKey 生成忽略大小写与空白的姓名比较键，避免空格差异把同一发件人误判为多人。
+func normalizeContactNameKey(name string) string {
+	clean := cleanContactName(name)
+	if clean == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(clean))
+	for _, r := range clean {
+		if unicode.IsSpace(r) {
+			continue
+		}
+		b.WriteRune(unicode.ToLower(r))
+	}
+	return b.String()
+}
+
 // initContactsSchema 在同一 SQLite 缓存数据库中平滑初始化 contacts 表及索引，不破坏任何已有表。
 func (m *MailDB) initContactsSchema() error {
 	stmts := []string{
@@ -735,6 +752,9 @@ func (m *MailDB) DeleteContact(email string) error {
 type aggregatedAutoContact struct {
 	email         string
 	bestName      string
+	topRank       int
+	topNorm       string
+	ambiguous     bool
 	count         int
 	lastContacted time.Time
 }
@@ -765,17 +785,28 @@ func aggregateContactsFromMessages(msgs []Message, selfEmails map[string]bool) m
 					cleanName = cleanContactName(rawAddr[:lt])
 				}
 			}
+			q := contactNameQuality(cleanName, email)
+			norm := normalizeContactNameKey(cleanName)
 			entry, ok := agg[email]
 			if !ok {
 				entry = &aggregatedAutoContact{
 					email:         email,
 					bestName:      cleanName,
+					topRank:       q,
+					topNorm:       norm,
 					lastContacted: msg.Date,
 				}
 				agg[email] = entry
 			} else {
-				if contactNameQuality(cleanName, email) > contactNameQuality(entry.bestName, email) {
+				switch {
+				case q > entry.topRank:
 					entry.bestName = cleanName
+					entry.topRank = q
+					entry.topNorm = norm
+					entry.ambiguous = false
+				case q == entry.topRank && q >= 2 && norm != "" && entry.topNorm != "" && norm != entry.topNorm:
+					// 同一邮箱在最高命名质量级别出现多名不同发件人显示名（如 JIRA/系统共用邮箱），标记为共用地址
+					entry.ambiguous = true
 				}
 				if msg.Date.After(entry.lastContacted) {
 					entry.lastContacted = msg.Date
@@ -881,6 +912,9 @@ func (m *MailDB) RecordContactsFromMessages(msgs []Message, selfEmails map[strin
 		err := selStmt.QueryRow(email).Scan(&oldName, &oldSource, &oldCount, &oldLastNs, &oldDeleted)
 		if errors.Is(err, sql.ErrNoRows) {
 			disp := fallbackContactDisplayName(item.bestName, email)
+			if item.ambiguous {
+				disp = fallbackContactDisplayName("", email)
+			}
 			if _, ierr := insStmt.Exec(email, disp, ContactSourceAuto, item.count, lastNs, nowNs, nowNs); ierr != nil {
 				return ierr
 			}
@@ -912,8 +946,17 @@ func (m *MailDB) RecordContactsFromMessages(msgs []Message, selfEmails map[strin
 			}
 			continue
 		}
+		oldQ := contactNameQuality(oldName, email)
+		oldNorm := normalizeContactNameKey(oldName)
+		crossBatchAmbiguous := !item.ambiguous && oldQ >= 2 && oldQ == item.topRank &&
+			oldNorm != "" && item.topNorm != "" && oldNorm != item.topNorm
+
 		nextName := oldName
-		if contactNameQuality(item.bestName, email) > contactNameQuality(oldName, email) {
+		switch {
+		case item.ambiguous || crossBatchAmbiguous:
+			// 多发件人共用地址回退为中性邮箱前缀，并自动修复旧缓存中已绑定的单个操作人姓名
+			nextName = fallbackContactDisplayName("", email)
+		case item.topRank > oldQ:
 			nextName = item.bestName
 		}
 		if nextName == "" {
@@ -1005,9 +1048,13 @@ func DemoContacts() []Contact {
 			byEmail[email] = existing
 			continue
 		}
+		disp := fallbackContactDisplayName(item.bestName, email)
+		if item.ambiguous {
+			disp = fallbackContactDisplayName("", email)
+		}
 		byEmail[email] = Contact{
 			Email:            email,
-			DisplayName:      fallbackContactDisplayName(item.bestName, email),
+			DisplayName:      disp,
 			Source:           ContactSourceAuto,
 			InteractionCount: item.count,
 			LastContactedAt:  item.lastContacted,

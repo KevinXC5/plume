@@ -253,3 +253,59 @@ func TestComposeAutocompleteMergedPriorityAndDeletedExclusion(t *testing.T) {
 		t.Fatalf("正文 @ 提及补全排序或手动名称保留异常: %+v", mentions)
 	}
 }
+
+func TestSharedSystemSenderEmailDoesNotOverwriteMessageFromName(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New 失败: %v", err)
+	}
+	eng, err := mail.NewEngine(st)
+	if err != nil {
+		t.Fatalf("NewEngine 失败: %v", err)
+	}
+	defer eng.Close()
+
+	now := time.Now()
+	msgs := []mail.Message{
+		{ID: "d1", AccountID: "a1", FromName: "devops", FromEmail: "devops@corp.example", Date: now},
+		{ID: "d2", AccountID: "a1", FromName: "雷 鑫 (JIRA)", FromEmail: "devops@corp.example", Date: now.Add(-time.Hour)},
+		{ID: "d3", AccountID: "a1", FromName: "程 金 (JIRA)", FromEmail: "devops@corp.example", Date: now.Add(-2 * time.Hour)},
+		{ID: "s1", AccountID: "a1", FromName: "zhangsan", FromEmail: "zhangsan@corp.example", Date: now},
+		{ID: "s2", AccountID: "a1", FromName: "张三", FromEmail: "zhangsan@corp.example", Date: now.Add(-time.Hour)},
+	}
+	// 故意先往 SQLite 写入历史遗留的单人 auto 名称，验证 UI 层即便碰到旧缓存记录也能识别共用地址并自愈
+	if err := eng.MailDB().RecordContactsFromMessages([]mail.Message{msgs[1]}, nil, true); err != nil {
+		t.Fatalf("写入历史 auto 联系人失败: %v", err)
+	}
+
+	m := NewMailModel(eng, false)
+	m.messages.Set(msgs)
+
+	// 共用系统邮箱：原始名为 devops 的邮件不应被覆写为“雷 鑫 (JIRA)”，带具体操作人的邮件各自保留原名
+	if name, _ := m.ResolveContactDisplayPeek("devops", "devops@corp.example"); name != "devops" {
+		t.Fatalf("共用邮箱原始 devops 邮件不应串名，期望 devops，实际=%q", name)
+	}
+	if name, _ := m.ResolveContactDisplayPeek("雷 鑫 (JIRA)", "devops@corp.example"); name != "雷 鑫 (JIRA)" {
+		t.Fatalf("带操作人显示名的邮件应保留原名，实际=%q", name)
+	}
+	if name, _ := m.ResolveContactDisplayPeek("程 金 (JIRA)", "devops@corp.example"); name != "程 金 (JIRA)" {
+		t.Fatalf("带另一操作人显示名的邮件应保留原名，实际=%q", name)
+	}
+
+	// 普通单人邮箱：邮箱前缀仍应自动提升为中文姓名
+	if name, _ := m.ResolveContactDisplayPeek("zhangsan", "zhangsan@corp.example"); name != "张三" {
+		t.Fatalf("普通单人同事邮箱应自动提升为中文名，期望 张三，实际=%q", name)
+	}
+
+	// 用户手动为共用邮箱设置了备注名后，应以手动备注为最高优先
+	if _, err := eng.SaveContact(mail.Contact{
+		Email:       "devops@corp.example",
+		DisplayName: "效能平台",
+	}, ""); err != nil {
+		t.Fatalf("保存手动备注失败: %v", err)
+	}
+	m.refreshContactsFromEngine()
+	if name, _ := m.ResolveContactDisplayPeek("devops", "devops@corp.example"); name != "效能平台" {
+		t.Fatalf("手动备注联系人应拥有最高优先，期望 效能平台，实际=%q", name)
+	}
+}

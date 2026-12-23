@@ -81,6 +81,7 @@ type MailModel struct {
 	engine               *mail.Engine
 	updater              *UpdateManager
 	win                  *mygo.Window
+	dispatchFn           func(func()) // 测试钩子：可替换 UI 线程派发以复现真实异步调度时序
 	htmlView             *myui.Signal[*mygo.WebView]
 	composeEditorView    *myui.Signal[*mygo.WebView]
 	composeQuoteView     *myui.Signal[*mygo.WebView]
@@ -136,6 +137,7 @@ type MailModel struct {
 	listScrollReq    *myui.Signal[listScrollRequest]
 	folderLoadingMore *myui.Signal[bool]
 	folderHasMore     *myui.Signal[bool]
+	folderLoadedCount *myui.Signal[int]
 	folderTotalCount  *myui.Signal[int]
 
 	// 过滤与排序
@@ -545,13 +547,14 @@ type AggregatedSenderItem struct {
 
 // ContactEntry 表示融合通讯录与历史往来邮件的高频联系人（用于自动补全与往来邮件查看）。
 type ContactEntry struct {
-	Name     string
-	Email    string
-	Count    int
-	ColorHex string
-	Group    string
-	Starred  bool
-	Manual   bool
+	Name      string
+	Email     string
+	Count     int
+	ColorHex  string
+	Group     string
+	Starred   bool
+	Manual    bool
+	Ambiguous bool // 多发件人共用地址（如 JIRA/系统通知邮箱），不用于覆写单封邮件原始发件人名
 }
 
 // NewMailModel 构建响应式状态模型；engine 可为空（单测/演示模式）。
@@ -769,6 +772,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		listScrollReq:          myui.NewSignal(listScrollRequest{}),
 		folderLoadingMore:      myui.NewSignal(false),
 		folderHasMore:          myui.NewSignal(false),
+		folderLoadedCount:      myui.NewSignal(0),
 		folderTotalCount:       myui.NewSignal(0),
 		filterOnlyUnread:       myui.NewSignal(false),
 		filterOnlyAttach:       myui.NewSignal(false),
@@ -1506,12 +1510,12 @@ func (m *MailModel) initMemos() {
 	m.initContactMemos()
 	m.knownContacts = myui.NewMemoFunc(m.buildKnownContacts, nil)
 
-	// 联系人邮箱 -> 最佳显示名索引表（优先中文姓名，供列表与详情页实时解析）
+	// 联系人邮箱 -> 最佳显示名索引表（优先中文姓名，供列表与详情页实时解析；跳过多发件人共用地址）
 	m.contactNameMap = myui.NewMemoFunc(func() map[string]string {
 		contacts := m.knownContacts.Get()
 		idx := make(map[string]string, len(contacts))
 		for _, c := range contacts {
-			if c.Email != "" && c.Name != "" {
+			if c.Email != "" && c.Name != "" && (!c.Ambiguous || c.Manual) {
 				idx[strings.ToLower(c.Email)] = c.Name
 			}
 		}
@@ -1710,6 +1714,10 @@ func (m *MailModel) currentPaneTitle() string {
 
 // dispatch 确保所有跨 goroutine 的信号修改一律经 win.Update 批处理提交到主线程。
 func (m *MailModel) dispatch(fn func()) {
+	if m.dispatchFn != nil {
+		m.dispatchFn(fn)
+		return
+	}
 	if m.win != nil {
 		m.win.Update(fn)
 		return
@@ -3752,6 +3760,7 @@ func (m *MailModel) syncCurrentFolderPageState() {
 	if m.engine == nil || m.isDemoMode.Peek() {
 		m.folderHasMore.Set(false)
 		m.folderLoadingMore.Set(false)
+		m.folderLoadedCount.Set(0)
 		m.folderTotalCount.Set(0)
 		return
 	}
@@ -3760,6 +3769,7 @@ func (m *MailModel) syncCurrentFolderPageState() {
 		ps := m.engine.FolderPage(acctID, folderID)
 		m.folderHasMore.Set(ps.HasMore)
 		m.folderLoadingMore.Set(ps.LoadingMore)
+		m.folderLoadedCount.Set(ps.LoadedMessages)
 		m.folderTotalCount.Set(int(ps.TotalMessages))
 		return
 	}
@@ -3768,12 +3778,14 @@ func (m *MailModel) syncCurrentFolderPageState() {
 			ps := m.engine.FolderPage(acctID, "INBOX")
 			m.folderHasMore.Set(ps.HasMore)
 			m.folderLoadingMore.Set(ps.LoadingMore)
+			m.folderLoadedCount.Set(ps.LoadedMessages)
 			m.folderTotalCount.Set(int(ps.TotalMessages))
 			return
 		}
 	}
 	m.folderHasMore.Set(false)
 	m.folderLoadingMore.Set(false)
+	m.folderLoadedCount.Set(0)
 	m.folderTotalCount.Set(0)
 }
 
@@ -4118,12 +4130,15 @@ func (m *MailModel) SyncAllCurrentFolder() {
 			m.reloadFromEngine()
 		})
 
+		// 在协程退出触发 defer cancel() 前锁定取消状态，避免 m.dispatch 异步回调执行时读到已被 defer cancel() 取消的 ctx.Err()
+		canceled := errors.Is(syncErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled)
+
 		m.reloadFromEngine()
 		// 大批量全量同步结束后温和收缩 SQLite 页缓存与 Go 空闲内存页，避免堆峰长期滞留
 		if m.engine != nil {
 			m.engine.ReclaimMemory(false)
 		}
-		ok := syncErr == nil || errors.Is(syncErr, context.Canceled)
+		ok := syncErr == nil || canceled
 		for _, tgt := range targets {
 			m.endFolderSyncOp(tgt.AccountID, tgt.FolderID, ok)
 		}
@@ -4145,7 +4160,7 @@ func (m *MailModel) SyncAllCurrentFolder() {
 			m.syncCurrentFolderPageState()
 
 			switch {
-			case errors.Is(syncErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
+			case canceled:
 				if prog.Synced > 0 {
 					m.Notify(fmt.Sprintf("已停止同步「%s」，已保留 %d 封邮件", title, prog.Synced))
 				} else {

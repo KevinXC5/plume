@@ -355,3 +355,54 @@ func TestEngineContactsLifecycleAndDemoContacts(t *testing.T) {
 		}
 	}
 }
+
+func TestAutoCollectSharedSenderEmailFallsBackAndSelfHeals(t *testing.T) {
+	mdb, err := OpenMailDB(filepath.Join(t.TempDir(), "mail.db"))
+	if err != nil {
+		t.Fatalf("OpenMailDB 失败: %v", err)
+	}
+	defer mdb.Close()
+
+	now := time.Now()
+	// 1. 首批仅来了一封带单人显示名的 JIRA 系统邮件，暂记录为该显示名
+	if err := mdb.RecordContactsFromMessages([]Message{
+		{ID: "j1", FromName: "雷 鑫 (JIRA)", FromEmail: "devops@corp.example", Date: now.Add(-3 * time.Hour)},
+		{ID: "p1", FromName: "Alice", FromEmail: "alice@corp.example", Date: now.Add(-3 * time.Hour)},
+	}, nil, true); err != nil {
+		t.Fatalf("首批收录失败: %v", err)
+	}
+	c1, _ := mdb.GetContact("devops@corp.example")
+	if c1 == nil || c1.DisplayName != "雷 鑫 (JIRA)" {
+		t.Fatalf("首批单人名称记录异常: %+v", c1)
+	}
+
+	// 2. 后续批次同一系统邮箱出现另一位同事的显示名（以及正常同事新增中文名），
+	//    共用邮箱应自动自愈回退为中性邮箱前缀 "devops"，而正常同事应升级为中文名 "张爱丽"。
+	if err := mdb.RecordContactsFromMessages([]Message{
+		{ID: "j2", FromName: "程 金 (JIRA)", FromEmail: "devops@corp.example", Date: now.Add(-2 * time.Hour)},
+		{ID: "j3", FromName: "devops", FromEmail: "devops@corp.example", Date: now.Add(-time.Hour)},
+		{ID: "p2", FromName: "张爱丽", FromEmail: "alice@corp.example", Date: now.Add(-time.Hour)},
+	}, nil, true); err != nil {
+		t.Fatalf("第二批收录失败: %v", err)
+	}
+	devops, _ := mdb.GetContact("devops@corp.example")
+	if devops == nil || devops.DisplayName != "devops" {
+		t.Fatalf("共用系统邮箱应自动自愈为中性前缀 devops，实际: %+v", devops)
+	}
+	alice, _ := mdb.GetContact("alice@corp.example")
+	if alice == nil || alice.DisplayName != "张爱丽" {
+		t.Fatalf("单人同事从英文名升级中文名不应受共用邮箱逻辑误伤，实际: %+v", alice)
+	}
+
+	// 3. 同一批次直接出现多名不同发件人显示名的共用邮箱，同样应直接落为中性前缀
+	if err := mdb.RecordContactsFromMessages([]Message{
+		{ID: "g1", FromName: "Alice (Bot)", FromEmail: "ci@corp.example", Date: now},
+		{ID: "g2", FromName: "Bob (Bot)", FromEmail: "ci@corp.example", Date: now},
+	}, nil, true); err != nil {
+		t.Fatalf("同批共用邮箱收录失败: %v", err)
+	}
+	ci, _ := mdb.GetContact("ci@corp.example")
+	if ci == nil || ci.DisplayName != "ci" {
+		t.Fatalf("同批出现多名英文显示名的共用邮箱应落为前缀 ci，实际: %+v", ci)
+	}
+}

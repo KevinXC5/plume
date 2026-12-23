@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	myui "github.com/egoist/mygo/ui"
 
@@ -148,6 +149,40 @@ func (m *MailModel) buildKnownContacts() []ContactEntry {
 
 	byEmail := make(map[string]*ContactEntry, len(book)+16)
 	manualEmails := make(map[string]bool, len(book))
+	type contactNameTrack struct {
+		topRank   int
+		topNorm   string
+		ambiguous bool
+	}
+	nameTracks := make(map[string]*contactNameTrack, len(book)+16)
+	normalizeNameKey := func(name string) string {
+		var b strings.Builder
+		for _, r := range strings.Trim(strings.TrimSpace(name), `"' `) {
+			if unicode.IsSpace(r) {
+				continue
+			}
+			b.WriteRune(unicode.ToLower(r))
+		}
+		return b.String()
+	}
+	observeAutoName := func(email, candidate string) *contactNameTrack {
+		tr := nameTracks[email]
+		if tr == nil {
+			tr = &contactNameTrack{}
+			nameTracks[email] = tr
+		}
+		q := contactNameRank(candidate, email)
+		norm := normalizeNameKey(candidate)
+		switch {
+		case q > tr.topRank:
+			tr.topRank = q
+			tr.topNorm = norm
+			tr.ambiguous = false
+		case q == tr.topRank && q >= 2 && norm != "" && tr.topNorm != "" && norm != tr.topNorm:
+			tr.ambiguous = true
+		}
+		return tr
+	}
 
 	// 1. 先载入通讯录中的持久化联系人，确保手动姓名、分组与星标拥有最高权威
 	for _, c := range book {
@@ -163,6 +198,9 @@ func (m *MailModel) buildKnownContacts() []ContactEntry {
 			manualEmails[email] = true
 		}
 		disp := strings.TrimSpace(c.DisplayName)
+		if !isManual && disp != "" {
+			observeAutoName(email, disp)
+		}
 		if disp == "" {
 			if at := strings.IndexByte(email, '@'); at > 0 {
 				disp = email[:at]
@@ -198,6 +236,9 @@ func (m *MailModel) buildKnownContacts() []ContactEntry {
 		if cleanName == "" {
 			cleanName = extractDisplayName(rawAddr)
 		}
+		if !manualEmails[email] && cleanName != "" {
+			observeAutoName(email, cleanName)
+		}
 		if existing, ok := byEmail[email]; ok {
 			existing.Count++
 			if !manualEmails[email] && contactNameRank(cleanName, email) > contactNameRank(existing.Name, email) {
@@ -228,6 +269,21 @@ func (m *MailModel) buildKnownContacts() []ContactEntry {
 		}
 		for _, cc := range msg.Cc {
 			addHistory("", cc)
+		}
+	}
+
+	// 对非手动且在最高命名质量级别出现多名不同发件人显示名的共用地址，回退中性邮箱前缀并禁止覆盖单封邮件发件人名
+	for email, entry := range byEmail {
+		if manualEmails[email] {
+			continue
+		}
+		if tr := nameTracks[email]; tr != nil && tr.ambiguous {
+			entry.Ambiguous = true
+			if at := strings.IndexByte(email, '@'); at > 0 {
+				entry.Name = email[:at]
+			} else {
+				entry.Name = email
+			}
 		}
 	}
 
