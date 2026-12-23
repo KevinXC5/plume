@@ -8539,7 +8539,7 @@ func accountSidebarTitle(a mail.AccountConfig) string {
 	return a.Email
 }
 
-// foldersMapEqual 比较两个账号文件夹映射的展示结构是否一致，用于过滤同步完成时无实质变化的响应式广播。
+// foldersMapEqual 比较两个账号文件夹映射的展示结构与计数状态是否一致，用于过滤同步完成时无实质变化的响应式广播。
 func foldersMapEqual(a, b map[string][]mail.Folder) bool {
 	if len(a) != len(b) {
 		return false
@@ -8554,7 +8554,10 @@ func foldersMapEqual(a, b map[string][]mail.Folder) bool {
 				va[i].AccountID != vb[i].AccountID ||
 				va[i].Name != vb[i].Name ||
 				va[i].Role != vb[i].Role ||
-				va[i].ColorHex != vb[i].ColorHex {
+				va[i].ColorHex != vb[i].ColorHex ||
+				va[i].Unread != vb[i].Unread ||
+				va[i].Total != vb[i].Total ||
+				va[i].LastSyncedAt.IsZero() != vb[i].LastSyncedAt.IsZero() {
 				return false
 			}
 		}

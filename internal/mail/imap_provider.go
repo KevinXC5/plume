@@ -3056,7 +3056,7 @@ func (p *IMAPProvider) ClearFolderAll(ctx context.Context, folderID string, perm
 		log.Printf("[mail] 清空文件夹完成: folder=%q permanent=%v count=%d", targetBox, permanent || inTrash, clearedCount)
 		return nil
 	})
-	if err == nil && clearedCount > 0 {
+	if err == nil {
 		p.invalidateFolderCache()
 	}
 	return clearedCount, err

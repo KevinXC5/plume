@@ -5260,11 +5260,19 @@ func (e *Engine) applyClearedFolderLocal(accountID, folderID string, role Folder
 		updatedFolders []Folder
 		saveFolders    bool
 	)
+	now := time.Now()
 	e.mu.Lock()
 	cur := e.messages[accountID]
 	kept := make([]Message, 0, len(cur))
 	for _, m := range cur {
-		inFolder := slices.Contains(m.FolderIDs, folderID) || (role != "" && role != RoleCustom && len(m.FolderIDs) == 0 && m.FolderRole == role)
+		hasFolder := false
+		for _, fid := range m.FolderIDs {
+			if strings.EqualFold(fid, folderID) {
+				hasFolder = true
+				break
+			}
+		}
+		inFolder := hasFolder || (role != "" && role != RoleCustom && len(m.FolderIDs) == 0 && m.FolderRole == role)
 		if !inFolder {
 			kept = append(kept, m)
 			continue
@@ -5273,7 +5281,7 @@ func (e *Engine) applyClearedFolderLocal(accountID, folderID string, role Folder
 			// 多标签邮件仅剥离当前文件夹标签，保留其余归属
 			remain := make([]string, 0, len(m.FolderIDs))
 			for _, fid := range m.FolderIDs {
-				if fid != folderID {
+				if !strings.EqualFold(fid, folderID) {
 					remain = append(remain, fid)
 				}
 			}
@@ -5310,9 +5318,10 @@ func (e *Engine) applyClearedFolderLocal(accountID, folderID string, role Folder
 	if folders := e.folders[accountID]; len(folders) > 0 {
 		nextFolders := append([]Folder(nil), folders...)
 		for i := range nextFolders {
-			if nextFolders[i].ID == folderID {
+			if strings.EqualFold(nextFolders[i].ID, folderID) {
 				nextFolders[i].Total = 0
 				nextFolders[i].Unread = 0
+				nextFolders[i].LastSyncedAt = now
 				saveFolders = true
 				break
 			}
@@ -5322,6 +5331,7 @@ func (e *Engine) applyClearedFolderLocal(accountID, folderID string, role Folder
 			updatedFolders = nextFolders
 		}
 	}
+	e.bumpDataVersion()
 	e.mu.Unlock()
 
 	if !permanent && trashFolderID != "" {

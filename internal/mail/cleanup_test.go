@@ -640,12 +640,32 @@ func TestBatchDeleteAndClearFolderAllMessages(t *testing.T) {
 	}
 
 	// 5. 清空自定义目录「宣传邮件」全部移至废纸篓
+	verBeforeClear := eng.DataVersion()
 	n, err := eng.ClearFolderAllMessages(context.Background(), acctA.ID, "宣传邮件", false)
 	if err != nil || n != 120 {
 		t.Fatalf("清空「宣传邮件」至废纸篓失败: n=%d err=%v", n, err)
 	}
+	if eng.DataVersion() <= verBeforeClear {
+		t.Fatalf("清空文件夹后应递增 DataVersion: before=%d after=%d", verBeforeClear, eng.DataVersion())
+	}
 	if ps := eng.FolderPage(acctA.ID, "宣传邮件"); ps.TotalMessages != 0 || ps.HasMore {
 		t.Fatalf("清空目录后分页状态应清零，实际=%+v", ps)
+	}
+	for _, f := range eng.FoldersFor(acctA.ID) {
+		if f.ID == "宣传邮件" {
+			if f.Unread != 0 || f.Total != 0 || f.LastSyncedAt.IsZero() {
+				t.Fatalf("清空目录后内存文件夹计数与同步态应归零并标记已同步，实际=%+v", f)
+			}
+		}
+	}
+	if dbFolders, _, err := eng.db.LoadAccountCache(acctA.ID); err != nil {
+		t.Fatalf("读取持久化文件夹失败: %v", err)
+	} else {
+		for _, f := range dbFolders {
+			if f.ID == "宣传邮件" && (f.Unread != 0 || f.Total != 0 || f.LastSyncedAt.IsZero()) {
+				t.Fatalf("清空目录后 SQLite 文件夹计数与同步态应持久化归零，实际=%+v", f)
+			}
+		}
 	}
 	for _, m := range eng.AllMessages() {
 		if m.ID == "a:p1" || m.ID == "a:p2" {
