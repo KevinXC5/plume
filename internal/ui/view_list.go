@@ -978,14 +978,18 @@ func renderEmailListPane(m *MailModel, collapse *myui.Animated) {
 									}).
 									Children(func() {
 										myui.Icon(icoContacts).Style(s.Width(11.5), s.Height(11.5), s.NoShrink(true), s.TextColor(accentCol))
-										myui.Text(disp).Style(
+										myui.Spans(func() []myui.Span {
+											return buildSearchHighlightSpans(disp, m.searchQuery.Get())
+										}).Style(
 											s.FontSize(11.5),
 											s.FontWeight(s.Medium),
 											s.TextColor(textPri),
 											s.NoWrap(true),
 											s.NoShrink(true),
 										)
-										myui.Text("<" + c.Email + ">").Style(
+										myui.Spans(func() []myui.Span {
+											return buildSearchHighlightSpans("<"+c.Email+">", m.searchQuery.Get())
+										}).Style(
 											s.Grow(1),
 											s.MinWidth(0),
 											s.FontSize(11),
@@ -1784,10 +1788,16 @@ func renderEmailRow(m *MailModel, id string) {
 								s.Background(colAccentBlue),
 							)
 						})
-						myui.Text(func() string {
+						myui.Spans(func() []myui.Span {
 							cur := rowMsg.Get()
 							name, _ := m.ResolveContactDisplay(cur.FromName, cur.FromEmail)
-							return name
+							q := strings.TrimSpace(m.searchQuery.Get())
+							field := m.searchField.Get()
+							if q == "" || !shouldHighlightSender(field) {
+								return []myui.Span{{Text: name}}
+							}
+							disp := formatSearchSenderDisplay(name, cur.FromEmail, q, field)
+							return buildSearchHighlightSpans(disp, q)
 						}).Style(
 							s.FontSize(13),
 							s.FontWeight(s.Semibold),
@@ -1823,15 +1833,22 @@ func renderEmailRow(m *MailModel, id string) {
 				// 第 2 行：主题 + 附件图标 | 聚合数与账号标签靠最右严格垂直对齐
 				myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
 					myui.Row().Style(s.Align(s.Center), s.Gap(5), s.MinWidth(0), s.Grow(1)).Children(func() {
-						myui.Text(func() string {
+						myui.Spans(func() []myui.Span {
 							cur := rowMsg.Get()
-							if strings.TrimSpace(cur.Subject) == "" {
+							subj := cur.Subject
+							if strings.TrimSpace(subj) == "" {
 								if IsDraftMessage(cur) {
-									return "（无主题草稿）"
+									subj = "（无主题草稿）"
+								} else {
+									subj = "（无主题）"
 								}
-								return "（无主题）"
 							}
-							return cur.Subject
+							q := strings.TrimSpace(m.searchQuery.Get())
+							field := m.searchField.Get()
+							if q == "" || !shouldHighlightSubject(field) {
+								return []myui.Span{{Text: subj}}
+							}
+							return buildSearchHighlightSpans(subj, q)
 						}).Style(
 							s.FontSize(12.5),
 							s.FontWeight(s.Medium),
@@ -1924,8 +1941,17 @@ func renderEmailRow(m *MailModel, id string) {
 					})
 				})
 
-				// 第 3 行：摘要预览
-				myui.Text(func() string { return rowMsg.Get().Snippet }).Style(
+				// 第 3 行：摘要预览（搜索时按命中位置展示上下文/收件人/附件并高亮关键词）
+				myui.Spans(func() []myui.Span {
+					cur := rowMsg.Get()
+					q := strings.TrimSpace(m.searchQuery.Get())
+					field := m.searchField.Get()
+					if q == "" || !shouldHighlightPreview(field) {
+						return []myui.Span{{Text: cur.Snippet}}
+					}
+					preview := buildSearchPreviewText(cur, q, field)
+					return buildSearchHighlightSpans(preview, q)
+				}).Style(
 					s.Width(s.Fill),
 					s.FontSize(12),
 					s.TextColor(uiTextMutedCol()),

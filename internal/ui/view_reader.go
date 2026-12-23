@@ -1340,10 +1340,11 @@ func renderAISummaryCard(m *MailModel, emailID string) {
 				default:
 					m.aiMarkdownOpts.WrapCode = true
 					if m.aiMarkdownOpts.OnLink == nil {
-						m.aiMarkdownOpts.OnLink = func(dest string) {
+						m.aiMarkdownOpts.OnLink = func(dest string) bool {
 							if myui.SafeToOpen(dest) {
 								go func(u string) { _ = mygo.Shell.OpenExternal(u) }(dest)
 							}
+							return true
 						}
 					}
 					myui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {

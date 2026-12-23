@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/protocol"
 	s "github.com/egoist/mygo/style"
 	myui "github.com/egoist/mygo/ui"
 
@@ -143,7 +144,7 @@ func TestRealWKWebViewRichCopyPasteE2E(t *testing.T) {
 		t.Fatalf("应已提取内嵌图占位符，err=%v html=%q", err, compactHTML)
 	}
 
-	if perr := mygo.Protocol.Handle(mailWebViewScheme, newInlineImageHandler(eng)); perr != nil {
+	if perr := protocol.Handle(mailWebViewScheme, newInlineImageHandler(eng)); perr != nil {
 		t.Fatalf("注册自定义协议失败: %v", perr)
 	}
 

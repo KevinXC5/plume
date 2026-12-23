@@ -15,6 +15,7 @@ import (
 
 	"github.com/egoist/mygo"
 	_ "github.com/egoist/mygo/locales/zh-Hans"
+	"github.com/egoist/mygo/protocol"
 	myui "github.com/egoist/mygo/ui"
 
 	"github.com/KevinXC5/plume/internal/applog"
@@ -490,7 +491,7 @@ func Run(opts RunOptions) error {
 	}
 	var servedInlineImgBytes atomic.Int64
 	// 在创建任何窗口与 WebView 前注册内嵌图片自定义协议，确保 macOS WKWebView 与 Windows WebView2 均支持流式直出大图。
-	if perr := mygo.Protocol.Handle(mailWebViewScheme, newInlineImageHandlerWithCounter(engine, &servedInlineImgBytes)); perr != nil {
+	if perr := protocol.Handle(mailWebViewScheme, newInlineImageHandlerWithCounter(engine, &servedInlineImgBytes)); perr != nil {
 		log.Printf("[ui] 注册内嵌图片自定义协议失败: %v", perr)
 	}
 	model := NewMailModel(engine, opts.ForceDemo)

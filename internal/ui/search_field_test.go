@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"reflect"
 	"testing"
 	"time"
 
@@ -142,3 +143,63 @@ func TestSearchFieldSelectorAndContactSuggestionZeroViolations(t *testing.T) {
 
 	assertZeroSignalViolations(t, tt)
 }
+
+func TestSearchHighlightSpansAndPreviewExcerpt(t *testing.T) {
+	// 1. 中英文大小写不敏感切分与保留原文大小写
+	spans := buildSearchHighlightSpans("Hello Plume 世界，plume 很好用", "plume 世界")
+	var rebuilt string
+	var hitTexts []string
+	for _, sp := range spans {
+		rebuilt += sp.Text
+		if !reflect.ValueOf(sp.Style).IsZero() {
+			hitTexts = append(hitTexts, sp.Text)
+		}
+	}
+	if rebuilt != "Hello Plume 世界，plume 很好用" {
+		t.Fatalf("高亮切片拼接应与原文完全一致，实际=%q", rebuilt)
+	}
+	if len(hitTexts) != 3 || hitTexts[0] != "Plume" || hitTexts[1] != "世界" || hitTexts[2] != "plume" {
+		t.Fatalf("高亮命中词不符合预期，实际=%v", hitTexts)
+	}
+
+	// 2. 发件人邮箱命中但姓名不含词时自动附带邮箱供高亮
+	disp := formatSearchSenderDisplay("林晨", "linchen@example.org", "linchen", mail.SearchFieldFrom)
+	if disp != "林晨 (linchen@example.org)" {
+		t.Fatalf("发件人邮箱命中应附带邮箱地址，实际=%q", disp)
+	}
+	if dispSame := formatSearchSenderDisplay("林晨", "linchen@example.org", "林晨", mail.SearchFieldFrom); dispSame != "林晨" {
+		t.Fatalf("发件人姓名已命中时不应重复附带邮箱，实际=%q", dispSame)
+	}
+
+	// 3. 正文深处命中时应截取命中上下文窗口；按收件人/附件搜时应展示对应命中字段
+	msg := mail.Message{
+		FromName:  "周明",
+		FromEmail: "zhouming@example.org",
+		To:        []string{"林晨 <linchen@example.org>"},
+		Subject:   "季度同步",
+		Snippet:   "各位同事大家好，这是常规开场摘要内容。",
+		BodyText:  "各位同事大家好，这是常规开场摘要内容。\n\n经过多轮评估与测试验证，最终联系人：林晨，联系电话：13800138000，请周五前反馈确认。",
+		Attachments: []mail.Attachment{
+			{ID: "att1", Filename: "季度压测报告.xlsx", Size: 4096},
+		},
+	}
+
+	bodyPreview := buildSearchPreviewText(msg, "林晨", mail.SearchFieldBody)
+	if bodyPreview == msg.Snippet || bodyPreview[0:3] != "…" {
+		t.Fatalf("正文深处命中应截取带省略号的上下文片段，实际=%q", bodyPreview)
+	}
+	if len(buildSearchHighlightSpans(bodyPreview, "林晨")) < 2 {
+		t.Fatalf("截取的正文片段应包含可高亮的关键词，实际=%q", bodyPreview)
+	}
+
+	toPreview := buildSearchPreviewText(msg, "linchen", mail.SearchFieldTo)
+	if toPreview != "收件人：林晨 <linchen@example.org>" {
+		t.Fatalf("按收件人搜索应展示命中的收件人行，实际=%q", toPreview)
+	}
+
+	attPreview := buildSearchPreviewText(msg, "压测报告", mail.SearchFieldAttachment)
+	if attPreview != "附件：季度压测报告.xlsx" {
+		t.Fatalf("按附件搜索应展示命中的附件名，实际=%q", attPreview)
+	}
+}
+

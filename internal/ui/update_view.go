@@ -863,10 +863,11 @@ func renderUpdateSettingsSection(m *MailModel) {
 		myui.Show(hasNotes, func() {
 			m.updateMarkdownOpts.WrapCode = true
 			if m.updateMarkdownOpts.OnLink == nil {
-				m.updateMarkdownOpts.OnLink = func(dest string) {
+				m.updateMarkdownOpts.OnLink = func(dest string) bool {
 					if myui.SafeToOpen(dest) {
 						go func(u string) { _ = mygo.Shell.OpenExternal(u) }(dest)
 					}
+					return true
 				}
 			}
 			myui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
