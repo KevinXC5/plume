@@ -1091,6 +1091,8 @@ func Run(opts RunOptions) error {
 			// 启动后延迟 1.5 秒静默增量同步已有真实账号，随后按用户设置的同步频率低频兜底同步（零高 CPU 负载）
 			go startAutoSyncLoop(model)
 		}
+		// 若用户在设置页开启了本地 CLI 访问，按持久化权限档位恢复本地控制服务（默认关闭则不监听不建链）
+		model.StartCLIIfEnabled()
 		// 启动后台签名增量更新检查
 		upMgr.StartBackground(model.stopCh)
 	})
@@ -1121,7 +1123,8 @@ func Run(opts RunOptions) error {
 		default:
 			close(model.stopCh)
 		}
-		// 先快速保存偏好与清理托盘，网络引擎关闭在独立 goroutine 中异步执行，严禁阻塞主线程事件循环
+		// 先快速保存偏好、停止本地 CLI 控制服务并清理托盘，网络引擎关闭在独立 goroutine 中异步执行，严禁阻塞主线程事件循环
+		model.StopCLIControl()
 		model.SavePrefs()
 		trayMu.Lock()
 		tc := trayCtrl

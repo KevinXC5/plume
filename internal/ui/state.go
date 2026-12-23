@@ -28,6 +28,7 @@ import (
 
 	"github.com/KevinXC5/plume/internal/ai"
 	"github.com/KevinXC5/plume/internal/applog"
+	"github.com/KevinXC5/plume/internal/control"
 	"github.com/KevinXC5/plume/internal/mail"
 	"github.com/KevinXC5/plume/internal/store"
 	"github.com/KevinXC5/plume/internal/updater"
@@ -207,7 +208,7 @@ type MailModel struct {
 	aggregatedSenders   *myui.Signal[map[string]bool]
 
 	// AI 助手配置与摘要缓存
-	aiSettingsSubTab  *myui.Signal[string] // "provider" | "general"
+	aiSettingsSubTab  *myui.Signal[string] // "provider" | "general" | "cli"
 	aiProvider        *myui.Signal[string]
 	aiBaseURL         *myui.Signal[string]
 	aiModel           *myui.Signal[string]
@@ -229,6 +230,16 @@ type MailModel struct {
 	aiSummaryOrder    []string
 	aiSummaryLoading  *myui.Signal[bool]
 	aiSummaryErr      *myui.Signal[string]
+
+	// 本地 CLI（AI 自动化整理邮件）控制服务与软链管理状态（默认关闭）
+	cliAccessMode *myui.Signal[string] // "off" | "readonly" | "organize"
+	cliLinkPath   *myui.Signal[string]
+	cliListenAddr *myui.Signal[string]
+	cliStatusText *myui.Signal[string]
+	cliStatusErr  *myui.Signal[string]
+	cliMu         sync.Mutex
+	cliSrv        *control.Server
+	cliHooks      *cliRuntimeHooks
 
 	// Arc UI 邮件列表右键菜单与丝滑交互动效状态
 	contextMenu          *myui.Signal[MailContextMenuState]
@@ -852,6 +863,11 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		aiSummaries:            myui.NewSignalFunc(map[string]ai.SummaryResult{}, nil),
 		aiSummaryLoading:       myui.NewSignal(false),
 		aiSummaryErr:           myui.NewSignal(""),
+		cliAccessMode:          myui.NewSignal(store.NormalizeCLIAccessMode(prefs.CLIAccessMode)),
+		cliLinkPath:            myui.NewSignal(strings.TrimSpace(prefs.CLILinkPath)),
+		cliListenAddr:          myui.NewSignal(""),
+		cliStatusText:          myui.NewSignal(defaultCLIStatusText(prefs.CLIAccessMode)),
+		cliStatusErr:           myui.NewSignal(""),
 		contextMenu:            newMailContextMenuState(),
 		sidebarMenu:            newSidebarContextMenuState(),
 		folderDialogOpen:       myui.NewSignal(false),
@@ -1808,6 +1824,8 @@ func (m *MailModel) SavePrefs() {
 		ProxyAddress:        proxyAddr,
 		ProxyUsername:       proxyUser,
 		ProxyBypassDomestic: proxyBypass,
+		CLIAccessMode:       store.NormalizeCLIAccessMode(m.cliAccessMode.Peek()),
+		CLILinkPath:         strings.TrimSpace(m.cliLinkPath.Peek()),
 	})
 }
 

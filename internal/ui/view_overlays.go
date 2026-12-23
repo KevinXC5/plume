@@ -11,6 +11,7 @@ import (
 
 	"github.com/KevinXC5/plume/internal/ai"
 	"github.com/KevinXC5/plume/internal/mail"
+	"github.com/KevinXC5/plume/internal/store"
 )
 
 var accountColorOptions = []string{
@@ -3964,14 +3965,20 @@ func renderSettingsNotificationsTab(m *MailModel) {
 func renderSettingsAITab(m *MailModel) {
 	smartisan := isSmartisanUI()
 	myui.Column().Style(s.Width(s.Fill), s.Padding(22, 24), s.Gap(16)).Children(func() {
-		// 顶部双标签切换栏：将「模型供应商」配置与「通用设置」彻底隔离
+		// 顶部三标签切换栏：将「模型供应商」「通用设置」与「本地 CLI」清晰隔离
 		myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
 			renderSettingsSegmentTrack(func() {
-				renderSettingsSegmentOption("模型供应商", func() bool { return m.aiSettingsSubTab.Get() != "general" }, func() {
+				renderSettingsSegmentOption("模型供应商", func() bool {
+					tab := m.aiSettingsSubTab.Get()
+					return tab != "general" && tab != "cli"
+				}, func() {
 					m.aiSettingsSubTab.Set("provider")
 				})
 				renderSettingsSegmentOption("通用设置", func() bool { return m.aiSettingsSubTab.Get() == "general" }, func() {
 					m.aiSettingsSubTab.Set("general")
+				})
+				renderSettingsSegmentOption("本地 CLI", func() bool { return m.aiSettingsSubTab.Get() == "cli" }, func() {
+					m.aiSettingsSubTab.Set("cli")
 				})
 			})
 
@@ -4005,11 +4012,14 @@ func renderSettingsAITab(m *MailModel) {
 		})
 
 		myui.DynamicOn(m.aiSettingsSubTab.Get, func(subTab string) {
-			if subTab == "general" {
+			switch subTab {
+			case "general":
 				renderSettingsAIGeneralPane(m)
-				return
+			case "cli":
+				renderSettingsAICLIPane(m)
+			default:
+				renderSettingsAIProviderPane(m)
 			}
-			renderSettingsAIProviderPane(m)
 		})
 	})
 }
@@ -4732,6 +4742,113 @@ func renderSettingsAIGeneralPane(m *MailModel) {
 						OnClick: func() {
 							m.SaveAICustomPrompt()
 						},
+					})
+				})
+			})
+		})
+	})
+}
+
+func renderSettingsAICLIPane(m *MailModel) {
+	smartisan := isSmartisanUI()
+	isEnabled := myui.NewMemo(func() bool {
+		return store.NormalizeCLIAccessMode(m.cliAccessMode.Get()) != store.CLIAccessOff
+	})
+	hasErr := myui.NewMemo(func() bool {
+		return strings.TrimSpace(m.cliStatusErr.Get()) != ""
+	})
+
+	myui.Column().Style(
+		s.Width(s.Fill), s.Gap(16),
+		s.Enter(s.Opacity(0), s.Y(4)),
+		myui.Animate(trReaderEnter),
+	).Children(func() {
+		// 1. 权限档位控制卡片（默认关闭，开启建链、关闭删链）
+		renderSettingsCard(func() {
+			renderSettingsRow("本地 CLI 访问权限", "默认彻底关闭；仅开启后监听 127.0.0.1 随机端口并创建 plume 命令软链，关闭时自动移除软链", func() {
+				renderSettingsSegmentTrack(func() {
+					renderSettingsSegmentOption("关闭", func() bool {
+						return store.NormalizeCLIAccessMode(m.cliAccessMode.Get()) == store.CLIAccessOff
+					}, func() {
+						m.SetCLIAccessMode(store.CLIAccessOff)
+					})
+					renderSettingsSegmentOption("仅读取与同步", func() bool {
+						return store.NormalizeCLIAccessMode(m.cliAccessMode.Get()) == store.CLIAccessReadOnly
+					}, func() {
+						m.SetCLIAccessMode(store.CLIAccessReadOnly)
+					})
+					renderSettingsSegmentOption("允许整理与建规则", func() bool {
+						return store.NormalizeCLIAccessMode(m.cliAccessMode.Get()) == store.CLIAccessOrganize
+					}, func() {
+						m.SetCLIAccessMode(store.CLIAccessOrganize)
+					})
+				})
+			})
+			renderSettingsDivider()
+			myui.Column().Style(s.Width(s.Fill), s.Padding(12, 0, 14, 0), s.Gap(8)).Children(func() {
+				myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+					if smartisan {
+						myui.Show(isEnabled, func() {
+							renderStatusLed(colAccentGreen, 7, true)
+						}, func() {
+							renderStatusLed(smTextMuted, 7, false)
+						})
+					} else {
+						myui.Box().Style(
+							s.Width(7), s.Height(7), s.Radius(999), s.NoShrink(true),
+							s.Background(func() s.Color {
+								if isEnabled.Get() {
+									return colAccentGreen
+								}
+								return colTextMuted
+							}),
+						)
+					}
+					myui.Text(m.cliStatusText).Style(
+						s.Grow(1), s.MinWidth(0), s.FontSize(12.5), s.LineHeight(1.45),
+						s.TextColor(func() s.Color {
+							if isEnabled.Get() {
+								return uiTextPrimaryCol()
+							}
+							return uiTextMutedCol()
+						}),
+					)
+				})
+
+				myui.Show(hasErr, func() {
+					myui.Text(m.cliStatusErr).Style(
+						s.Width(s.Fill), s.FontSize(12), s.LineHeight(1.45), s.TextColor(colAccentRed),
+					)
+				})
+			})
+		})
+
+		// 2. 能力边界与快速示例卡片
+		renderSettingsCard(func() {
+			myui.Column().Style(s.Width(s.Fill), s.Padding(12, 0, 14, 0), s.Gap(10)).Children(func() {
+				myui.Text("安全边界与常用命令（专为本地 AI 整理邮件设计）").Style(
+					s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(uiTextPrimaryCol()),
+				)
+				myui.Text("• 仅读取与同步：开放 status / accounts / folders / sync（含 --all 全量同步）/ list / search / show / rules list，不含邮箱密码或 OAuth 令牌。").Style(
+					s.FontSize(12), s.LineHeight(1.5), s.TextColor(uiTextSecondaryCol()),
+				)
+				myui.Text("• 允许整理与建规则：额外开放 folder create|rename / move / archive / mark / trash / restore / rules add|toggle|apply|delete，批量动作均支持 --dry-run 预演。").Style(
+					s.FontSize(12), s.LineHeight(1.5), s.TextColor(uiTextSecondaryCol()),
+				)
+				myui.Text("• 永不开放高危动作：CLI 严禁发送邮件、读写草稿、永久删除邮件或增删账号。").Style(
+					s.FontSize(12), s.LineHeight(1.5), s.TextColor(uiTextMutedCol()),
+				)
+				myui.Row().Style(
+					s.Width(s.Fill), s.Padding(10, 12), s.Radius(8), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10),
+					s.Background(uiSubtleBg()), s.BorderWidth(1), s.BorderColor(uiBorderCol()),
+				).Children(func() {
+					myui.Text("plume sync --all --json && plume list --folder INBOX --limit 100 --json").Style(
+						s.Grow(1), s.MinWidth(0), s.FontSize(12), s.TextColor(uiTextPrimaryCol()),
+					)
+					myui.Row().Style(s.Of(secondaryBtnAttr(), s.Height(26), s.Padding(0, 10), centerBoth)).OnClick(func() {
+						m.CopyToClipboard("plume sync --all --json && plume list --folder INBOX --limit 100 --json", "CLI 示例命令")
+					}).Children(func() {
+						myui.Text("复制命令").Style(s.FontSize(11.5), s.TextColor(uiTextSecondaryCol()))
 					})
 				})
 			})

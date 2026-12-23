@@ -46,6 +46,27 @@ const (
 	UIStyleSmartisan = "smartisan"
 )
 
+const (
+	// CLIAccessOff 默认彻底关闭本地 CLI 控制接口与命令行软链。
+	CLIAccessOff = "off"
+	// CLIAccessReadOnly 仅允许读取、检索与同步邮件（禁止任何移动、删除或改规则操作）。
+	CLIAccessReadOnly = "readonly"
+	// CLIAccessOrganize 允许读取、同步以及邮件整理与自动规则管理（不含发信、草稿与永久删除）。
+	CLIAccessOrganize = "organize"
+)
+
+// NormalizeCLIAccessMode 规范化本地 CLI 权限档位，未知或空值一律安全回退为关闭。
+func NormalizeCLIAccessMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case CLIAccessReadOnly:
+		return CLIAccessReadOnly
+	case CLIAccessOrganize:
+		return CLIAccessOrganize
+	default:
+		return CLIAccessOff
+	}
+}
+
 // NormalizeUIStyle 规范化界面风格配置值，未配置或无效值均默认回退为原版经典简约风格。
 func NormalizeUIStyle(style string) string {
 	switch strings.ToLower(strings.TrimSpace(style)) {
@@ -110,6 +131,8 @@ type Prefs struct {
 	ProxyAddress        string          `json:"proxyAddress,omitempty"`        // 规范化后的代理地址（不含密码）
 	ProxyUsername       string          `json:"proxyUsername,omitempty"`       // 可选代理用户名
 	ProxyBypassDomestic *bool           `json:"proxyBypassDomestic,omitempty"` // nil 时默认 true，保持旧配置兼容
+	CLIAccessMode       string          `json:"cliAccessMode,omitempty"`       // "off"（默认）| "readonly" | "organize"
+	CLILinkPath         string          `json:"cliLinkPath,omitempty"`         // 记录 Plume 自动创建的命令行软链/包装脚本路径，关闭时精确移除
 }
 
 // BoolPtr 返回布尔值指针，便于可选布尔配置项的向后兼容持久化。
@@ -239,6 +262,9 @@ func (s *Store) LogPath() string { return filepath.Join(s.logsDir, "plume.log") 
 
 // MailDBPath 返回本地 SQLite 邮件缓存数据库文件路径。
 func (s *Store) MailDBPath() string { return filepath.Join(s.cacheDir, "mail.db") }
+
+// ControlRuntimePath 返回本地 CLI 控制服务运行时发现文件路径（plume.run.json，0600 权限）。
+func (s *Store) ControlRuntimePath() string { return filepath.Join(s.rootDir, "plume.run.json") }
 
 // PartsDir 返回内嵌图片 256 桶原始二进制缓存目录。
 func (s *Store) PartsDir() string { return filepath.Join(s.cacheDir, "parts") }
@@ -380,6 +406,7 @@ func (s *Store) LoadPrefs() Prefs {
 		NotifySound:         true,
 		ProxyMode:           netcfg.ModeSystem,
 		ProxyBypassDomestic: BoolPtr(true),
+		CLIAccessMode:       CLIAccessOff,
 	}
 	_ = s.LoadJSON("prefs.json", &p)
 	if p.ThemeMode != "light" && p.ThemeMode != "dark" && p.ThemeMode != "system" {
@@ -429,6 +456,8 @@ func (s *Store) LoadPrefs() Prefs {
 	if p.ProxyBypassDomestic == nil {
 		p.ProxyBypassDomestic = BoolPtr(true)
 	}
+	p.CLIAccessMode = NormalizeCLIAccessMode(p.CLIAccessMode)
+	p.CLILinkPath = strings.TrimSpace(p.CLILinkPath)
 	return p
 }
 
@@ -437,6 +466,8 @@ func (s *Store) SavePrefs(p Prefs) error {
 	p.ProxyMode = netcfg.NormalizeMode(p.ProxyMode)
 	p.ProxyAddress = netcfg.StripAddressCredentials(p.ProxyAddress)
 	p.ProxyUsername = strings.TrimSpace(p.ProxyUsername)
+	p.CLIAccessMode = NormalizeCLIAccessMode(p.CLIAccessMode)
+	p.CLILinkPath = strings.TrimSpace(p.CLILinkPath)
 	if p.ProxyBypassDomestic == nil {
 		p.ProxyBypassDomestic = BoolPtr(true)
 	}

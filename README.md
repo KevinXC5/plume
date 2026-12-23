@@ -57,6 +57,10 @@
 
 ![Plume AI 助手与模型配置](docs/screenshots/plume-ai-settings.png)
 
+### 本地 CLI（AI 自动化整理邮件）
+
+![Plume 本地 CLI 分级权限设置](docs/screenshots/plume-cli-settings.png)
+
 ### 多邮箱管理
 
 ![Plume 邮箱账号管理](docs/screenshots/plume-accounts-dialog.png)
@@ -95,11 +99,14 @@
 - **原生富文本撰写**：按需加载编辑器，支持粘贴表格与截图、工具栏排版、独立签名分割线、标准 `cid:` 内嵌图打包及收件人 / 正文 `@` 联系人补全。
 - **内置联系人管理**：自动收录往来地址，支持星标、分组标签筛选、一键发信与往来邮件回溯，并优先参与写信补全排序。
 
-### 内置 AI 助手
+### 内置 AI 助手与本地 CLI
 
 - **广泛模型接入**：内置 DeepSeek、OpenAI、通义千问、智谱 GLM、硅基流动、Moonshot Kimi、OpenRouter、Ollama 本地模型及自定义 OpenAI 兼容接口。
 - **便捷配置与自建直连**：支持拉取远端模型列表并搜索单选、API Key 明文切换与延迟测速；本机与局域网自建服务默认直连并支持 HTTP / 免鉴权（HTTP 为明文传输，建议优先使用 HTTPS）。
 - **摘要与快捷回复**：可按语言、风格、自动展开与自定义指令，生成自然段落摘要与回复建议。
+- **本地 CLI 命令行（AI 自动化整理邮件）**：同一单二进制内置 `plume` CLI，可在「设置 → AI 助手 → 本地 CLI」按需开启（**默认彻底关闭**：不监听本地端口、不建软链；开启后监听 `127.0.0.1` 随机端口配 32 字节随机 Bearer Token 与 `0600` 权限发现文件并自动建链，关闭立即停服并安全校验移除软链）。
+  - **分级权限**：支持「关闭」「仅读取与同步」「允许整理与建规则」三档，**永不开放**发信、读写草稿、永久删除邮件或读取账号凭据。
+  - **完整整理与全量同步命令**：全部命令支持 `--json` 输出，涵盖 `status` / `accounts` / `folders` / `sync --all`（分页拉齐全部历史邮件到本地缓存）/ `list` / `search` / `show` / `folder create|rename` / `move` / `archive` / `mark` / `trash` / `restore` / `rules list|add|toggle|apply|delete`，批量操作支持 `--stdin` 管道与 `--dry-run` 预演，执行后实时联动刷新界面。
 
 ### 缓存、安全与更新
 

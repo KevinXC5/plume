@@ -284,6 +284,15 @@ func TestGenerateDemoScreenshots(t *testing.T) {
 	mSmSet.settingsTab.Set("general")
 	mSmSet.settingsOpen.Set(true)
 	saveShot(ttSmSet, "plume-smartisan-settings.png", false)
+
+	// 10. 本地 CLI（AI 自动化整理邮件）分级权限设置页（脱敏演示状态，不启动真实监听端口）
+	mCLI, ttCLI := newShowcaseModel(false)
+	mCLI.cliAccessMode.Set(store.CLIAccessOrganize)
+	mCLI.cliStatusText.Set("已开启（允许整理与建规则）· 监听 127.0.0.1:54321 · 命令入口：/usr/local/bin/plume")
+	mCLI.settingsTab.Set("ai")
+	mCLI.aiSettingsSubTab.Set("cli")
+	mCLI.settingsOpen.Set(true)
+	saveShot(ttCLI, "plume-cli-settings.png", false)
 }
 
 // frameAsMacOSWindow 为离屏窗口内容套上 macOS 原生连续曲率（Squircle）大圆角、
