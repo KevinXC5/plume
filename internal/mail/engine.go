@@ -488,8 +488,16 @@ func (e *Engine) SearchLocalIDs(accountID, query string, limit int) ([]string, e
 
 // LocalSearchHits 提供跨视图可复用的完整 ID 集合，不受分页 API 的条数限制。
 func (e *Engine) LocalSearchHits(ctx context.Context, query string) (map[string]bool, error) {
+	return e.LocalSearchHitsByField(ctx, query, SearchFieldAll)
+}
+
+// LocalSearchHitsByField 按指定搜索字段执行本地 SQLite 检索，返回完整命中 ID 集合。
+func (e *Engine) LocalSearchHitsByField(ctx context.Context, query string, field SearchField) (map[string]bool, error) {
 	hits := make(map[string]bool)
-	err := e.db.visitLocalIDs(ctx, "", query, 0, func(id string) { hits[id] = true })
+	if e == nil || e.db == nil {
+		return hits, nil
+	}
+	err := e.db.visitLocalIDsByField(ctx, "", query, field, 0, func(id string) { hits[id] = true })
 	if err != nil {
 		return nil, err
 	}
@@ -1227,14 +1235,19 @@ func (e *Engine) waitInFlight(ctx context.Context, flightKey string) error {
 // 绝不擦除其他已预同步文件夹或已翻页加载的历史邮件。
 // SearchAccount 对指定账号执行云端 IMAP 全文检索并安全合并结果进内存缓存：
 // - folderID 非空时仅检索该目录；
-// - folderID 为空时智能覆盖主要目录（Gmail 优先 [Gmail]/All Mail，其余邮箱覆盖收件箱 + 已发送 + 归档）。
+// - folderID 为空时智能覆盖主要目录（Gmail 优先 [Gmail]/All Mail，其余邮箱优先收件箱/已发送/归档并继续覆盖自定义文件夹）。
 func (e *Engine) SearchAccount(ctx context.Context, accountID, folderID, query string, maxResults int) ([]Message, error) {
-	return e.SearchAccountStream(ctx, accountID, folderID, query, maxResults, nil)
+	return e.SearchAccountStreamWithField(ctx, accountID, folderID, query, SearchFieldAll, maxResults, nil)
 }
 
 // SearchAccountStream 是 SearchAccount 的流式增量版本：每当远端任意目录拉回一批匹配邮件，
 // 立刻写入引擎缓存并通过 onBatch 回传给上层，无需苦等所有目录或所有账号全部扫完才上屏。
 func (e *Engine) SearchAccountStream(ctx context.Context, accountID, folderID, query string, maxResults int, onBatch func([]Message)) ([]Message, error) {
+	return e.SearchAccountStreamWithField(ctx, accountID, folderID, query, SearchFieldAll, maxResults, onBatch)
+}
+
+// SearchAccountStreamWithField 支持按指定字段（全部/发件人/收件人/主题/正文/附件）执行流式云端检索。
+func (e *Engine) SearchAccountStreamWithField(ctx context.Context, accountID, folderID, query string, field SearchField, maxResults int, onBatch func([]Message)) ([]Message, error) {
 	q := strings.TrimSpace(query)
 	if q == "" || accountID == "" {
 		return nil, nil
@@ -1242,10 +1255,11 @@ func (e *Engine) SearchAccountStream(ctx context.Context, accountID, folderID, q
 	if maxResults <= 0 {
 		maxResults = 30
 	}
+	f := NormalizeSearchField(field)
 
 	var targetFolders []string
-	if f := strings.TrimSpace(folderID); f != "" {
-		targetFolders = []string{f}
+	if dir := strings.TrimSpace(folderID); dir != "" {
+		targetFolders = []string{dir}
 	} else {
 		_, acct, err := e.providerFor(accountID)
 		if err != nil {
@@ -1254,6 +1268,8 @@ func (e *Engine) SearchAccountStream(ctx context.Context, accountID, folderID, q
 		folders := e.FoldersFor(accountID)
 		targetFolders = pickSearchFolders(acct.Provider, folders)
 	}
+
+	altQueries := e.resolveSearchAltQueries(accountID, q, f)
 
 	var (
 		all     []Message
@@ -1283,10 +1299,13 @@ func (e *Engine) SearchAccountStream(ctx context.Context, accountID, folderID, q
 		}
 		remain := maxResults - len(all)
 		res, err := e.SyncAccount(ctx, accountID, SyncOptions{
-			FolderID:   box,
-			Query:      q,
-			MaxResults: remain,
-			OnBatch:    emitUnique,
+			FolderID:    box,
+			Query:       q,
+			SearchField: f,
+			AltQueries:  altQueries,
+			MaxResults:  remain,
+			OnBatch:     emitUnique,
+			Priority:    true,
 		})
 		if err != nil {
 			lastErr = err
@@ -1320,38 +1339,134 @@ func (e *Engine) SearchAccountStream(ctx context.Context, accountID, folderID, q
 	return all, nil
 }
 
-// pickSearchFolders 为全局云端搜索选择覆盖最全且不重复拉取的目录集合。
+// resolveSearchAltQueries 当用户用中文等非 ASCII 姓名搜索邮件（全部/发件人/收件人）时，
+// 从本地已缓存邮件与联系人中反查对应的纯 ASCII 邮箱地址，供 IMAP 侧走高速单键 ASCII SEARCH。
+func (e *Engine) resolveSearchAltQueries(accountID, query string, field SearchField) []string {
+	q := strings.TrimSpace(query)
+	if q == "" || isASCIIString(q) {
+		return nil
+	}
+	switch NormalizeSearchField(field) {
+	case SearchFieldAll, SearchFieldFrom, SearchFieldTo:
+	default:
+		return nil
+	}
+	const maxAltQueries = 5
+	ql := strings.ToLower(q)
+	seen := make(map[string]bool)
+	var out []string
+	addEmail := func(raw string) {
+		if len(out) >= maxAltQueries {
+			return
+		}
+		_, em := ParseAddress(raw)
+		em = strings.ToLower(strings.TrimSpace(em))
+		if em == "" || !strings.Contains(em, "@") || !isASCIIString(em) || seen[em] {
+			return
+		}
+		seen[em] = true
+		out = append(out, em)
+	}
+
+	// 1. 优先查当前账号已缓存邮件中的显示名匹配
+	e.mu.RLock()
+	msgs := e.messages[accountID]
+	for i := range msgs {
+		m := &msgs[i]
+		if strings.Contains(strings.ToLower(m.FromName), ql) {
+			addEmail(m.FromEmail)
+		}
+		for _, addr := range m.To {
+			name, em := ParseAddress(addr)
+			if strings.Contains(strings.ToLower(name), ql) {
+				addEmail(em)
+			}
+		}
+		for _, addr := range m.Cc {
+			name, em := ParseAddress(addr)
+			if strings.Contains(strings.ToLower(name), ql) {
+				addEmail(em)
+			}
+		}
+		if len(out) >= maxAltQueries {
+			break
+		}
+	}
+	e.mu.RUnlock()
+
+	// 2. 补充通讯录中按姓名/昵称/备注匹配的联系人邮箱
+	if len(out) < maxAltQueries && e.db != nil {
+		if contacts, err := e.db.ListContacts(ContactFilter{Query: q}); err == nil {
+			for _, c := range contacts {
+				if strings.Contains(strings.ToLower(c.DisplayName), ql) || strings.Contains(strings.ToLower(c.Notes), ql) {
+					addEmail(c.Email)
+				}
+				if len(out) >= maxAltQueries {
+					break
+				}
+			}
+		}
+	}
+	return out
+}
+
+// pickSearchFolders 为全局云端搜索选择覆盖最全且不重复拉取的目录集合：
+// - Gmail 的 [Gmail]/All Mail 已包含全部标签邮件，一次检索即可全覆盖；
+// - 其余邮局按「收件箱 → 已发送 → 归档 → 自定义文件夹」顺序排列，排除废纸篓、垃圾邮件、草稿箱、星标及不可选容器目录。
 func pickSearchFolders(provider ProviderType, folders []Folder) []string {
 	var inboxID, sentID, archiveID string
+	var customIDs []string
 	for _, f := range folders {
+		id := strings.TrimSpace(f.ID)
+		if id == "" {
+			continue
+		}
 		switch f.Role {
 		case RoleInbox:
 			if inboxID == "" {
-				inboxID = f.ID
+				inboxID = id
 			}
 		case RoleSent:
 			if sentID == "" {
-				sentID = f.ID
+				sentID = id
 			}
 		case RoleArchive:
 			if archiveID == "" {
-				archiveID = f.ID
+				archiveID = id
 			}
+		case RoleCustom:
+			// 跳过类似 [Gmail] 的只含子目录不可选容器节点
+			if strings.EqualFold(id, "[Gmail]") {
+				continue
+			}
+			customIDs = append(customIDs, id)
 		}
 	}
 	if inboxID == "" {
 		inboxID = "INBOX"
 	}
-	// Gmail 的 [Gmail]/All Mail 已包含收件箱、已发送与归档全部邮件，一次 SEARCH 即可完整命中
+	// Gmail 的 [Gmail]/All Mail 已包含收件箱、已发送、归档及自定义标签全部邮件，一次 SEARCH 即可完整命中
 	if provider == ProviderGmail && archiveID != "" {
 		return []string{archiveID}
 	}
-	out := []string{inboxID}
-	if sentID != "" && !strings.EqualFold(sentID, inboxID) {
-		out = append(out, sentID)
+	seen := make(map[string]bool)
+	var out []string
+	appendUnique := func(id string) {
+		if id == "" {
+			return
+		}
+		key := strings.ToLower(id)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, id)
 	}
-	if archiveID != "" && !strings.EqualFold(archiveID, inboxID) && !strings.EqualFold(archiveID, sentID) {
-		out = append(out, archiveID)
+	appendUnique(inboxID)
+	appendUnique(sentID)
+	appendUnique(archiveID)
+	for _, id := range customIDs {
+		appendUnique(id)
 	}
 	return out
 }

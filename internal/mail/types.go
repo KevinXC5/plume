@@ -209,10 +209,124 @@ func (m Message) NeedsFullBody() bool {
 		m.BodyTextBytes >= 420*1024 || len(m.BodyText) >= 420*1024
 }
 
+// SearchField 限定本地与云端邮件搜索匹配的字段范围。
+type SearchField string
+
+const (
+	SearchFieldAll        SearchField = ""           // 全部字段（发件人、收件人、抄送、主题、正文、附件名等）
+	SearchFieldFrom       SearchField = "from"       // 仅发件人（姓名与邮箱地址）
+	SearchFieldTo         SearchField = "to"         // 仅收件人（To 与 Cc）
+	SearchFieldSubject    SearchField = "subject"    // 仅邮件主题
+	SearchFieldBody       SearchField = "body"       // 仅正文与摘要
+	SearchFieldAttachment SearchField = "attachment" // 仅附件文件名
+)
+
+// NormalizeSearchField 归一化非法搜索字段为 SearchFieldAll。
+func NormalizeSearchField(f SearchField) SearchField {
+	switch SearchField(strings.ToLower(strings.TrimSpace(string(f)))) {
+	case SearchFieldFrom:
+		return SearchFieldFrom
+	case SearchFieldTo:
+		return SearchFieldTo
+	case SearchFieldSubject:
+		return SearchFieldSubject
+	case SearchFieldBody:
+		return SearchFieldBody
+	case SearchFieldAttachment:
+		return SearchFieldAttachment
+	default:
+		return SearchFieldAll
+	}
+}
+
+// MessageMatchesSearchField 按指定字段判断邮件是否匹配关键词（可选附带联系人邮箱反查出的补充检索词）。
+func MessageMatchesSearchField(e Message, query string, field SearchField, altQueries ...string) bool {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return true
+	}
+	f := NormalizeSearchField(field)
+
+	alts := make([]string, 0, len(altQueries))
+	for _, a := range altQueries {
+		if al := strings.ToLower(strings.TrimSpace(a)); al != "" && al != q {
+			alts = append(alts, al)
+		}
+	}
+	matchAnyAddr := func(s string) bool {
+		sl := strings.ToLower(s)
+		if strings.Contains(sl, q) {
+			return true
+		}
+		for _, al := range alts {
+			if strings.Contains(sl, al) {
+				return true
+			}
+		}
+		return false
+	}
+
+	switch f {
+	case SearchFieldFrom:
+		return strings.Contains(strings.ToLower(e.FromName), q) || matchAnyAddr(e.FromEmail)
+	case SearchFieldTo:
+		for _, addr := range e.To {
+			if matchAnyAddr(addr) {
+				return true
+			}
+		}
+		for _, addr := range e.Cc {
+			if matchAnyAddr(addr) {
+				return true
+			}
+		}
+		return false
+	case SearchFieldSubject:
+		return strings.Contains(strings.ToLower(e.Subject), q)
+	case SearchFieldBody:
+		return strings.Contains(strings.ToLower(e.Snippet), q) ||
+			strings.Contains(strings.ToLower(e.BodyText), q)
+	case SearchFieldAttachment:
+		for _, att := range e.Attachments {
+			if strings.Contains(strings.ToLower(att.Filename), q) {
+				return true
+			}
+		}
+		return false
+	default:
+		if strings.Contains(strings.ToLower(e.FromName), q) ||
+			matchAnyAddr(e.FromEmail) ||
+			strings.Contains(strings.ToLower(e.Subject), q) ||
+			strings.Contains(strings.ToLower(e.Snippet), q) ||
+			strings.Contains(strings.ToLower(e.AccountLabel), q) ||
+			strings.Contains(strings.ToLower(e.BodyText), q) {
+			return true
+		}
+		for _, addr := range e.To {
+			if matchAnyAddr(addr) {
+				return true
+			}
+		}
+		for _, addr := range e.Cc {
+			if matchAnyAddr(addr) {
+				return true
+			}
+		}
+		for _, att := range e.Attachments {
+			if strings.Contains(strings.ToLower(att.Filename), q) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
 // SyncOptions 控制同步范围与分页。
 type SyncOptions struct {
-	FolderID          string                // 为空则默认同步主视图（INBOX + 最近重要邮件）
-	Query             string                // 可选远端搜索关键字
+	FolderID             string                // 为空则默认同步主视图（INBOX + 最近重要邮件）
+	Query                string                // 可选远端搜索关键字
+	SearchField          SearchField           // 远端搜索限定字段（空表示全部）
+	AltQueries           []string              // 可选补充 ASCII 检索词（如由中文联系人姓名反查出的邮箱地址）
 	MaxResults           int                   // 单次最大拉取封数（默认 50）
 	PageToken            string                // 分页游标
 	BeforeSeq            uint32                // 兼容字段：按序号翻页上界（优先使用 BeforeUID 避免 EXPUNGE 漂移）

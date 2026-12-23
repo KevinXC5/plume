@@ -2448,17 +2448,26 @@ func (m *MailDB) LoadPendingReadOps(accountID string) ([]PendingReadRecord, erro
 // SearchLocalIDs 基于 SQLite rowid 对齐的 FTS5 trigram 索引执行本地毫秒级全文搜索，返回按时间倒序排列的邮件 ID 列表。
 // 3 字符及以上的中英文任意子串直走 trigram 倒排索引；1~2 字符短词在 messages_fts 上叠加 LIKE 过滤，完整覆盖外置压缩正文。
 func (m *MailDB) SearchLocalIDs(accountID, query string, limit int) ([]string, error) {
+	return m.SearchLocalIDsByField(accountID, query, SearchFieldAll, limit)
+}
+
+// SearchLocalIDsByField 按指定搜索字段执行本地 SQLite FTS5 / 元数据检索。
+func (m *MailDB) SearchLocalIDsByField(accountID, query string, field SearchField, limit int) ([]string, error) {
 	if limit <= 0 {
 		limit = 200
 	}
 	var ids []string
-	err := m.visitLocalIDs(context.Background(), accountID, query, limit, func(id string) { ids = append(ids, id) })
+	err := m.visitLocalIDsByField(context.Background(), accountID, query, field, limit, func(id string) { ids = append(ids, id) })
 	return ids, err
 }
 
 // 视图复用完整命中集合，先截断再按账号、目录或联系人过滤会漏掉旧邮件。
 // 直接逐行收集 ID，无需在 SQLite 排序或加载正文。
 func (m *MailDB) visitLocalIDs(ctx context.Context, accountID, query string, limit int, visit func(string)) error {
+	return m.visitLocalIDsByField(ctx, accountID, query, SearchFieldAll, limit, visit)
+}
+
+func (m *MailDB) visitLocalIDsByField(ctx context.Context, accountID, query string, field SearchField, limit int, visit func(string)) error {
 	q := strings.TrimSpace(query)
 	if m == nil || q == "" {
 		return nil
@@ -2469,7 +2478,56 @@ func (m *MailDB) visitLocalIDs(ctx context.Context, accountID, query string, lim
 		return sql.ErrConnDone
 	}
 
-	ftsQuery, shortTokens := splitTrigramAndShortTokens(q)
+	f := NormalizeSearchField(field)
+
+	// 收件人与附件文件名存储在主表 JSON 列中，直接按分词 LIKE 检索
+	if f == SearchFieldTo || f == SearchFieldAttachment {
+		tokens := strings.Fields(q)
+		if len(tokens) == 0 {
+			return nil
+		}
+		var (
+			sqlBuf strings.Builder
+			args   []any
+		)
+		sqlBuf.WriteString(`SELECT m.id FROM messages m WHERE 1 = 1`)
+		if accountID != "" {
+			sqlBuf.WriteString(` AND m.account_id = ?`)
+			args = append(args, accountID)
+		}
+		if f == SearchFieldAttachment {
+			sqlBuf.WriteString(` AND m.has_attach = 1`)
+		}
+		for _, tok := range tokens {
+			pat := "%" + escapeLike(strings.ToLower(tok)) + "%"
+			if f == SearchFieldTo {
+				sqlBuf.WriteString(` AND (lower(m.to_json) LIKE ? ESCAPE '\' OR lower(m.cc_json) LIKE ? ESCAPE '\')`)
+				args = append(args, pat, pat)
+			} else {
+				sqlBuf.WriteString(` AND lower(m.attachments_json) LIKE ? ESCAPE '\'`)
+				args = append(args, pat)
+			}
+		}
+		if limit > 0 {
+			sqlBuf.WriteString(` ORDER BY m.date_unix_ns DESC, m.id DESC LIMIT ?`)
+			args = append(args, limit)
+		}
+		rows, err := m.db.QueryContext(ctx, sqlBuf.String(), args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			visit(id)
+		}
+		return rows.Err()
+	}
+
+	ftsQuery, shortTokens := splitTrigramAndShortTokensByField(q, f)
 	var (
 		sqlBuf strings.Builder
 		args   []any
@@ -2489,14 +2547,26 @@ func (m *MailDB) visitLocalIDs(ctx context.Context, accountID, query string, lim
 	}
 	for _, tok := range shortTokens {
 		pat := "%" + escapeLike(strings.ToLower(tok)) + "%"
-		sqlBuf.WriteString(` AND (
-			lower(f.subject) LIKE ? ESCAPE '\' OR
-			lower(f.from_name) LIKE ? ESCAPE '\' OR
-			lower(f.from_email) LIKE ? ESCAPE '\' OR
-			lower(f.snippet) LIKE ? ESCAPE '\' OR
-			lower(f.body_text) LIKE ? ESCAPE '\'
-		)`)
-		args = append(args, pat, pat, pat, pat, pat)
+		switch f {
+		case SearchFieldFrom:
+			sqlBuf.WriteString(` AND (lower(f.from_name) LIKE ? ESCAPE '\' OR lower(f.from_email) LIKE ? ESCAPE '\')`)
+			args = append(args, pat, pat)
+		case SearchFieldSubject:
+			sqlBuf.WriteString(` AND lower(f.subject) LIKE ? ESCAPE '\'`)
+			args = append(args, pat)
+		case SearchFieldBody:
+			sqlBuf.WriteString(` AND (lower(f.snippet) LIKE ? ESCAPE '\' OR lower(f.body_text) LIKE ? ESCAPE '\')`)
+			args = append(args, pat, pat)
+		default:
+			sqlBuf.WriteString(` AND (
+				lower(f.subject) LIKE ? ESCAPE '\' OR
+				lower(f.from_name) LIKE ? ESCAPE '\' OR
+				lower(f.from_email) LIKE ? ESCAPE '\' OR
+				lower(f.snippet) LIKE ? ESCAPE '\' OR
+				lower(f.body_text) LIKE ? ESCAPE '\'
+			)`)
+			args = append(args, pat, pat, pat, pat, pat)
+		}
 	}
 	if limit > 0 {
 		sqlBuf.WriteString(` ORDER BY m.date_unix_ns DESC, m.id DESC LIMIT ?`)
@@ -2521,16 +2591,29 @@ func (m *MailDB) visitLocalIDs(ctx context.Context, accountID, query string, lim
 
 // splitTrigramAndShortTokens 将搜索串拆分为 >=3 字符的 FTS5 trigram 短语查询与 1~2 字符的短词列表。
 func splitTrigramAndShortTokens(raw string) (ftsQuery string, shortTokens []string) {
+	return splitTrigramAndShortTokensByField(raw, SearchFieldAll)
+}
+
+func splitTrigramAndShortTokensByField(raw string, field SearchField) (ftsQuery string, shortTokens []string) {
 	fields := strings.Fields(raw)
 	if len(fields) == 0 {
 		return "", nil
+	}
+	colPrefix := ""
+	switch NormalizeSearchField(field) {
+	case SearchFieldFrom:
+		colPrefix = "{from_name from_email} : "
+	case SearchFieldSubject:
+		colPrefix = "subject : "
+	case SearchFieldBody:
+		colPrefix = "{snippet body_text} : "
 	}
 	var ftsParts []string
 	for _, f := range fields {
 		if utf8.RuneCountInString(f) >= 3 {
 			cleaned := strings.ReplaceAll(f, `"`, `""`)
 			if cleaned != "" {
-				ftsParts = append(ftsParts, `"`+cleaned+`"`)
+				ftsParts = append(ftsParts, colPrefix+`"`+cleaned+`"`)
 			}
 		} else if f != "" {
 			shortTokens = append(shortTokens, f)

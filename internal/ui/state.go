@@ -119,10 +119,13 @@ type MailModel struct {
 	activeFolderID  *myui.Signal[string] // ScopeAccountFolder 时表示具体某账号的远端文件夹 ID
 	activeFolderTxt *myui.Signal[string]
 	searchQuery       *myui.Signal[string]
+	searchField       *myui.Signal[mail.SearchField]
 	localSearchQuery  *myui.Signal[string]
+	localSearchField  *myui.Signal[mail.SearchField]
 	localSearchHits   *myui.Signal[map[string]bool]
 	remoteSearchBusy  *myui.Signal[bool]
 	remoteSearchQuery *myui.Signal[string]
+	remoteSearchField *myui.Signal[mail.SearchField]
 	remoteSearchHits  *myui.Signal[map[string]bool]
 	selectedID        *myui.Signal[string]
 	activeReaderID    *myui.Signal[string]
@@ -749,10 +752,13 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		activeFolderID:         myui.NewSignal(""),
 		activeFolderTxt:        myui.NewSignal(""),
 		searchQuery:            myui.NewSignal(""),
+		searchField:            myui.NewSignal(mail.SearchFieldAll),
 		localSearchQuery:       myui.NewSignal(""),
+		localSearchField:       myui.NewSignal(mail.SearchFieldAll),
 		localSearchHits:        myui.NewSignalFunc(map[string]bool{}, nil),
 		remoteSearchBusy:       myui.NewSignal(false),
 		remoteSearchQuery:      myui.NewSignal(""),
+		remoteSearchField:      myui.NewSignal(mail.SearchFieldAll),
 		remoteSearchHits:       myui.NewSignalFunc(map[string]bool{}, nil),
 		selectedID:             myui.NewSignal(initSelected),
 		activeReaderID:         myui.NewSignal(initSelected),
@@ -1145,9 +1151,12 @@ func (m *MailModel) initMemos() {
 		acctID := m.activeAccountID.Get()
 		folderID := m.activeFolderID.Get()
 		q := strings.ToLower(strings.TrimSpace(m.searchQuery.Get()))
+		searchField := mail.NormalizeSearchField(m.searchField.Get())
 		localQ := m.localSearchQuery.Get()
+		localField := mail.NormalizeSearchField(m.localSearchField.Get())
 		localHits := m.localSearchHits.Get()
 		remoteQ := m.remoteSearchQuery.Get()
+		remoteField := mail.NormalizeSearchField(m.remoteSearchField.Get())
 		remoteHits := m.remoteSearchHits.Get()
 		onlyUnread := m.filterOnlyUnread.Get()
 		onlyAttach := m.filterOnlyAttach.Get()
@@ -1216,9 +1225,13 @@ func (m *MailModel) initMemos() {
 				continue
 			}
 			if q != "" {
-				matchedLocalFTS := localQ == q && localHits[e.ID]
-				matchedRemote := remoteQ == q && remoteHits[e.ID]
-				if !matchedLocalFTS && !matchedRemote && !messageMatchesQuery(*e, q) {
+				matchedLocal := mail.MessageMatchesSearchField(*e, q, searchField)
+				matchedLocalFTS := localQ == q && localField == searchField && localHits[e.ID]
+				// 头字段与附件拥有完整元数据，仅信任本地核验结果，防止异常邮局脏数据污染列表；
+				// 全部/正文模式允许远端正文命中放行（覆盖超 64 KiB 截断的长邮件）。
+				allowRemoteTrust := searchField == mail.SearchFieldAll || searchField == mail.SearchFieldBody
+				matchedRemote := allowRemoteTrust && remoteQ == q && remoteField == searchField && remoteHits[e.ID]
+				if !matchedLocal && !matchedLocalFTS && !matchedRemote {
 					continue
 				}
 			}
@@ -3671,6 +3684,10 @@ func (m *MailModel) SelectAccount(acctID string) {
 		if role := quickViewFolderRole(m.activeView.Peek()); role != "" {
 			go m.syncQuickViewRole(role, acctID)
 		}
+		// 搜索状态下切换账号过滤标签时，自动为新选中的账号补发云端检索
+		if strings.TrimSpace(m.searchQuery.Peek()) != "" {
+			m.ScheduleRemoteSearch()
+		}
 	}
 }
 
@@ -5068,33 +5085,71 @@ func (m *MailModel) presyncAllAccounts() {
 
 // messageMatchesQuery 本地全字段匹配：覆盖发件人、收件人、抄送、主题、摘要、纯文本正文、附件文件名与账号标签。
 func messageMatchesQuery(e mail.Message, q string) bool {
+	return mail.MessageMatchesSearchField(e, q, mail.SearchFieldAll)
+}
+
+// SetSearchField 切换当前搜索限定范围（全部/发件人/收件人/主题/正文/附件）并立即刷新本地与云端检索。
+func (m *MailModel) SetSearchField(field mail.SearchField) {
+	norm := mail.NormalizeSearchField(field)
+	if m.searchField.Peek() == norm {
+		return
+	}
+	m.searchField.Set(norm)
+	m.ensureSelectionVisible()
+	if strings.TrimSpace(m.searchQuery.Peek()) != "" {
+		m.ScheduleLocalSearch()
+		if !m.isDemoMode.Peek() && m.engine != nil {
+			m.SearchRemote()
+		}
+	}
+}
+
+// SuggestSearchContacts 根据搜索框当前输入联想匹配的已知联系人（最多 2 条），便于一键精确检索该联系人邮件。
+func (m *MailModel) SuggestSearchContacts(rawQuery string) []ContactEntry {
+	q := strings.ToLower(strings.TrimSpace(rawQuery))
 	if q == "" {
-		return true
+		return nil
 	}
-	if strings.Contains(strings.ToLower(e.FromName), q) ||
-		strings.Contains(strings.ToLower(e.FromEmail), q) ||
-		strings.Contains(strings.ToLower(e.Subject), q) ||
-		strings.Contains(strings.ToLower(e.Snippet), q) ||
-		strings.Contains(strings.ToLower(e.AccountLabel), q) ||
-		strings.Contains(strings.ToLower(e.BodyText), q) {
-		return true
+	contacts := m.knownContacts.Get()
+	if len(contacts) == 0 {
+		return nil
 	}
-	for _, addr := range e.To {
-		if strings.Contains(strings.ToLower(addr), q) {
-			return true
+	var out []ContactEntry
+	for _, c := range contacts {
+		emailLower := strings.ToLower(strings.TrimSpace(c.Email))
+		nameLower := strings.ToLower(strings.TrimSpace(c.Name))
+		if emailLower == "" {
+			continue
+		}
+		// 已经输入完整邮箱地址时不再冗余弹出同一联系人的建议
+		if q == emailLower {
+			return nil
+		}
+		if strings.Contains(nameLower, q) || strings.Contains(emailLower, q) {
+			out = append(out, c)
+			if len(out) >= 2 {
+				break
+			}
 		}
 	}
-	for _, addr := range e.Cc {
-		if strings.Contains(strings.ToLower(addr), q) {
-			return true
-		}
+	return out
+}
+
+// ApplySearchContactSuggestion 点击匹配联系人快捷项：填入其邮箱地址并立即触发本地与云端检索。
+func (m *MailModel) ApplySearchContactSuggestion(email string) {
+	em := strings.TrimSpace(email)
+	if em == "" {
+		return
 	}
-	for _, att := range e.Attachments {
-		if strings.Contains(strings.ToLower(att.Filename), q) {
-			return true
-		}
+	switch m.searchField.Peek() {
+	case mail.SearchFieldSubject, mail.SearchFieldBody, mail.SearchFieldAttachment:
+		m.searchField.Set(mail.SearchFieldAll)
 	}
-	return false
+	m.searchQuery.Set(em)
+	m.ScheduleLocalSearch()
+	if !m.isDemoMode.Peek() && m.engine != nil {
+		m.SearchRemote()
+	}
 }
 
 // ScheduleLocalSearch 使用本地 SQLite FTS5 trigram 全文索引检索外置压缩正文与元数据：
@@ -5103,6 +5158,7 @@ func messageMatchesQuery(e mail.Message, q string) bool {
 func (m *MailModel) ScheduleLocalSearch() {
 	rawQ := strings.TrimSpace(m.searchQuery.Peek())
 	qLower := strings.ToLower(rawQ)
+	field := mail.NormalizeSearchField(m.searchField.Peek())
 
 	m.localSearchMu.Lock()
 	if m.localSearchTimer != nil {
@@ -5118,15 +5174,16 @@ func (m *MailModel) ScheduleLocalSearch() {
 	m.localSearchMu.Unlock()
 
 	if qLower == "" || m.engine == nil || m.isDemoMode.Peek() {
-		if m.localSearchQuery.Peek() != "" {
+		if m.localSearchQuery.Peek() != "" || m.localSearchField.Peek() != mail.SearchFieldAll {
 			m.localSearchQuery.Set("")
+			m.localSearchField.Set(mail.SearchFieldAll)
 			m.localSearchHits.Set(map[string]bool{})
 		}
 		return
 	}
 
 	runQuery := func(ctx context.Context) map[string]bool {
-		hits, err := m.engine.LocalSearchHits(ctx, rawQ)
+		hits, err := m.engine.LocalSearchHitsByField(ctx, rawQ, field)
 		if err != nil {
 			return map[string]bool{}
 		}
@@ -5136,6 +5193,7 @@ func (m *MailModel) ScheduleLocalSearch() {
 	if m.win == nil {
 		hits := runQuery(context.Background())
 		m.localSearchQuery.Set(qLower)
+		m.localSearchField.Set(field)
 		m.localSearchHits.Set(hits)
 		return
 	}
@@ -5168,10 +5226,12 @@ func (m *MailModel) ScheduleLocalSearch() {
 			m.localSearchMu.Lock()
 			stillCurrent := m.localSearchSeq == seq
 			m.localSearchMu.Unlock()
-			if !stillCurrent || strings.ToLower(strings.TrimSpace(m.searchQuery.Peek())) != qLower {
+			if !stillCurrent || strings.ToLower(strings.TrimSpace(m.searchQuery.Peek())) != qLower ||
+				mail.NormalizeSearchField(m.searchField.Peek()) != field {
 				return
 			}
 			m.localSearchQuery.Set(qLower)
+			m.localSearchField.Set(field)
 			m.localSearchHits.Set(hits)
 		})
 	})
@@ -5274,7 +5334,11 @@ func (m *MailModel) ScheduleRemoteSearch() {
 		m.searchOpMu.Unlock()
 		m.remoteSearchBusy.Set(false)
 		m.remoteSearchQuery.Set("")
+		m.remoteSearchField.Set(mail.SearchFieldAll)
 		m.remoteSearchHits.Set(map[string]bool{})
+		if m.searchField.Peek() != mail.SearchFieldAll {
+			m.searchField.Set(mail.SearchFieldAll)
+		}
 		return
 	}
 	// 纯 ASCII 至少 2 个字符才自动搜云端；中文等非 ASCII 1 个字符起即自动触发
@@ -5326,7 +5390,7 @@ func (m *MailModel) searchRemoteInternal(manual bool) {
 	}
 	m.searchOpSeq++
 	seq := m.searchOpSeq
-	ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 26*time.Second)
 	m.searchOpCancel = cancel
 	m.searchOpMu.Unlock()
 
@@ -5356,6 +5420,7 @@ func (m *MailModel) searchRemoteInternal(manual bool) {
 	}
 
 	qLower := strings.ToLower(q)
+	field := mail.NormalizeSearchField(m.searchField.Peek())
 	m.remoteSearchBusy.Set(true)
 	m.syncStatus.Set("正在云端搜索…")
 
@@ -5398,6 +5463,7 @@ func (m *MailModel) searchRemoteInternal(manual bool) {
 				}
 				m.messages.Set(msgs)
 				m.remoteSearchQuery.Set(qLower)
+				m.remoteSearchField.Set(field)
 				m.remoteSearchHits.Set(snapHits)
 				m.ensureSelectionVisible()
 			})
@@ -5409,9 +5475,9 @@ func (m *MailModel) searchRemoteInternal(manual bool) {
 			go func() {
 				defer wg.Done()
 				// 每个账号独立限时，防止个别海外或慢速邮局拖慢整体搜索结束
-				acctCtx, acctCancel := context.WithTimeout(ctx, 14*time.Second)
+				acctCtx, acctCancel := context.WithTimeout(ctx, 22*time.Second)
 				defer acctCancel()
-				msgs, err := m.engine.SearchAccountStream(acctCtx, acct.ID, folderID, q, 30, publishBatch)
+				msgs, err := m.engine.SearchAccountStreamWithField(acctCtx, acct.ID, folderID, q, field, 30, publishBatch)
 				if err != nil || len(msgs) == 0 {
 					return
 				}
@@ -5441,6 +5507,7 @@ func (m *MailModel) searchRemoteInternal(manual bool) {
 			m.remoteSearchBusy.Set(false)
 			m.syncStatus.Set("")
 			m.remoteSearchQuery.Set(qLower)
+			m.remoteSearchField.Set(field)
 			m.remoteSearchHits.Set(finalHits)
 			m.ensureSelectionVisible()
 			if manual {
@@ -6946,8 +7013,17 @@ func (m *MailModel) resetOverlaysAndFiltersForJump() {
 	if m.searchQuery.Peek() != "" {
 		m.searchQuery.Set("")
 	}
+	if m.searchField.Peek() != mail.SearchFieldAll {
+		m.searchField.Set(mail.SearchFieldAll)
+	}
+	if m.localSearchField.Peek() != mail.SearchFieldAll {
+		m.localSearchField.Set(mail.SearchFieldAll)
+	}
 	if m.remoteSearchQuery.Peek() != "" {
 		m.remoteSearchQuery.Set("")
+	}
+	if m.remoteSearchField.Peek() != mail.SearchFieldAll {
+		m.remoteSearchField.Set(mail.SearchFieldAll)
 	}
 	if len(m.remoteSearchHits.Peek()) > 0 {
 		m.remoteSearchHits.Set(map[string]bool{})
@@ -7960,6 +8036,9 @@ func (m *MailModel) RevealAttachmentInFolder(msg mail.Message, att mail.Attachme
 func (m *MailModel) ResetFilters() {
 	m.clearUnreadSticky()
 	m.searchQuery.Set("")
+	m.searchField.Set(mail.SearchFieldAll)
+	m.localSearchField.Set(mail.SearchFieldAll)
+	m.remoteSearchField.Set(mail.SearchFieldAll)
 	m.activeScope.Set(ScopeQuick)
 	m.activeAccountID.Set("")
 	m.activeFolderID.Set("")

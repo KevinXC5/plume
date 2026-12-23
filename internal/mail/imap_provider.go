@@ -975,18 +975,22 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 		)
 
 		if q != "" {
-			// 两阶段流式快搜：
-			// 1. 先查邮件头索引（Subject/From/To/Cc），命中的最新批次立即流式 Fetch 并通过 OnBatch 上屏；
-			// 2. 若未达到上限再做一次全文补齐（TEXT，失败时回退 BODY），已拉过的序号直接去重跳过，零结果绝不重复扫描。
+			// 多阶段高兼容流式快搜：
+			// 1. 全程使用 RFC 3501 最基础单键 SEARCH（避开部分非标准 IMAP 服务器对嵌套 OR 解析异常吐全箱的缺陷），
+			//    并按 SearchField 精准下发（结合联系人反查出的 ASCII AltQueries 加速命中）；
+			// 2. 自动检测服务端「异常吐全箱」脏响应并立即丢弃，对每批拉回的邮件执行二次字段核验，杜绝无关邮件；
+			// 3. 标准支持 UTF-8 / ESEARCH 的现代 IMAP 邮箱直走原生搜索、零额外扫描开销；仅当服务端 SEARCH 报错/异常，
+			//    或老旧 IMAP4rev1 服务器中文搜索 0 命中时，才自动降级轻量 UID+ENVELOPE / BODYSTRUCTURE 分批扫描。
 			if sel.NumMessages > 0 {
+				searchField := NormalizeSearchField(opts.SearchField)
 				fetchedSeqs := make(map[uint32]bool)
-				fetchSearchSeqs := func(nums []uint32, remain int) error {
+				fetchSearchSeqs := func(nums []uint32, remain int, trustTruncatedBody bool) error {
 					if len(nums) == 0 || remain <= 0 {
 						return nil
 					}
 					filtered := make([]uint32, 0, len(nums))
 					for _, n := range nums {
-						if !fetchedSeqs[n] {
+						if n > 0 && n <= sel.NumMessages && !fetchedSeqs[n] {
 							filtered = append(filtered, n)
 						}
 					}
@@ -994,12 +998,17 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 						return nil
 					}
 					sort.Slice(filtered, func(i, j int) bool { return filtered[i] < filtered[j] })
-					if len(filtered) > remain {
-						filtered = filtered[len(filtered)-remain:]
+					maxProbe := remain * 2
+					if maxProbe < 20 {
+						maxProbe = 20
+					}
+					if len(filtered) > maxProbe {
+						filtered = filtered[len(filtered)-maxProbe:]
 					}
 					// 从最新到最旧按每批 10 封拉取，首批命中瞬间推给 UI 渲染
 					const searchBatchSize = 10
-					for end := len(filtered); end > 0; end -= searchBatchSize {
+					addedTotal := 0
+					for end := len(filtered); end > 0 && addedTotal < remain; end -= searchBatchSize {
 						if err := ctx.Err(); err != nil {
 							return err
 						}
@@ -1017,11 +1026,19 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 						}
 						batchMsgs := make([]Message, 0, len(fetched))
 						for _, item := range fetched {
-							batchMsgs = append(batchMsgs, p.convertIMAPMessage(item, bodySection, partialLimit, targetBox, folderRole))
+							msg := p.convertIMAPMessage(item, bodySection, partialLimit, targetBox, folderRole)
+							if !verifyFetchedSearchMatch(msg, item.RFC822Size, partialLimit, q, searchField, opts.AltQueries, trustTruncatedBody) {
+								continue
+							}
+							batchMsgs = append(batchMsgs, msg)
 						}
 						sort.SliceStable(batchMsgs, func(i, j int) bool {
 							return batchMsgs[i].Date.After(batchMsgs[j].Date)
 						})
+						if len(batchMsgs) > remain-addedTotal {
+							batchMsgs = batchMsgs[:remain-addedTotal]
+						}
+						addedTotal += len(batchMsgs)
 						messages = append(messages, batchMsgs...)
 						if opts.OnBatch != nil && len(batchMsgs) > 0 {
 							opts.OnBatch(batchMsgs)
@@ -1030,20 +1047,60 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 					return nil
 				}
 
-				applyConnDeadline(ctx, conn, 10*time.Second)
-				headerNums, headerOK := searchMailboxHeadersLocked(c, q)
-				if len(headerNums) > 0 {
-					if ferr := fetchSearchSeqs(headerNums, maxResults); ferr != nil {
+				nonASCII := !isASCIIString(q)
+				reliableUTF8 := supportsReliableUTF8Search(p.account.Provider, c.Caps())
+				serverBroken := false
+
+				// 1. 优先执行轻量、单键的邮件头/条件 SEARCH
+				headerNums, headerBroken := searchMailboxByFieldLocked(ctx, c, conn, p.account.Email, targetBox, sel.NumMessages, q, searchField, opts.AltQueries)
+				if headerBroken {
+					serverBroken = true
+				}
+				if len(headerNums) > 0 && ctx.Err() == nil {
+					if ferr := fetchSearchSeqs(headerNums, maxResults-len(messages), false); ferr != nil {
 						return ferr
 					}
 				}
 
-				// 还有剩余配额时补查全文（正文等），且不重复扫描已成功返回 0 结果的查询
-				if len(messages) < maxResults && ctx.Err() == nil {
-					applyConnDeadline(ctx, conn, 12*time.Second)
-					fullNums := searchMailboxFullTextLocked(c, q, headerOK)
-					if len(fullNums) > 0 {
-						if ferr := fetchSearchSeqs(fullNums, maxResults-len(messages)); ferr != nil {
+				// 2. 附件名搜索：仅当非 ASCII 或服务端搜索未命中时，轻量扫描 BODYSTRUCTURE（零正文流量），凑满即停
+				if searchField == SearchFieldAttachment && len(messages) < maxResults && ctx.Err() == nil {
+					needAttachScan := nonASCII || serverBroken || len(headerNums) == 0
+					if needAttachScan {
+						maxScan := searchEnvelopeScanLimit(folderRole)
+						if ferr := scanMailboxAttachmentsLocked(ctx, c, conn, sel.NumMessages, maxScan, q, fetchedSeqs, func(hitSeqs []uint32) (bool, error) {
+							if err := fetchSearchSeqs(hitSeqs, maxResults-len(messages), false); err != nil {
+								return true, err
+							}
+							return len(messages) >= maxResults, nil
+						}); ferr != nil {
+							return ferr
+						}
+					}
+				}
+
+				// 3. 轻量 UID+ENVELOPE 批扫描兜底：
+				//    - 服务端 SEARCH 报错或异常吐全箱时触发；
+				//    - 非 ASCII 关键词在老旧 IMAP4rev1 服务器上 0 命中时触发（现代 UTF-8/ESEARCH 邮箱不触发，保持零额外开销）。
+				needEnvelopeFallback := serverBroken || (nonASCII && len(headerNums) == 0 && !reliableUTF8)
+				if searchField != SearchFieldBody && searchField != SearchFieldAttachment &&
+					needEnvelopeFallback && len(messages) < maxResults && ctx.Err() == nil {
+					maxScan := searchEnvelopeScanLimit(folderRole)
+					if ferr := scanMailboxEnvelopesLocked(ctx, c, conn, sel.NumMessages, maxScan, q, searchField, opts.AltQueries, fetchedSeqs, func(hitSeqs []uint32) (bool, error) {
+						if err := fetchSearchSeqs(hitSeqs, maxResults-len(messages), false); err != nil {
+							return true, err
+						}
+						return len(messages) >= maxResults, nil
+					}); ferr != nil {
+						return ferr
+					}
+				}
+
+				// 4. 正文/全字段补齐：仅在 All / Body 模式且仍有配额时调用单键 BODY/TEXT 搜索
+				if (searchField == SearchFieldAll || searchField == SearchFieldBody) &&
+					!serverBroken && len(messages) < maxResults && ctx.Err() == nil {
+					fullNums, fullBogus := searchMailboxBodyLocked(ctx, c, conn, p.account.Email, targetBox, sel.NumMessages, q, searchField)
+					if len(fullNums) > 0 && !fullBogus {
+						if ferr := fetchSearchSeqs(fullNums, maxResults-len(messages), true); ferr != nil {
 							return ferr
 						}
 					}
@@ -1462,62 +1519,470 @@ func applyFetchedFlagsToCached(
 	return out
 }
 
-// searchMailboxHeadersLocked 优先查询邮件头索引（Subject/From/To/Cc），在主流 IMAP 服务器上可毫秒级返回。
-// 第二个返回值表示嵌套 OR 头部查询是否已被服务器接受执行。
-func searchMailboxHeadersLocked(c *imapclient.Client, q string) ([]uint32, bool) {
-	headerOr := &imap.SearchCriteria{
-		Or: [][2]imap.SearchCriteria{{
-			{Or: [][2]imap.SearchCriteria{{
-				{Header: []imap.SearchCriteriaHeaderField{{Key: "Subject", Value: q}}},
-				{Header: []imap.SearchCriteriaHeaderField{{Key: "From", Value: q}}},
-			}}},
-			{Or: [][2]imap.SearchCriteria{{
-				{Header: []imap.SearchCriteriaHeaderField{{Key: "To", Value: q}}},
-				{Header: []imap.SearchCriteriaHeaderField{{Key: "Cc", Value: q}}},
-			}}},
-		}},
+const (
+	imapSearchEnvelopeMaxScanPrimary = 2500 // 主目录（收件箱/已发送/归档）信封兜底扫描上限
+	imapSearchEnvelopeMaxScanOther   = 1000 // 自定义目录信封兜底扫描上限
+)
+
+func searchEnvelopeScanLimit(role FolderRole) uint32 {
+	switch role {
+	case RoleInbox, RoleSent, RoleArchive:
+		return imapSearchEnvelopeMaxScanPrimary
+	default:
+		return imapSearchEnvelopeMaxScanOther
 	}
-	if sr, err := c.Search(headerOr, nil).Wait(); err == nil {
-		nums := sr.AllSeqNums()
-		sort.Slice(nums, func(i, j int) bool { return nums[i] < nums[j] })
-		return nums, true
-	}
-	return nil, false
 }
 
-// searchMailboxFullTextLocked 补齐全文（正文/头部）检索：
-// - 若服务端支持 TEXT 且成功执行（err == nil），即使返回 0 条也立即结束，绝不对空结果重复全盘扫描；
-// - 若 TEXT 报协议错误则回退 BODY；若此前嵌套 OR 头部查询也失败，再按需补查 Subject/From。
-func searchMailboxFullTextLocked(c *imapclient.Client, q string, headerOrOK bool) []uint32 {
-	if sr, err := c.Search(&imap.SearchCriteria{Text: []string{q}}, nil).Wait(); err == nil {
-		nums := sr.AllSeqNums()
-		sort.Slice(nums, func(i, j int) bool { return nums[i] < nums[j] })
-		return nums
+// verifyFetchedSearchMatch 对拉回的候选邮件做二次字段核验：
+// - 头字段（发件人/收件人/主题/附件）拥有完整元数据，100% 严格核验，杜绝服务端返回脏序号污染列表；
+// - 正文/全字段在可信正文命中且因 64 KiB 部分拉取被截断时允许放行，避免误杀长邮件后半段命中。
+func verifyFetchedSearchMatch(msg Message, rfc822Size, partialLimit int64, q string, field SearchField, altQueries []string, trustTruncatedBody bool) bool {
+	if MessageMatchesSearchField(msg, q, field, altQueries...) {
+		return true
+	}
+	f := NormalizeSearchField(field)
+	if trustTruncatedBody && (f == SearchFieldAll || f == SearchFieldBody) {
+		if msg.BodyTruncated || (partialLimit > 0 && rfc822Size > partialLimit) {
+			return true
+		}
+	}
+	return false
+}
+
+// supportsReliableUTF8Search 判断服务端是否具备可靠的现代 UTF-8 SEARCH 能力；
+// 对具备此类能力的标准邮箱（Gmail / iCloud / Outlook / 支持 IMAP4rev2/UTF8=ACCEPT/ESEARCH 的邮局），
+// 服务端正常返回 0 条时无需再额外触发轻量 ENVELOPE 扫描，保持零多余开销。
+func supportsReliableUTF8Search(provider ProviderType, caps imap.CapSet) bool {
+	switch provider {
+	case ProviderGmail, ProviderICloud, ProviderOutlook:
+		return true
+	}
+	if caps == nil {
+		return false
+	}
+	return caps.Has(imap.CapIMAP4rev2) ||
+		caps.Has(imap.CapUTF8Accept) ||
+		caps.Has(imap.CapESearch) ||
+		caps.Has(imap.Cap("X-GM-EXT-1"))
+}
+
+// runSingleIMAPSearchLocked 执行单键标准 IMAP SEARCH，并检测部分非标准服务器「解析异常却返回整箱序号」的脏响应。
+func runSingleIMAPSearchLocked(
+	ctx context.Context,
+	c *imapclient.Client,
+	conn deadlineCloser,
+	acctEmail, box string,
+	totalMsgs uint32,
+	keyLabel string,
+	crit *imap.SearchCriteria,
+	verifyField SearchField,
+	verifyHeader bool,
+	q string,
+	altQueries []string,
+) (nums []uint32, ok bool, bogus bool) {
+	if ctx.Err() != nil {
+		return nil, false, false
+	}
+	applyConnDeadline(ctx, conn, 8*time.Second)
+	sr, err := c.Search(crit, nil).Wait()
+	if err != nil {
+		log.Printf("[imap-search] %s (%s) %s SEARCH 失败 (queryLen=%d): %v", acctEmail, box, keyLabel, len([]rune(q)), err)
+		return nil, false, false
+	}
+	nums = sr.AllSeqNums()
+	if len(nums) == 0 {
+		return nil, true, false
+	}
+	sort.Slice(nums, func(i, j int) bool { return nums[i] < nums[j] })
+
+	// 异常吐全箱检测：若返回条数达到总邮件数 90% 及以上，抽样拉最新 3 封 ENVELOPE 核验是否真命中
+	if totalMsgs >= 20 && len(nums) >= int(totalMsgs)*9/10 {
+		if verifyHeader {
+			sampleN := 3
+			if len(nums) < sampleN {
+				sampleN = len(nums)
+			}
+			var seqSet imap.SeqSet
+			seqSet.AddNum(nums[len(nums)-sampleN:]...)
+			applyConnDeadline(ctx, conn, 8*time.Second)
+			items, ferr := collectFetchSafe(ctx, c.Fetch(seqSet, &imap.FetchOptions{
+				UID:      true,
+				Envelope: true,
+			}))
+			if ferr == nil && len(items) > 0 {
+				matched := 0
+				for _, item := range items {
+					if envelopeMatchesSearch(item.Envelope, q, verifyField, altQueries) {
+						matched++
+					}
+				}
+				if matched == 0 {
+					log.Printf("[imap-search] %s (%s) %s SEARCH 异常返回全箱 (%d/%d) 且抽样 0 命中，已丢弃并切换兜底扫描",
+						acctEmail, box, keyLabel, len(nums), totalMsgs)
+					return nil, false, true
+				}
+			}
+		} else if len([]rune(q)) >= 3 {
+			// 长词全文检索返回 90%+ 整箱，高概率为服务端忽略条件，直接丢弃防拉爆无关邮件
+			log.Printf("[imap-search] %s (%s) %s SEARCH 异常返回全箱 (%d/%d)，已丢弃",
+				acctEmail, box, keyLabel, len(nums), totalMsgs)
+			return nil, false, true
+		}
+	}
+	return nums, true, false
+}
+
+// searchMailboxByFieldLocked 按 SearchField 发出最基础的单键 SEARCH（不使用嵌套 OR），
+// 同时支持用中文联系人反查出的 ASCII AltQueries 直接高速命中历史往来邮件。
+func searchMailboxByFieldLocked(
+	ctx context.Context,
+	c *imapclient.Client,
+	conn deadlineCloser,
+	acctEmail, box string,
+	totalMsgs uint32,
+	q string,
+	field SearchField,
+	altQueries []string,
+) (nums []uint32, serverBroken bool) {
+	f := NormalizeSearchField(field)
+	if f == SearchFieldBody {
+		return nil, false
 	}
 
 	seen := make(map[uint32]bool)
-	var out []uint32
-	appendRes := func(crit *imap.SearchCriteria) {
-		sr, err := c.Search(crit, nil).Wait()
-		if err != nil {
-			return
-		}
-		for _, n := range sr.AllSeqNums() {
+	addNums := func(res []uint32) {
+		for _, n := range res {
 			if !seen[n] {
 				seen[n] = true
-				out = append(out, n)
+				nums = append(nums, n)
 			}
 		}
 	}
-	if !headerOrOK {
-		appendRes(&imap.SearchCriteria{Header: []imap.SearchCriteriaHeaderField{{Key: "Subject", Value: q}}})
-		appendRes(&imap.SearchCriteria{Header: []imap.SearchCriteriaHeaderField{{Key: "From", Value: q}}})
-		appendRes(&imap.SearchCriteria{Header: []imap.SearchCriteriaHeaderField{{Key: "To", Value: q}}})
-		appendRes(&imap.SearchCriteria{Header: []imap.SearchCriteriaHeaderField{{Key: "Cc", Value: q}}})
+
+	runHeader := func(key, val string, vf SearchField) (ok, bogus bool) {
+		crit := &imap.SearchCriteria{
+			Header: []imap.SearchCriteriaHeaderField{{Key: key, Value: val}},
+		}
+		res, ok, bogus := runSingleIMAPSearchLocked(ctx, c, conn, acctEmail, box, totalMsgs, key, crit, vf, true, q, altQueries)
+		if ok {
+			addNums(res)
+		} else {
+			serverBroken = true
+		}
+		return ok, bogus
 	}
-	appendRes(&imap.SearchCriteria{Body: []string{q}})
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-	return out
+
+	// 1. 若有中文姓名反查出的纯 ASCII 邮箱地址，优先用 ASCII 发单键 FROM/TO/CC（绝大多数邮局毫秒命中）
+	for _, alt := range altQueries {
+		if ctx.Err() != nil {
+			break
+		}
+		switch f {
+		case SearchFieldFrom:
+			if _, bogus := runHeader("From", alt, SearchFieldFrom); bogus {
+				return nil, true
+			}
+		case SearchFieldTo:
+			if _, bogus := runHeader("To", alt, SearchFieldTo); bogus {
+				return nil, true
+			}
+			if _, bogus := runHeader("Cc", alt, SearchFieldTo); bogus {
+				return nil, true
+			}
+		case SearchFieldAll:
+			if _, bogus := runHeader("From", alt, SearchFieldAll); bogus {
+				return nil, true
+			}
+			if _, bogus := runHeader("To", alt, SearchFieldAll); bogus {
+				return nil, true
+			}
+			if _, bogus := runHeader("Cc", alt, SearchFieldAll); bogus {
+				return nil, true
+			}
+		}
+	}
+
+	// 2. 主关键词单键查询
+	switch f {
+	case SearchFieldFrom:
+		runHeader("From", q, SearchFieldFrom)
+	case SearchFieldTo:
+		if _, bogus := runHeader("To", q, SearchFieldTo); !bogus {
+			runHeader("Cc", q, SearchFieldTo)
+		}
+	case SearchFieldSubject:
+		runHeader("Subject", q, SearchFieldSubject)
+	case SearchFieldAttachment:
+		// 仅纯 ASCII 附件名尝试一次 TEXT 快搜，随后结合 BODYSTRUCTURE 精确核验/兜底
+		if isASCIIString(q) {
+			res, ok, bogus := runSingleIMAPSearchLocked(ctx, c, conn, acctEmail, box, totalMsgs, "TEXT",
+				&imap.SearchCriteria{Text: []string{q}}, SearchFieldAttachment, false, q, nil)
+			if ok {
+				addNums(res)
+			} else if bogus {
+				serverBroken = true
+			}
+		}
+	default: // SearchFieldAll
+		for _, key := range []string{"Subject", "From", "To", "Cc"} {
+			if ctx.Err() != nil {
+				break
+			}
+			_, bogus := runHeader(key, q, SearchFieldAll)
+			if bogus {
+				// 检测到服务端对单键也吐全箱，立即停止后续同类探测，交由信封扫描兜底
+				break
+			}
+		}
+	}
+
+	sort.Slice(nums, func(i, j int) bool { return nums[i] < nums[j] })
+	return nums, serverBroken
+}
+
+// searchMailboxBodyLocked 对正文或全字段执行单键 BODY/TEXT 检索。
+func searchMailboxBodyLocked(
+	ctx context.Context,
+	c *imapclient.Client,
+	conn deadlineCloser,
+	acctEmail, box string,
+	totalMsgs uint32,
+	q string,
+	field SearchField,
+) (nums []uint32, bogus bool) {
+	f := NormalizeSearchField(field)
+	if f == SearchFieldBody {
+		res, ok, b := runSingleIMAPSearchLocked(ctx, c, conn, acctEmail, box, totalMsgs, "BODY",
+			&imap.SearchCriteria{Body: []string{q}}, SearchFieldBody, false, q, nil)
+		if ok {
+			return res, false
+		}
+		if b {
+			return nil, true
+		}
+		res, ok, b = runSingleIMAPSearchLocked(ctx, c, conn, acctEmail, box, totalMsgs, "TEXT",
+			&imap.SearchCriteria{Text: []string{q}}, SearchFieldBody, false, q, nil)
+		if ok {
+			return res, false
+		}
+		return nil, b
+	}
+
+	res, ok, b := runSingleIMAPSearchLocked(ctx, c, conn, acctEmail, box, totalMsgs, "TEXT",
+		&imap.SearchCriteria{Text: []string{q}}, SearchFieldAll, false, q, nil)
+	if ok {
+		return res, false
+	}
+	if b {
+		return nil, true
+	}
+	res, ok, b = runSingleIMAPSearchLocked(ctx, c, conn, acctEmail, box, totalMsgs, "BODY",
+		&imap.SearchCriteria{Body: []string{q}}, SearchFieldAll, false, q, nil)
+	if ok {
+		return res, false
+	}
+	return nil, b
+}
+
+// envelopeMatchesSearch 在本地解码 RFC 2047 信封头后按指定搜索字段精准匹配，用于中文兜底扫描与全箱异常抽样核验。
+func envelopeMatchesSearch(env *imap.Envelope, q string, field SearchField, altQueries []string) bool {
+	if env == nil {
+		return false
+	}
+	ql := strings.ToLower(strings.TrimSpace(q))
+	if ql == "" {
+		return true
+	}
+	alts := make([]string, 0, len(altQueries))
+	for _, a := range altQueries {
+		if al := strings.ToLower(strings.TrimSpace(a)); al != "" && al != ql {
+			alts = append(alts, al)
+		}
+	}
+	matchText := func(s string) bool {
+		return strings.Contains(strings.ToLower(s), ql)
+	}
+	matchAddrList := func(addrs []imap.Address) bool {
+		for _, a := range addrs {
+			if matchText(DecodeHeader(a.Name)) {
+				return true
+			}
+			addr := strings.ToLower(a.Addr())
+			if strings.Contains(addr, ql) {
+				return true
+			}
+			for _, al := range alts {
+				if strings.Contains(addr, al) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	switch NormalizeSearchField(field) {
+	case SearchFieldFrom:
+		return matchAddrList(env.From)
+	case SearchFieldTo:
+		return matchAddrList(env.To) || matchAddrList(env.Cc)
+	case SearchFieldSubject:
+		return matchText(DecodeHeader(env.Subject))
+	case SearchFieldBody, SearchFieldAttachment:
+		return false
+	default:
+		return matchText(DecodeHeader(env.Subject)) ||
+			matchAddrList(env.From) ||
+			matchAddrList(env.To) ||
+			matchAddrList(env.Cc)
+	}
+}
+
+// scanMailboxEnvelopesLocked 倒序分批仅拉取 UID+ENVELOPE（不拉正文）并在本地解码匹配，
+// 解决部分老旧 IMAP 服务器不支持中文 UTF-8 SEARCH 或不解码 RFC 2047 邮件头的问题。
+func scanMailboxEnvelopesLocked(
+	ctx context.Context,
+	c *imapclient.Client,
+	conn deadlineCloser,
+	totalMsgs, maxScan uint32,
+	q string,
+	field SearchField,
+	altQueries []string,
+	fetchedSeqs map[uint32]bool,
+	onHits func(hitSeqs []uint32) (stop bool, err error),
+) error {
+	if totalMsgs == 0 || maxScan == 0 {
+		return nil
+	}
+	startSeq := uint32(1)
+	if totalMsgs > maxScan {
+		startSeq = totalMsgs - maxScan + 1
+	}
+	for hi := totalMsgs; hi >= startSeq; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		lo := startSeq
+		if hi > startSeq+imapEnvelopeScanChunkSize-1 {
+			lo = hi - imapEnvelopeScanChunkSize + 1
+		}
+		var seqSet imap.SeqSet
+		seqSet.AddRange(lo, hi)
+		applyConnDeadline(ctx, conn, 12*time.Second)
+		items, err := collectFetchSafe(ctx, c.Fetch(seqSet, &imap.FetchOptions{
+			UID:      true,
+			Envelope: true,
+		}))
+		if err != nil {
+			return err
+		}
+		var hits []uint32
+		for _, item := range items {
+			if item.SeqNum == 0 || fetchedSeqs[item.SeqNum] || item.Envelope == nil {
+				continue
+			}
+			if envelopeMatchesSearch(item.Envelope, q, field, altQueries) {
+				hits = append(hits, item.SeqNum)
+			}
+		}
+		if len(hits) > 0 {
+			stop, err := onHits(hits)
+			if err != nil {
+				return err
+			}
+			if stop {
+				return nil
+			}
+		}
+		if lo <= startSeq || lo == 1 {
+			break
+		}
+		hi = lo - 1
+	}
+	return nil
+}
+
+// scanMailboxAttachmentsLocked 倒序分批仅拉取 UID+BODYSTRUCTURE（零正文流量）匹配附件文件名。
+func scanMailboxAttachmentsLocked(
+	ctx context.Context,
+	c *imapclient.Client,
+	conn deadlineCloser,
+	totalMsgs, maxScan uint32,
+	q string,
+	fetchedSeqs map[uint32]bool,
+	onHits func(hitSeqs []uint32) (stop bool, err error),
+) error {
+	ql := strings.ToLower(strings.TrimSpace(q))
+	if totalMsgs == 0 || maxScan == 0 || ql == "" {
+		return nil
+	}
+	startSeq := uint32(1)
+	if totalMsgs > maxScan {
+		startSeq = totalMsgs - maxScan + 1
+	}
+	for hi := totalMsgs; hi >= startSeq; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		lo := startSeq
+		if hi > startSeq+imapEnvelopeScanChunkSize-1 {
+			lo = hi - imapEnvelopeScanChunkSize + 1
+		}
+		var seqSet imap.SeqSet
+		seqSet.AddRange(lo, hi)
+		applyConnDeadline(ctx, conn, 12*time.Second)
+		items, err := collectFetchSafe(ctx, c.Fetch(seqSet, &imap.FetchOptions{
+			UID:           true,
+			BodyStructure: &imap.FetchItemBodyStructure{Extended: true},
+		}))
+		if err != nil {
+			return err
+		}
+		var hits []uint32
+		for _, item := range items {
+			if item.SeqNum == 0 || fetchedSeqs[item.SeqNum] || item.BodyStructure == nil {
+				continue
+			}
+			if bodyStructureMatchesAttachmentName(item.BodyStructure, ql) {
+				hits = append(hits, item.SeqNum)
+			}
+		}
+		if len(hits) > 0 {
+			stop, err := onHits(hits)
+			if err != nil {
+				return err
+			}
+			if stop {
+				return nil
+			}
+		}
+		if lo <= startSeq || lo == 1 {
+			break
+		}
+		hi = lo - 1
+	}
+	return nil
+}
+
+func bodyStructureMatchesAttachmentName(bs imap.BodyStructure, qLower string) bool {
+	if bs == nil || qLower == "" {
+		return false
+	}
+	matched := false
+	bs.Walk(func(_ []int, part imap.BodyStructure) bool {
+		if matched {
+			return false
+		}
+		sp, ok := part.(*imap.BodyStructureSinglePart)
+		if !ok {
+			return true
+		}
+		if name := decodeBodyStructureFilename(sp); name != "" && strings.Contains(strings.ToLower(name), qLower) {
+			matched = true
+			return false
+		}
+		return true
+	})
+	return matched
 }
 
 func sortFolders(folders []Folder) {

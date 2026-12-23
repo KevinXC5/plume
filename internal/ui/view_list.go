@@ -829,6 +829,176 @@ func renderEmailListPane(m *MailModel, collapse *myui.Animated) {
 				})
 			})
 
+			// 搜索范围筛选与匹配联系人快捷项（仅在输入搜索关键词时展开，默认搜全部，可一键单选字段或点击联系人精确检索）
+			hasSearchQuery := myui.NewMemo(func() bool {
+				return strings.TrimSpace(m.searchQuery.Get()) != ""
+			})
+			searchContactSugs := myui.NewMemoFunc(func() []ContactEntry {
+				q := strings.TrimSpace(m.searchQuery.Get())
+				if q == "" {
+					return nil
+				}
+				return m.SuggestSearchContacts(q)
+			}, nil)
+			hasSearchContactSugs := myui.NewMemo(func() bool {
+				return len(searchContactSugs.Get()) > 0
+			})
+			myui.Show(hasSearchQuery, func() {
+				type searchFieldOpt struct {
+					field mail.SearchField
+					label string
+				}
+				fieldOpts := []searchFieldOpt{
+					{field: mail.SearchFieldAll, label: "全部"},
+					{field: mail.SearchFieldFrom, label: "发件人"},
+					{field: mail.SearchFieldTo, label: "收件人"},
+					{field: mail.SearchFieldSubject, label: "主题"},
+					{field: mail.SearchFieldBody, label: "正文"},
+					{field: mail.SearchFieldAttachment, label: "附件"},
+				}
+				myui.Column().Style(
+					s.Width(s.Fill),
+					s.Padding(0, 14, 8, 14),
+					s.Gap(6),
+				).Children(func() {
+					myui.Row().Style(
+						s.Width(s.Fill),
+						s.Wrap(true),
+						s.Align(s.Center),
+						s.Gap(4),
+					).Children(func() {
+						for _, opt := range fieldOpts {
+							opt := opt
+							isFieldActive := myui.NewMemo(func() bool {
+								return mail.NormalizeSearchField(m.searchField.Get()) == opt.field
+							})
+							myui.Row().
+								Label("搜索范围：" + opt.label).
+								Style(
+									s.Height(22),
+									s.Padding(0, 8),
+									centerBoth,
+									s.Cursor(s.CursorPointer),
+									s.Dynamic(func() s.Attr {
+										if isFieldActive.Get() {
+											if smartisan {
+												return s.Of(
+													s.Radius(6),
+													s.Background(smAccent),
+													s.BorderWidth(1),
+													s.BorderColor(smAccent),
+												)
+											}
+											return s.Of(
+												s.Radius(6),
+												s.Background(accentSoft),
+												s.BorderWidth(1),
+												s.BorderColor(accentCol),
+											)
+										}
+										if smartisan {
+											return smButtonAttr(true, 6, true)
+										}
+										return s.Of(
+											s.Radius(6),
+											s.Background(colSubtleBg),
+											s.BorderWidth(1),
+											s.BorderColor(s.Transparent),
+											s.Hover(s.Background(colRowHover)),
+										)
+									}),
+								).
+								OnClick(func() {
+									if isFieldActive.Peek() && opt.field != mail.SearchFieldAll {
+										m.SetSearchField(mail.SearchFieldAll)
+										return
+									}
+									m.SetSearchField(opt.field)
+								}).
+								Children(func() {
+									myui.Text(opt.label).Style(
+										s.FontSize(11),
+										s.NoWrap(true),
+										s.FontWeight(func() s.Weight {
+											if isFieldActive.Get() {
+												return s.Semibold
+											}
+											return s.Regular
+										}),
+										s.TextColor(func() s.Color {
+											if isFieldActive.Get() {
+												if smartisan {
+													return s.RGB(255, 255, 255)
+												}
+												return accentCol
+											}
+											return textSec
+										}),
+									)
+								})
+						}
+					})
+
+					myui.Show(hasSearchContactSugs, func() {
+						myui.Column().Style(
+							s.Width(s.Fill),
+							s.Gap(4),
+						).Children(func() {
+							myui.For(searchContactSugs, func(c ContactEntry) string { return c.Email }, func(c ContactEntry) {
+								disp := strings.TrimSpace(c.Name)
+								if disp == "" {
+									disp = c.Email
+								}
+								var chipAttr s.Attr
+								if smartisan {
+									chipAttr = smButtonAttr(true, 7, true)
+								} else {
+									chipAttr = s.Of(
+										s.Radius(7),
+										s.Background(colMetaCardBg),
+										s.BorderWidth(1),
+										s.BorderColor(colBorderSubtle),
+										s.Hover(s.Background(colRowHover)),
+									)
+								}
+								myui.Row().
+									Label("按联系人检索：" + disp).
+									Tooltip("点击按 " + c.Email + " 精确检索往来邮件").
+									Style(
+										s.Width(s.Fill),
+										s.Height(26),
+										s.Padding(0, 8),
+										s.Align(s.Center),
+										s.Gap(6),
+										s.Cursor(s.CursorPointer),
+										chipAttr,
+									).
+									OnClick(func() {
+										m.ApplySearchContactSuggestion(c.Email)
+									}).
+									Children(func() {
+										myui.Icon(icoContacts).Style(s.Width(11.5), s.Height(11.5), s.NoShrink(true), s.TextColor(accentCol))
+										myui.Text(disp).Style(
+											s.FontSize(11.5),
+											s.FontWeight(s.Medium),
+											s.TextColor(textPri),
+											s.NoWrap(true),
+											s.NoShrink(true),
+										)
+										myui.Text("<" + c.Email + ">").Style(
+											s.Grow(1),
+											s.MinWidth(0),
+											s.FontSize(11),
+											s.TextColor(textMuted),
+											s.SingleLine(true),
+										)
+									})
+							})
+						})
+					})
+				})
+			})
+
 			// 同心圆角账号分段控制器（仅在全局快捷视图且存在多个账号时显示，避免单账号或具体邮箱目录冗余占位）
 			showSegTabs := myui.NewMemo(func() bool {
 				return m.activeScope.Get() == ScopeQuick && len(m.accounts.Get()) > 1
