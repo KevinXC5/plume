@@ -585,8 +585,13 @@ func (e *Engine) FoldersFor(accountID string) []Folder {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	src := e.folders[accountID]
-	out := make([]Folder, len(src))
-	copy(out, src)
+	out := make([]Folder, 0, len(src))
+	for _, f := range src {
+		if IsNonSelectableContainerMailbox(f.ID) {
+			continue
+		}
+		out = append(out, f)
+	}
 	e.applyPendingDeleteFolderDeltasLocked(accountID, out)
 	return out
 }
@@ -1465,8 +1470,8 @@ func pickSearchFolders(provider ProviderType, folders []Folder) []string {
 				archiveID = id
 			}
 		case RoleCustom:
-			// 跳过类似 [Gmail] 的只含子目录不可选容器节点
-			if strings.EqualFold(id, "[Gmail]") {
+			// 跳过类似 [Gmail] / [Google Mail] 的只含子目录不可选容器节点
+			if IsNonSelectableContainerMailbox(id) {
 				continue
 			}
 			customIDs = append(customIDs, id)

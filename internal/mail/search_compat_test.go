@@ -131,12 +131,17 @@ func TestPickSearchFoldersCoversCustomAndPreservesGmailAllMail(t *testing.T) {
 
 	gmailFolders := []Folder{
 		{ID: "INBOX", Role: RoleInbox},
+		{ID: "[Gmail]", Role: RoleCustom},
+		{ID: "[Google Mail]", Role: RoleCustom},
 		{ID: "[Gmail]/All Mail", Role: RoleArchive},
 		{ID: "Work", Role: RoleCustom},
 	}
 	gotGmail := pickSearchFolders(ProviderGmail, gmailFolders)
 	if !slices.Equal(gotGmail, []string{"[Gmail]/All Mail"}) {
 		t.Fatalf("Gmail 存在 All Mail 时应继续仅查 All Mail 避免重复检索，got=%v", gotGmail)
+	}
+	if !IsNonSelectableContainerMailbox("[Gmail]") || !IsNonSelectableContainerMailbox("[Google Mail]/") || IsNonSelectableContainerMailbox("[Gmail]/All Mail") {
+		t.Fatalf("Gmail 虚拟父容器识别逻辑不符合预期")
 	}
 }
 

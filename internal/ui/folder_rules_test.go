@@ -390,7 +390,7 @@ func TestReloadFromEngineSyncsFolderUnreadAfterClear(t *testing.T) {
 	initFolders := []mail.Folder{
 		{ID: "INBOX", AccountID: acct.ID, Name: "收件箱", Role: mail.RoleInbox, Unread: 0, Total: 0, LastSyncedAt: now},
 		{ID: "[Gmail]/Trash", AccountID: acct.ID, Name: "已删除", Role: mail.RoleTrash, Unread: 0, Total: 0, LastSyncedAt: now},
-		{ID: "[Gmail]/Spam", AccountID: acct.ID, Name: "垃圾邮件", Role: mail.RoleSpam, Unread: 2, Total: 2},
+		{ID: "[Gmail]/Spam", AccountID: acct.ID, Name: "垃圾邮件", Role: mail.RoleSpam, Unread: 2, Total: 2, LastSyncedAt: now},
 	}
 	initMsgs := []mail.Message{
 		{

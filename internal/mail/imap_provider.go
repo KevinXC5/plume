@@ -863,6 +863,13 @@ func (p *IMAPProvider) invalidateFolderCache() {
 	p.foldersMu.Unlock()
 }
 
+// IsNonSelectableContainerMailbox 判断是否为 Gmail 等服务商仅用于挂载系统子目录的不可选虚拟父容器
+// （如 "[Gmail]"、"[Google Mail]"），防止缺少 \Noselect 标记时误展示在侧边栏且无法删除。
+func IsNonSelectableContainerMailbox(id string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(id), "/")
+	return strings.EqualFold(trimmed, "[Gmail]") || strings.EqualFold(trimmed, "[Google Mail]")
+}
+
 func (p *IMAPProvider) listFoldersLocked(c *imapclient.Client, forceRefresh bool, allowStale bool) ([]Folder, error) {
 	p.foldersMu.Lock()
 	if !forceRefresh && len(p.cachedFolders) > 0 && (allowStale || time.Since(p.foldersAt) < imapFolderCacheTTL) {
@@ -889,7 +896,7 @@ func (p *IMAPProvider) listFoldersLocked(c *imapclient.Client, forceRefresh bool
 	acct := p.accountConfig()
 	folders := make([]Folder, 0, len(mailboxes))
 	for _, mb := range mailboxes {
-		if slices.Contains(mb.Attrs, imap.MailboxAttrNoSelect) {
+		if slices.Contains(mb.Attrs, imap.MailboxAttrNoSelect) || IsNonSelectableContainerMailbox(mb.Mailbox) {
 			continue
 		}
 		role, displayName := classifyIMAPMailbox(mb)
