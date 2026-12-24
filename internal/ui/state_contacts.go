@@ -378,7 +378,7 @@ func (m *MailModel) OpenContactsDialog() {
 	}
 	m.CloseSettings()
 	m.CloseManageAccounts()
-	m.contactDialogOpen.Set(false)
+	m.CloseContactHistoryDialog()
 	m.contacts.confirmDeleteEmail.Set("")
 	m.contacts.formErr.Set("")
 	if m.contactsUseEngine() {

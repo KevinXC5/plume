@@ -309,3 +309,152 @@ func TestSharedSystemSenderEmailDoesNotOverwriteMessageFromName(t *testing.T) {
 		t.Fatalf("手动备注联系人应拥有最高优先，期望 效能平台，实际=%q", name)
 	}
 }
+
+func TestContactHistoryDialogMultiSelectTrashAndPermanentDeleteZeroViolations(t *testing.T) {
+	m := NewMailModel(nil, true)
+	tt := myui.NewTester(BuildAppView(m), 1440, 900)
+	tt.Advance(200 * time.Millisecond)
+
+	now := time.Now()
+	msgs := []mail.Message{
+		{
+			ID: "c1", AccountID: "demo-work", Provider: mail.ProviderDemo,
+			FromName: "戴德凤", FromEmail: "daidefeng@corp.example",
+			Subject: "党员信息收集", Snippet: "请于本周五前反馈", Date: now,
+			FolderRole: mail.RoleInbox,
+		},
+		{
+			ID: "c2", AccountID: "demo-work", Provider: mail.ProviderDemo,
+			FromName: "戴德凤", FromEmail: "daidefeng@corp.example",
+			Subject: "主题党日活动通知", Snippet: "本周五开展主题党日", Date: now.Add(-time.Hour),
+			FolderRole: mail.RoleInbox,
+		},
+		{
+			ID: "c3", AccountID: "demo-work", Provider: mail.ProviderDemo,
+			FromName: "戴德凤", FromEmail: "daidefeng@corp.example",
+			Subject: "党员大会通知", Snippet: "请佩戴徽章准时参会", Date: now.Add(-2 * time.Hour),
+			FolderRole: mail.RoleInbox,
+		},
+		{
+			ID: "c4", AccountID: "demo-work", Provider: mail.ProviderDemo,
+			FromName: "戴德凤", FromEmail: "daidefeng@corp.example",
+			Subject: "意识形态问题收集", Snippet: "请每月按时反馈", Date: now.Add(-3 * time.Hour),
+			FolderRole: mail.RoleInbox,
+		},
+		{
+			ID: "c5", AccountID: "demo-work", Provider: mail.ProviderDemo,
+			FromName: "戴德凤", FromEmail: "daidefeng@corp.example",
+			Subject: "廉洁提醒及警示教育", Snippet: "请严格遵守纪律", Date: now.Add(-4 * time.Hour),
+			FolderRole: mail.RoleInbox,
+		},
+		{
+			ID: "other-1", AccountID: "demo-work", Provider: mail.ProviderDemo,
+			FromName: "其他同事", FromEmail: "other@corp.example",
+			Subject: "其他无关邮件", Snippet: "保持原状", Date: now.Add(-5 * time.Hour),
+			FolderRole: mail.RoleInbox,
+		},
+	}
+	m.messages.Set(msgs)
+	// 主列表先保留一条独立多选态，验证往来邮件弹窗删除不会误清主列表选择
+	m.selectedIDs.Set(map[string]bool{"other-1": true})
+	tt.Advance(100 * time.Millisecond)
+
+	// 1. 打开「查看往来邮件」弹窗并进入多选态
+	m.OpenContactHistory("戴德凤", "daidefeng@corp.example")
+	tt.Advance(150 * time.Millisecond)
+	if !m.contactDialogOpen.Peek() {
+		t.Fatal("往来邮件弹窗应已打开")
+	}
+	if _, ok := tt.Find("多选"); !ok {
+		t.Fatal("往来邮件弹窗顶栏应展示「多选」入口")
+	}
+
+	m.ToggleContactDialogMultiSelect()
+	tt.Advance(100 * time.Millisecond)
+	if !m.contactDialogMultiSelect.Peek() {
+		t.Fatal("点击多选后应进入往来邮件多选模式")
+	}
+	if _, ok := tt.Find("移至废纸篓"); !ok {
+		t.Fatal("往来邮件多选条应展示「移至废纸篓」按钮")
+	}
+	if _, ok := tt.Find("彻底删除"); !ok {
+		t.Fatal("往来邮件多选条应展示「彻底删除」按钮")
+	}
+
+	// 2. 全选与取消全选
+	visible := m.MessagesWithContact("daidefeng@corp.example")
+	m.ToggleContactDialogSelectAll(visible)
+	tt.Advance(80 * time.Millisecond)
+	if got := len(m.contactDialogSelectedIDs.Peek()); got != 5 {
+		t.Fatalf("全选应勾选 5 封往来邮件，实际=%d", got)
+	}
+	m.ToggleContactDialogSelectAll(visible)
+	tt.Advance(80 * time.Millisecond)
+	if got := len(m.contactDialogSelectedIDs.Peek()); got != 0 {
+		t.Fatalf("再次点击应取消全选，实际=%d", got)
+	}
+
+	// 3. 单选 + Shift 区间连选 c1..c2，并执行「移至废纸篓」
+	m.ToggleContactDialogMessage("c1")
+	m.SelectContactDialogRange(visible, "c2", true)
+	tt.Advance(80 * time.Millisecond)
+	if got := len(m.contactDialogSelectedIDs.Peek()); got != 2 {
+		t.Fatalf("区间连选 c1..c2 应勾选 2 封，实际=%d", got)
+	}
+	m.TrashSelectedContactDialogMessages(visible)
+	tt.Advance(120 * time.Millisecond)
+
+	remVisible := m.MessagesWithContact("daidefeng@corp.example")
+	if len(remVisible) != 3 {
+		t.Fatalf("移至废纸篓 2 封后，往来邮件列表应剩余 3 封，实际=%d", len(remVisible))
+	}
+	trashed := 0
+	for _, msg := range m.messages.Peek() {
+		if msg.ID == "c1" || msg.ID == "c2" {
+			if !msg.Deleted || msg.FolderRole != mail.RoleTrash {
+				t.Fatalf("邮件 %s 应已移至废纸篓，实际 Deleted=%v Role=%s", msg.ID, msg.Deleted, msg.FolderRole)
+			}
+			trashed++
+		}
+	}
+	if trashed != 2 {
+		t.Fatalf("应有 2 封邮件处于废纸篓中，实际=%d", trashed)
+	}
+	if !m.selectedIDs.Peek()["other-1"] {
+		t.Fatal("往来邮件弹窗删除操作不应误清主列表的独立选择态")
+	}
+
+	// 4. 勾选 c3、c4，进入彻底删除二次确认态，随后确认彻底删除
+	m.ToggleContactDialogMessage("c3")
+	m.ToggleContactDialogMessage("c4")
+	m.contactDialogConfirmPerm.Set(true)
+	tt.Advance(100 * time.Millisecond)
+	if _, ok := tt.Find("确认彻底删除"); !ok {
+		t.Fatal("点击彻底删除后应展示「确认彻底删除」二次确认按钮")
+	}
+	m.PermanentDeleteSelectedContactDialogMessages(remVisible)
+	tt.Advance(120 * time.Millisecond)
+
+	finalVisible := m.MessagesWithContact("daidefeng@corp.example")
+	if len(finalVisible) != 1 || finalVisible[0].ID != "c5" {
+		t.Fatalf("彻底删除 2 封后，往来邮件列表应仅剩 c5，实际=%+v", finalVisible)
+	}
+	for _, msg := range m.messages.Peek() {
+		if msg.ID == "c3" || msg.ID == "c4" {
+			t.Fatalf("彻底删除后邮件 %s 不应仍存在于消息列表中", msg.ID)
+		}
+	}
+
+	// 5. 切换 Smartisan 拟物风 + 深色主题并关闭弹窗，验证复位与零信号违规
+	m.SetUIStyle(store.UIStyleSmartisan)
+	m.darkMode.Set(true)
+	m.ToggleContactDialogMessage("c5")
+	tt.Advance(150 * time.Millisecond)
+	m.CloseContactHistoryDialog()
+	tt.Advance(120 * time.Millisecond)
+	if m.contactDialogOpen.Peek() || m.contactDialogMultiSelect.Peek() || len(m.contactDialogSelectedIDs.Peek()) != 0 {
+		t.Fatal("关闭往来邮件弹窗后应完整重置多选状态与已选集合")
+	}
+
+	assertZeroSignalViolations(t, tt)
+}

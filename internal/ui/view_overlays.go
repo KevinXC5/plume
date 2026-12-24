@@ -1468,14 +1468,40 @@ func renderContactHistoryDialog(m *MailModel) {
 			filtered := make([]mail.Message, 0, len(all))
 			for _, msg := range all {
 				if (ftsQ == q && ftsHits[msg.ID]) ||
-					strings.Contains(strings.ToLower(msg.Subject), q) ||
-					strings.Contains(strings.ToLower(msg.Snippet), q) ||
-					strings.Contains(strings.ToLower(msg.BodyText), q) {
+					mail.MessageMatchesSearchField(msg, q, mail.SearchFieldAll) {
 					filtered = append(filtered, msg)
 				}
 			}
 			return filtered
 		}, nil)
+
+		isMultiSel := myui.NewMemo(func() bool {
+			return m.contactDialogMultiSelect.Get() || len(m.contactDialogSelectedIDs.Get()) > 0
+		})
+		selectedCount := myui.NewMemo(func() int {
+			sel := m.contactDialogSelectedIDs.Get()
+			if len(sel) == 0 {
+				return 0
+			}
+			n := 0
+			for _, item := range history.Get() {
+				if sel[item.ID] {
+					n++
+				}
+			}
+			return n
+		})
+		allHistoryChecked := myui.NewMemo(func() bool {
+			list := history.Get()
+			if len(list) == 0 {
+				return false
+			}
+			return selectedCount.Get() == len(list)
+		})
+		hasSelection := myui.NewMemo(func() bool { return selectedCount.Get() > 0 })
+		showMultiSelectBtn := myui.NewMemo(func() bool {
+			return isMultiSel.Get() || len(history.Get()) > 0
+		})
 
 		// 顶部联系人信息栏
 		myui.Row().Style(
@@ -1516,14 +1542,71 @@ func renderContactHistoryDialog(m *MailModel) {
 			})
 
 			myui.Row().Style(s.Align(s.Center), s.Gap(10), s.NoShrink(true)).Children(func() {
+				myui.Show(showMultiSelectBtn, func() {
+					multiBtnRadius := float32(999)
+					if smartisan {
+						multiBtnRadius = 7.5
+					}
+					myui.Row().Label("多选往来邮件").Style(
+						secondaryBtnAttr(),
+						s.Height(30),
+						s.Padding(0, 11),
+						s.Radius(multiBtnRadius),
+						centerBoth,
+						s.Gap(6),
+						s.Background(func() s.Color {
+							if isMultiSel.Get() {
+								if smartisan {
+									return smAccentSoft
+								}
+								return colAccentSoft
+							}
+							if smartisan {
+								return smCardElevated
+							}
+							return colArcSecondaryBg
+						}),
+						s.BorderColor(func() s.Color {
+							if isMultiSel.Get() {
+								if smartisan {
+									return smBorderStrong
+								}
+								return colSelBorder
+							}
+							if smartisan {
+								return smBorder
+							}
+							return colBorder
+						}),
+					).Tooltip("多选管理往来邮件（可批量移至废纸篓或彻底删除）").OnClick(func() {
+						m.ToggleContactDialogMultiSelect()
+					}).Children(func() {
+						myui.Icon(icoListChecks).Style(s.Width(13), s.Height(13), s.TextColor(func() s.Color {
+							if isMultiSel.Get() {
+								if smartisan {
+									return smAccent
+								}
+								return colTextPrimary
+							}
+							return uiTextSecondaryCol()
+						}))
+						myui.Text(func() string {
+							if isMultiSel.Get() {
+								return "完成多选"
+							}
+							return "多选"
+						}).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(uiTextPrimaryCol()), s.NoShrink(true))
+					})
+				})
+
 				renderComposeButton(false, func() {
 					email := m.contactDialogEmail.Peek()
-					m.contactDialogOpen.Set(false)
+					m.CloseContactHistoryDialog()
 					m.OpenCompose(email, "", "")
 				})
 
 				renderDialogCloseBtn(func() {
-					m.contactDialogOpen.Set(false)
+					m.CloseContactHistoryDialog()
 				})
 			})
 		})
@@ -1586,6 +1669,185 @@ func renderContactHistoryDialog(m *MailModel) {
 			})
 		})
 
+		// 往来邮件多选批量操作条（点击「多选」或按 Cmd/Shift 多选时展开，支持移至废纸篓与二次确认彻底删除）
+		myui.Show(isMultiSel, func() {
+			var batchBarAttr s.Attr
+			pillRadius := float32(999)
+			if smartisan {
+				batchBarAttr = s.Of(
+					s.Radius(8.5),
+					s.Background(smAccentSoft),
+					s.BorderWidth(1),
+					s.BorderColor(smBorderStrong),
+					s.Shadow(
+						s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: smTagHi, Inset: true},
+						s.BoxShadow{X: 0, Y: 1, Blur: 2.5, Color: smCardShadow},
+					),
+				)
+				pillRadius = 6.5
+			} else {
+				batchBarAttr = s.Of(
+					s.Radius(9),
+					s.Background(colAccentSoft),
+					s.BorderWidth(1),
+					s.BorderColor(colSelBorder),
+				)
+			}
+			confirmingPerm := myui.NewMemo(func() bool {
+				return m.contactDialogConfirmPerm.Get() && selectedCount.Get() > 0
+			})
+			notConfirmingPerm := myui.NewMemo(func() bool { return !confirmingPerm.Get() })
+
+			myui.Row().Style(
+				s.Width(s.Fill),
+				s.Padding(2, 16, 6, 16),
+				searchWrapBg,
+			).Children(func() {
+				myui.Row().Style(
+					s.Width(s.Fill),
+					s.Height(36),
+					s.Padding(0, 12),
+					batchBarAttr,
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Gap(8),
+				).Children(func() {
+					myui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+						myui.Text(func() string {
+							n := selectedCount.Get()
+							if n == 0 {
+								return "请选择往来邮件"
+							}
+							return "已选 " + strconv.Itoa(n) + " 封"
+						}).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.FontFeatures("tnum"), s.TextColor(uiTextPrimaryCol()), s.NoShrink(true))
+
+						myui.Row().Label("全选往来邮件").Style(
+							secondaryBtnAttr(),
+							s.Height(24),
+							s.Padding(0, 10),
+							s.Radius(pillRadius),
+							centerBoth,
+						).OnClick(func() {
+							m.ToggleContactDialogSelectAll(history.Peek())
+						}).Children(func() {
+							selAllFg := colTextSecondary
+							if smartisan {
+								selAllFg = smText
+							}
+							myui.Text(func() string {
+								if allHistoryChecked.Get() {
+									return "取消全选"
+								}
+								return "全选"
+							}).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(selAllFg), s.NoShrink(true))
+						})
+					})
+
+					// 常规批量删除动作：移至废纸篓 / 彻底删除 / 取消
+					myui.Show(notConfirmingPerm, func() {
+						myui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
+							myui.Row().Label("移至废纸篓").Style(
+								secondaryBtnAttr(),
+								s.Height(25),
+								s.Padding(0, 10),
+								s.Radius(pillRadius),
+								centerBoth,
+								s.Gap(5),
+								s.Opacity(func() float32 {
+									if hasSelection.Get() {
+										return 1
+									}
+									return 0.45
+								}),
+							).OnClick(func() {
+								if selectedCount.Peek() == 0 {
+									return
+								}
+								m.TrashSelectedContactDialogMessages(history.Peek())
+							}).Children(func() {
+								myui.Icon(icoTrash).Style(s.Width(12), s.Height(12), s.TextColor(uiTextPrimaryCol()))
+								myui.Text("移至废纸篓").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(uiTextPrimaryCol()), s.NoShrink(true))
+							})
+
+							myui.Row().Label("彻底删除").Style(
+								s.Height(25),
+								s.Padding(0, 10),
+								s.Radius(pillRadius),
+								centerBoth,
+								s.Gap(5),
+								s.Background(colArcErrorBg),
+								s.BorderWidth(1),
+								s.BorderColor(colArcErrorBorder),
+								s.Opacity(func() float32 {
+									if hasSelection.Get() {
+										return 1
+									}
+									return 0.45
+								}),
+								s.Cursor(s.CursorPointer),
+								myui.Animate(trTactile),
+							).OnClick(func() {
+								if selectedCount.Peek() == 0 {
+									return
+								}
+								m.contactDialogConfirmPerm.Set(true)
+							}).Children(func() {
+								myui.Icon(icoTrash).Style(s.Width(12), s.Height(12), s.TextColor(colArcErrorIcon))
+								myui.Text("彻底删除").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(colArcErrorFg), s.NoShrink(true))
+							})
+
+							myui.Row().Label("取消多选").Style(
+								secondaryBtnAttr(),
+								s.Height(25),
+								s.Padding(0, 10),
+								s.Radius(pillRadius),
+								centerBoth,
+							).OnClick(func() {
+								m.ResetContactDialogSelection()
+							}).Children(func() {
+								myui.Text("取消").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(uiTextSecondaryCol()), s.NoShrink(true))
+							})
+						})
+					})
+
+					// 彻底删除二次确认态，防误删不可逆操作
+					myui.Show(confirmingPerm, func() {
+						myui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+							myui.Text(func() string {
+								return "确认彻底删除 " + strconv.Itoa(selectedCount.Get()) + " 封？不可恢复"
+							}).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(colArcErrorIcon), s.NoShrink(true))
+
+							myui.Row().Label("确认彻底删除").Style(
+								s.Height(25),
+								s.Padding(0, 11),
+								s.Radius(pillRadius),
+								centerBoth,
+								s.Background(colArcErrorIcon),
+								s.Cursor(s.CursorPointer),
+								myui.Animate(trTactile),
+							).OnClick(func() {
+								m.PermanentDeleteSelectedContactDialogMessages(history.Peek())
+							}).Children(func() {
+								myui.Text("确认彻底删除").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(colPrimaryBtnFg), s.NoShrink(true))
+							})
+
+							myui.Row().Label("返回").Style(
+								secondaryBtnAttr(),
+								s.Height(25),
+								s.Padding(0, 10),
+								s.Radius(pillRadius),
+								centerBoth,
+							).OnClick(func() {
+								m.contactDialogConfirmPerm.Set(false)
+							}).Children(func() {
+								myui.Text("返回").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(uiTextSecondaryCol()), s.NoShrink(true))
+							})
+						})
+					})
+				})
+			})
+		})
+
 		// 往来邮件列表
 		scrollBg := s.Background(s.Transparent)
 		if smartisan {
@@ -1613,16 +1875,33 @@ func renderContactHistoryDialog(m *MailModel) {
 
 				myui.For(history, func(e mail.Message) string { return e.ID }, func(msg mail.Message) {
 					item := msg
+					itemID := item.ID
 					_, fullTime, _ := mail.FormatMessageTimes(item.Date)
 					dirLabel, dirBg, dirFg := classifyContactHistoryRelation(item, extractEmailAddr(m.contactDialogEmail.Peek()))
+					isChecked := myui.NewMemo(func() bool {
+						return m.contactDialogSelectedIDs.Get()[itemID]
+					})
 					var rowCardSt s.Attr
 					if smartisan {
 						rowCardSt = s.Of(
 							s.Width(s.Fill),
 							s.Padding(11, 14),
-							s.Gap(4),
+							s.Gap(10),
+							s.Align(s.Center),
 							s.Cursor(s.CursorPointer),
 							smCardAttr(true, 10),
+							s.Background(func() s.Color {
+								if isChecked.Get() {
+									return smAccentSoft
+								}
+								return smCardElevated
+							}),
+							s.BorderColor(func() s.Color {
+								if isChecked.Get() {
+									return smBorderStrong
+								}
+								return smBorder
+							}),
 							s.Hover(s.Background(smCardHover)),
 							myui.Animate(trTactile),
 						)
@@ -1631,31 +1910,94 @@ func renderContactHistoryDialog(m *MailModel) {
 							s.Width(s.Fill),
 							s.Padding(11, 14),
 							s.Radius(10),
-							s.Gap(4),
+							s.Gap(10),
+							s.Align(s.Center),
 							s.Cursor(s.CursorPointer),
-							s.Background(colMetaCardBg),
+							s.Background(func() s.Color {
+								if isChecked.Get() {
+									return colAccentSoft
+								}
+								return colMetaCardBg
+							}),
 							s.BorderWidth(1),
-							s.BorderColor(colBorderSubtle),
+							s.BorderColor(func() s.Color {
+								if isChecked.Get() {
+									return colSelBorder
+								}
+								return colBorderSubtle
+							}),
 							s.Hover(s.Background(colRowHover), s.BorderColor(colBorder)),
 							myui.Animate(trTactile),
 						)
 					}
-					myui.Column().Style(rowCardSt).OnClick(func() {
-						m.JumpToContactMessage(item)
+					myui.Row().Style(rowCardSt).OnPointer(func(ev myui.PointerEvent) {
+						if ev.Kind != myui.PointerPress || ev.Button != 0 {
+							return
+						}
+						switch {
+						case ev.Mods&myui.Shift != 0:
+							m.SelectContactDialogRange(history.Peek(), itemID, ev.Mods&myui.Cmd != 0 || m.contactDialogMultiSelect.Peek())
+						case ev.Mods&myui.Cmd != 0 || m.contactDialogMultiSelect.Peek() || len(m.contactDialogSelectedIDs.Peek()) > 0:
+							m.ToggleContactDialogMessage(itemID)
+						default:
+							m.JumpToContactMessage(item)
+						}
 					}).Children(func() {
-						myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
-							myui.Row().Style(s.Align(s.Center), s.Gap(8), s.MinWidth(0), s.Grow(1)).Children(func() {
-								myui.Row().Style(
-									s.Height(19), s.Padding(0, 7), centerBoth, s.NoShrink(true),
-									smMiniTagAttr(smartisan, dirFg, dirBg, 5),
-								).Children(func() {
-									myui.Text(dirLabel).Style(s.FontSize(10.5), s.FontWeight(s.Medium), s.TextColor(dirFg))
+						// 多选复选框（多选态下展示，支持圆角打勾视觉反馈）
+						myui.Show(isMultiSel, func() {
+							myui.Row().Style(
+								s.Width(18), s.Height(18), s.Radius(5), centerBoth, s.NoShrink(true),
+								s.Background(func() s.Color {
+									if isChecked.Get() {
+										if smartisan {
+											return smAccent
+										}
+										return colArcControlOn
+									}
+									if smartisan {
+										return smCardElevated
+									}
+									return colCardBg
+								}),
+								s.BorderWidth(1.5),
+								s.BorderColor(func() s.Color {
+									if isChecked.Get() {
+										if smartisan {
+											return smAccent
+										}
+										return colArcControlOn
+									}
+									if smartisan {
+										return smInputBorder
+									}
+									return colBorderStrong
+								}),
+							).Children(func() {
+								myui.Show(isChecked, func() {
+									checkFg := colArcControlGlyph
+									if smartisan {
+										checkFg = colPrimaryBtnFg
+									}
+									myui.Icon(icoCheck).Style(s.Width(11), s.Height(11), s.TextColor(checkFg))
 								})
-								myui.Text(item.Subject).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(uiTextPrimaryCol()), s.SingleLine(true))
 							})
-							myui.Text(fullTime).Style(s.FontSize(11.5), s.TextColor(uiTextMutedCol()), s.NoShrink(true))
 						})
-						myui.Text(item.Snippet).Style(s.Width(s.Fill), s.FontSize(12), s.TextColor(uiTextSecondaryCol()), s.SingleLine(true))
+
+						myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
+							myui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+								myui.Row().Style(s.Align(s.Center), s.Gap(8), s.MinWidth(0), s.Grow(1)).Children(func() {
+									myui.Row().Style(
+										s.Height(19), s.Padding(0, 7), centerBoth, s.NoShrink(true),
+										smMiniTagAttr(smartisan, dirFg, dirBg, 5),
+									).Children(func() {
+										myui.Text(dirLabel).Style(s.FontSize(10.5), s.FontWeight(s.Medium), s.TextColor(dirFg))
+									})
+									myui.Text(item.Subject).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(uiTextPrimaryCol()), s.SingleLine(true))
+								})
+								myui.Text(fullTime).Style(s.FontSize(11.5), s.TextColor(uiTextMutedCol()), s.NoShrink(true))
+							})
+							myui.Text(item.Snippet).Style(s.Width(s.Fill), s.FontSize(12), s.TextColor(uiTextSecondaryCol()), s.SingleLine(true))
+						})
 					})
 				})
 			})

@@ -446,10 +446,14 @@ type MailModel struct {
 	onMenuSync                  func()
 
 	// 联系人往来邮件弹窗与独立通讯录管理
-	contactDialogOpen      *myui.Signal[bool]
-	contactDialogName      *myui.Signal[string]
-	contactDialogEmail     *myui.Signal[string]
-	contactDialogSearch    *myui.Signal[string]
+	contactDialogOpen        *myui.Signal[bool]
+	contactDialogName        *myui.Signal[string]
+	contactDialogEmail       *myui.Signal[string]
+	contactDialogSearch      *myui.Signal[string]
+	contactDialogMultiSelect *myui.Signal[bool]
+	contactDialogSelectedIDs *myui.Signal[map[string]bool]
+	contactDialogAnchorID    *myui.Signal[string]
+	contactDialogConfirmPerm *myui.Signal[bool]
 	contactSearchQuery     *myui.Signal[string]
 	contactSearchHits      *myui.Signal[map[string]bool]
 	contacts               *contactsState
@@ -1015,10 +1019,14 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		palette:                command.NewState(),
 		toastSig:               myui.NewSignal(toastEvent{}),
 		newMailPopup:           myui.NewSignal[*NewMailPopupItem](nil),
-		contactDialogOpen:      myui.NewSignal(false),
-		contactDialogName:      myui.NewSignal(""),
-		contactDialogEmail:     myui.NewSignal(""),
-		contactDialogSearch:    myui.NewSignal(""),
+		contactDialogOpen:        myui.NewSignal(false),
+		contactDialogName:        myui.NewSignal(""),
+		contactDialogEmail:       myui.NewSignal(""),
+		contactDialogSearch:      myui.NewSignal(""),
+		contactDialogMultiSelect: myui.NewSignal(false),
+		contactDialogSelectedIDs: myui.NewSignalFunc(map[string]bool{}, nil),
+		contactDialogAnchorID:    myui.NewSignal(""),
+		contactDialogConfirmPerm: myui.NewSignal(false),
 		contactSearchQuery:     myui.NewSignal(""),
 		contactSearchHits:      myui.NewSignalFunc(map[string]bool{}, nil),
 	}
@@ -6888,10 +6896,180 @@ func (m *MailModel) OpenContactHistory(name, rawAddr string) {
 	if displayName == "" {
 		displayName = email
 	}
+	m.ResetContactDialogSelection()
 	m.contactDialogName.Set(displayName)
 	m.contactDialogEmail.Set(email)
 	m.contactDialogSearch.Set("")
 	m.contactDialogOpen.Set(true)
+}
+
+// CloseContactHistoryDialog 关闭「往来邮件」弹窗并重置多选及二次确认状态。
+func (m *MailModel) CloseContactHistoryDialog() {
+	m.ResetContactDialogSelection()
+	m.contactDialogOpen.Set(false)
+}
+
+// ResetContactDialogSelection 退出「往来邮件」弹窗的多选模式并清空已勾选集合与彻底删除确认态。
+func (m *MailModel) ResetContactDialogSelection() {
+	if m.contactDialogMultiSelect.Peek() {
+		m.contactDialogMultiSelect.Set(false)
+	}
+	if len(m.contactDialogSelectedIDs.Peek()) > 0 {
+		m.contactDialogSelectedIDs.Set(map[string]bool{})
+	}
+	if m.contactDialogAnchorID.Peek() != "" {
+		m.contactDialogAnchorID.Set("")
+	}
+	if m.contactDialogConfirmPerm.Peek() {
+		m.contactDialogConfirmPerm.Set(false)
+	}
+}
+
+// ToggleContactDialogMultiSelect 切换「往来邮件」弹窗的多选状态。
+func (m *MailModel) ToggleContactDialogMultiSelect() {
+	if m.contactDialogMultiSelect.Peek() || len(m.contactDialogSelectedIDs.Peek()) > 0 {
+		m.ResetContactDialogSelection()
+		return
+	}
+	m.contactDialogConfirmPerm.Set(false)
+	m.contactDialogMultiSelect.Set(true)
+}
+
+// ToggleContactDialogMessage 在「往来邮件」弹窗中切换单封邮件的勾选状态。
+func (m *MailModel) ToggleContactDialogMessage(id string) {
+	if id == "" {
+		return
+	}
+	if !m.contactDialogMultiSelect.Peek() {
+		m.contactDialogMultiSelect.Set(true)
+	}
+	cur := m.contactDialogSelectedIDs.Peek()
+	next := make(map[string]bool, len(cur)+1)
+	for k, v := range cur {
+		if v {
+			next[k] = true
+		}
+	}
+	if next[id] {
+		delete(next, id)
+	} else {
+		next[id] = true
+	}
+	m.contactDialogAnchorID.Set(id)
+	m.contactDialogConfirmPerm.Set(false)
+	m.contactDialogSelectedIDs.Set(next)
+}
+
+// SelectContactDialogRange 在「往来邮件」弹窗中按 Shift 区间连选从锚点到 targetID 的邮件。
+func (m *MailModel) SelectContactDialogRange(visible []mail.Message, targetID string, additive bool) {
+	if targetID == "" || len(visible) == 0 {
+		return
+	}
+	targetIdx := -1
+	anchorID := m.contactDialogAnchorID.Peek()
+	anchorIdx := -1
+	for i, item := range visible {
+		if item.ID == targetID {
+			targetIdx = i
+		}
+		if anchorID != "" && item.ID == anchorID {
+			anchorIdx = i
+		}
+	}
+	if targetIdx < 0 {
+		return
+	}
+	if anchorIdx < 0 {
+		m.ToggleContactDialogMessage(targetID)
+		return
+	}
+	if !m.contactDialogMultiSelect.Peek() {
+		m.contactDialogMultiSelect.Set(true)
+	}
+	lo, hi := anchorIdx, targetIdx
+	if lo > hi {
+		lo, hi = hi, lo
+	}
+	next := make(map[string]bool, hi-lo+1)
+	if additive {
+		for k, v := range m.contactDialogSelectedIDs.Peek() {
+			if v {
+				next[k] = true
+			}
+		}
+	}
+	for i := lo; i <= hi; i++ {
+		next[visible[i].ID] = true
+	}
+	m.contactDialogConfirmPerm.Set(false)
+	m.contactDialogSelectedIDs.Set(next)
+}
+
+// ToggleContactDialogSelectAll 在「往来邮件」弹窗中全选或取消全选当前可见列表。
+func (m *MailModel) ToggleContactDialogSelectAll(visible []mail.Message) {
+	if len(visible) == 0 {
+		return
+	}
+	if !m.contactDialogMultiSelect.Peek() {
+		m.contactDialogMultiSelect.Set(true)
+	}
+	sel := m.contactDialogSelectedIDs.Peek()
+	allSelected := true
+	for _, item := range visible {
+		if !sel[item.ID] {
+			allSelected = false
+			break
+		}
+	}
+	m.contactDialogConfirmPerm.Set(false)
+	if allSelected {
+		m.contactDialogSelectedIDs.Set(map[string]bool{})
+		return
+	}
+	next := make(map[string]bool, len(visible))
+	for _, item := range visible {
+		next[item.ID] = true
+	}
+	m.contactDialogSelectedIDs.Set(next)
+}
+
+// ContactDialogSelectedMessages 按当前展示顺序返回「往来邮件」弹窗中已勾选的可见邮件。
+func (m *MailModel) ContactDialogSelectedMessages(visible []mail.Message) []mail.Message {
+	sel := m.contactDialogSelectedIDs.Peek()
+	if len(sel) == 0 || len(visible) == 0 {
+		return nil
+	}
+	out := make([]mail.Message, 0, len(sel))
+	for _, item := range visible {
+		if sel[item.ID] {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// TrashSelectedContactDialogMessages 将「往来邮件」弹窗中勾选的邮件批量移至废纸篓。
+func (m *MailModel) TrashSelectedContactDialogMessages(visible []mail.Message) {
+	targets := m.ContactDialogSelectedMessages(visible)
+	if len(targets) == 0 {
+		return
+	}
+	m.contactDialogConfirmPerm.Set(false)
+	m.contactDialogSelectedIDs.Set(map[string]bool{})
+	m.contactDialogAnchorID.Set("")
+	m.deleteMessageListInternal(targets, false)
+}
+
+// PermanentDeleteSelectedContactDialogMessages 将「往来邮件」弹窗中勾选的邮件批量彻底永久删除。
+func (m *MailModel) PermanentDeleteSelectedContactDialogMessages(visible []mail.Message) {
+	targets := m.ContactDialogSelectedMessages(visible)
+	if len(targets) == 0 {
+		return
+	}
+	m.contactDialogConfirmPerm.Set(false)
+	m.contactDialogSelectedIDs.Set(map[string]bool{})
+	m.contactDialogAnchorID.Set("")
+	m.permanentDeleteMessageListInternal(targets, false)
 }
 
 // ResolveContactDisplay 响应式解析联系人的最佳显示名称（手动通讯录姓名最高优先，其次历史往来中文名）与纯邮箱地址。
@@ -7050,7 +7228,7 @@ func (m *MailModel) resetOverlaysAndFiltersForJump() {
 	m.CloseSettings()
 	m.CloseManageAccounts()
 	m.CloseContactsDialog()
-	m.contactDialogOpen.Set(false)
+	m.CloseContactHistoryDialog()
 	m.sortMenuOpen.Set(false)
 	m.filterMenuOpen.Set(false)
 	if m.palette != nil {
@@ -8817,6 +8995,23 @@ func (m *MailModel) DeleteMessages(primary mail.Message) {
 		}
 		return
 	}
+	m.deleteMessageListInternal(targets, true)
+}
+
+// deleteMessageListInternal 将指定邮件集合移至废纸篓（支持可选清理主列表多选态，供主列表与往来邮件弹窗共用）。
+func (m *MailModel) deleteMessageListInternal(targets []mail.Message, clearMainMultiSel bool) {
+	if len(targets) == 0 {
+		return
+	}
+	if len(targets) == 1 {
+		if targets[0].ID != "" {
+			m.DeleteMessage(targets[0].ID)
+			if clearMainMultiSel {
+				m.ClearMultiSelection()
+			}
+		}
+		return
+	}
 	snap := m.captureSelectionSnapshot()
 	idSet := make(map[string]bool, len(targets))
 	for _, t := range targets {
@@ -8848,7 +9043,9 @@ func (m *MailModel) DeleteMessages(primary mail.Message) {
 	}
 	m.messages.Set(next)
 	m.applyFolderCountDeltas(&delta)
-	m.ClearMultiSelection()
+	if clearMainMultiSel {
+		m.ClearMultiSelection()
+	}
 	m.selectNextAfterRemoval(snap, idSet)
 	if m.engine != nil {
 		cpTargets := append([]mail.Message(nil), targets...)
@@ -9024,7 +9221,11 @@ func (m *MailModel) RestoreMessages(primary mail.Message) {
 
 // PermanentDeleteMessages 彻底永久删除单封或当前多选的全部邮件（立即从本地移除并同步云端 EXPUNGE）。
 func (m *MailModel) PermanentDeleteMessages(primary mail.Message) {
-	targets := m.TargetMessagesFor(primary)
+	m.permanentDeleteMessageListInternal(m.TargetMessagesFor(primary), true)
+}
+
+// permanentDeleteMessageListInternal 彻底永久删除指定邮件集合（支持可选清理主列表多选态，供主列表与往来邮件弹窗共用）。
+func (m *MailModel) permanentDeleteMessageListInternal(targets []mail.Message, clearMainMultiSel bool) {
 	if len(targets) == 0 {
 		return
 	}
@@ -9046,7 +9247,9 @@ func (m *MailModel) PermanentDeleteMessages(primary mail.Message) {
 	}
 	m.messages.Set(kept)
 	m.applyFolderCountDeltas(&delta)
-	m.ClearMultiSelection()
+	if clearMainMultiSel {
+		m.ClearMultiSelection()
+	}
 	m.selectNextAfterRemoval(snap, idSet)
 	if m.engine != nil {
 		cpTargets := append([]mail.Message(nil), targets...)
