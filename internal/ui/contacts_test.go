@@ -458,3 +458,176 @@ func TestContactHistoryDialogMultiSelectTrashAndPermanentDeleteZeroViolations(t 
 
 	assertZeroSignalViolations(t, tt)
 }
+
+func TestComposeContactPickerAndCollapsibleCc(t *testing.T) {
+	m := NewMailModel(nil, true)
+	tt := myui.NewTester(BuildAppView(m), 1440, 900)
+	tt.SetScale(2)
+	tt.Advance(250 * time.Millisecond)
+	assertZeroSignalViolations(t, tt)
+
+	// 1. 新建写信时，抄送栏默认隐藏
+	m.OpenCompose("", "测试联系人点选", "")
+	tt.Advance(200 * time.Millisecond)
+	assertZeroSignalViolations(t, tt)
+	if m.composeCcExpanded.Peek() {
+		t.Fatalf("新建空白写信时抄送栏应默认隐藏")
+	}
+
+	// 2. 点击收件人栏右侧「抄送」展开，抄送为空再点可收起
+	if err := tt.Click("抄送"); err != nil {
+		t.Fatalf("点击「抄送」展开按钮失败: %v", err)
+	}
+	tt.Advance(150 * time.Millisecond)
+	if !m.composeCcExpanded.Peek() {
+		t.Fatalf("点击「抄送」按钮后应展开抄送栏")
+	}
+	if err := tt.Click("抄送"); err != nil {
+		t.Fatalf("再次点击「抄送」收起按钮失败: %v", err)
+	}
+	tt.Advance(150 * time.Millisecond)
+	if m.composeCcExpanded.Peek() {
+		t.Fatalf("抄送为空时再次点击「抄送」按钮应重新收起")
+	}
+
+	// 3. 从收件人「+」打开联系人多选弹窗，搜索、多选并确认去重加入
+	m.composeTo.Set("zhiyuan.lin@company.example")
+	m.OpenComposeContactPicker("to")
+	tt.Advance(200 * time.Millisecond)
+	assertZeroSignalViolations(t, tt)
+	if !m.composeContactPickerOpen.Peek() || m.composeContactPickerTarget.Peek() != "to" {
+		t.Fatalf("应打开收件人联系人多选弹窗")
+	}
+	existing := m.ComposeContactPickerExistingSet()
+	if !existing["zhiyuan.lin@company.example"] {
+		t.Fatalf("已有收件人应在选择器中标记为已存在: %+v", existing)
+	}
+	allCands := m.ComposeContactPickerCandidates()
+	if len(allCands) < 3 {
+		t.Fatalf("Demo 模式下可选联系人数量不足: %d", len(allCands))
+	}
+	// 搜索过滤验证
+	m.composeContactPickerQuery.Set("林致远")
+	tt.Advance(100 * time.Millisecond)
+	if got := m.ComposeContactPickerCandidates(); len(got) != 1 || got[0].Email != "zhiyuan.lin@company.example" {
+		t.Fatalf("弹窗搜索「林致远」过滤结果异常: %+v", got)
+	}
+	m.composeContactPickerQuery.Set("")
+	tt.Advance(100 * time.Millisecond)
+
+	// 勾选两位新联系人 + 故意勾选一位已有联系人验证自动去重
+	var picked []string
+	for _, c := range allCands {
+		if c.Email == "zhiyuan.lin@company.example" {
+			continue
+		}
+		m.ToggleComposeContactPickerEmail(c.Email)
+		picked = append(picked, c.Email)
+		if len(picked) == 2 {
+			break
+		}
+	}
+	m.ToggleComposeContactPickerEmail("zhiyuan.lin@company.example")
+	tt.Advance(120 * time.Millisecond)
+	assertZeroSignalViolations(t, tt)
+
+	if err := tt.Click("确认添加 (3)"); err != nil {
+		t.Fatalf("点击「确认添加 (3)」失败: %v", err)
+	}
+	tt.Advance(180 * time.Millisecond)
+	if m.composeContactPickerOpen.Peek() {
+		t.Fatalf("确认添加后应关闭联系人选择弹窗")
+	}
+	gotTo := splitRecipients(m.composeTo.Peek())
+	if len(gotTo) != 3 {
+		t.Fatalf("合并去重后应有 3 位收件人，实际=%v", gotTo)
+	}
+
+	// 4. 从抄送「+」打开弹窗选择抄送人，应自动展开抄送栏并写入抄送
+	m.OpenComposeContactPicker("cc")
+	tt.Advance(150 * time.Millisecond)
+	if !m.composeCcExpanded.Peek() {
+		t.Fatalf("打开抄送联系人选择弹窗应自动展开抄送栏")
+	}
+	m.ToggleComposeContactPickerEmail(picked[0])
+	m.ConfirmComposeContactPicker()
+	tt.Advance(150 * time.Millisecond)
+	if m.composeCc.Peek() != picked[0] {
+		t.Fatalf("抄送栏应写入选中联系人 %q，实际=%q", picked[0], m.composeCc.Peek())
+	}
+	// 抄送非空时点击收起应保持展开
+	m.ToggleComposeCcExpanded()
+	if !m.composeCcExpanded.Peek() {
+		t.Fatalf("抄送栏已有内容时不应被隐藏")
+	}
+
+	// 5. 切 Smartisan + 深色主题校验选择器与写信栏零信号违规
+	m.SetUIStyle(store.UIStyleSmartisan)
+	m.SetThemeMode("dark")
+	m.OpenComposeContactPicker("cc")
+	tt.Advance(200 * time.Millisecond)
+	assertZeroSignalViolations(t, tt)
+	m.CloseComposeContactPicker()
+	m.composeOpen.Set(false)
+	tt.Advance(150 * time.Millisecond)
+	assertZeroSignalViolations(t, tt)
+}
+
+func TestHideDockIconSettingPersistenceAndZeroViolations(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.New(dir)
+	if err != nil {
+		t.Fatalf("初始化临时 Store 失败: %v", err)
+	}
+	eng, err := mail.NewEngine(st)
+	if err != nil {
+		t.Fatalf("初始化临时 Engine 失败: %v", err)
+	}
+	defer eng.Close()
+
+	m := NewMailModel(eng, false)
+	var callbackLog []bool
+	m.onHideDockIconChanged = func(v bool) {
+		callbackLog = append(callbackLog, v)
+	}
+
+	tt := myui.NewTester(BuildAppView(m), 1440, 900)
+	tt.SetScale(2)
+	tt.Advance(250 * time.Millisecond)
+	assertZeroSignalViolations(t, tt)
+
+	if m.hideDockIcon.Peek() {
+		t.Fatalf("默认不应隐藏程序坞图标")
+	}
+	m.OpenSettingsTab("general")
+	tt.Advance(200 * time.Millisecond)
+	assertZeroSignalViolations(t, tt)
+
+	m.SetHideDockIcon(true)
+	tt.Advance(120 * time.Millisecond)
+	assertZeroSignalViolations(t, tt)
+	if !m.hideDockIcon.Peek() {
+		t.Fatalf("开启隐藏程序坞图标后信号应为 true")
+	}
+	if len(callbackLog) != 1 || !callbackLog[0] {
+		t.Fatalf("切换开关应触发一次回调(true)，实际=%v", callbackLog)
+	}
+	if !st.LoadPrefs().HideDockIcon {
+		t.Fatalf("HideDockIcon 应已持久化到 prefs")
+	}
+
+	// 模拟重启恢复偏好
+	m2 := NewMailModel(eng, false)
+	if !m2.hideDockIcon.Peek() {
+		t.Fatalf("重启后应从持久化 prefs 恢复 HideDockIcon=true")
+	}
+
+	m.SetHideDockIcon(false)
+	tt.Advance(120 * time.Millisecond)
+	if m.hideDockIcon.Peek() || st.LoadPrefs().HideDockIcon {
+		t.Fatalf("关闭隐藏程序坞图标后应复位并持久化为 false")
+	}
+	if len(callbackLog) != 2 || callbackLog[1] {
+		t.Fatalf("关闭开关应触发回调(false)，实际=%v", callbackLog)
+	}
+}

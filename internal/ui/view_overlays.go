@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"fmt"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -113,6 +115,7 @@ func renderCheckPopoverItem(label string, checked func() bool, onClick func()) {
 
 func renderOverlays(m *MailModel) {
 	renderComposeDialog(m)
+	renderComposeContactPickerDialog(m)
 	renderContactsDialog(m)
 	renderContactHistoryDialog(m)
 	renderManageAccountsDialog(m)
@@ -357,12 +360,13 @@ func renderComposeDialog(m *MailModel) {
 				renderDialogCloseBtn(func() {
 					m.confirmSendPending.Set(false)
 					m.composeFromMenuOpen.Set(false)
+					m.CloseComposeContactPicker()
 					m.composeOpen.Set(false)
 				})
 			})
 		})
 
-		// 2. 紧凑四行邮件头（收件人 / 抄送 / 主题 / 发件人 + 签名，零冗余空隙）
+		// 2. 紧凑邮件头（收件人 / 可折叠抄送 / 主题 / 发件人 + 签名，零冗余空隙）
 		myui.Column().Style(
 			s.Width(s.Fill),
 			s.Padding(2, 20, 0, 20),
@@ -370,9 +374,13 @@ func renderComposeDialog(m *MailModel) {
 			s.BorderWidth(0, 0, 1, 0),
 			s.BorderColor(uiBorderSubtleCol()),
 		).Children(func() {
-			renderComposeRecipientRow(m, "收件人：", "输入姓名、邮箱或 @联系人", m.composeTo)
-			myui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(uiBorderSubtleCol()))
-			renderComposeRecipientRow(m, "抄送：", "输入抄送人邮箱", m.composeCc)
+			renderComposeRecipientRow(m, "to", "收件人：", "输入姓名、邮箱或 @联系人", m.composeTo)
+			myui.Show(m.composeCcExpanded, func() {
+				myui.Column().Style(s.Width(s.Fill)).Children(func() {
+					myui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(uiBorderSubtleCol()))
+					renderComposeRecipientRow(m, "cc", "抄送：", "输入抄送人邮箱", m.composeCc)
+				})
+			})
 			myui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(uiBorderSubtleCol()))
 			renderComposeFieldRow("主题：", "输入邮件主题", m.composeSubject)
 			myui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(uiBorderSubtleCol()))
@@ -1364,8 +1372,8 @@ func renderComposeFieldRow(label, placeholder string, sig *myui.Signal[string]) 
 	})
 }
 
-// renderComposeRecipientRow 带实时高频联系人自动补全的收件人 / 抄送输入行。
-func renderComposeRecipientRow(m *MailModel, label, placeholder string, sig *myui.Signal[string]) {
+// renderComposeRecipientRow 带实时高频联系人自动补全与联系人多选入口的收件人 / 抄送输入行。
+func renderComposeRecipientRow(m *MailModel, target, label, placeholder string, sig *myui.Signal[string]) {
 	smartisan := isSmartisanUI()
 	suggestions := myui.NewMemoFunc(func() []ContactEntry {
 		return m.SuggestRecipientContacts(sig.Get())
@@ -1373,9 +1381,105 @@ func renderComposeRecipientRow(m *MailModel, label, placeholder string, sig *myu
 	hasSug := myui.NewMemo(func() bool {
 		return len(suggestions.Get()) > 0
 	})
+	pickTip := "从已保存联系人选择收件人"
+	if target == "cc" {
+		pickTip = "从已保存联系人选择抄送人"
+	}
+
+	var ccBtnSt s.Attr
+	var addBtnSt s.Attr
+	if smartisan {
+		smBtn := smButtonAttr(true, 6.5, true)
+		smPressed := smPressedAttr(true, 6.5, smAccent, true)
+		ccBtnSt = s.Of(
+			s.Height(22), s.Padding(0, 8), s.Align(s.Center), s.NoShrink(true),
+			s.Cursor(s.CursorPointer),
+			s.Dynamic(func() s.Attr {
+				if m.composeCcExpanded.Get() {
+					return smPressed
+				}
+				return smBtn
+			}),
+		)
+		addBtnSt = s.Of(
+			s.Width(22), s.Height(22), centerBoth, s.NoShrink(true),
+			s.Cursor(s.CursorPointer),
+			smBtn,
+		)
+	} else {
+		ccBtnSt = s.Of(
+			s.Height(22), s.Padding(0, 8), s.Radius(6), s.Align(s.Center), s.NoShrink(true),
+			s.Cursor(s.CursorPointer),
+			s.Background(func() s.Color {
+				if m.composeCcExpanded.Get() {
+					return colAccentSoft
+				}
+				return colSubtleBg
+			}),
+			s.BorderWidth(1),
+			s.BorderColor(func() s.Color {
+				if m.composeCcExpanded.Get() {
+					return colAccentBlue
+				}
+				return colBorder
+			}),
+			s.Hover(s.Background(colAccentSoft), s.BorderColor(colAccentBlue)),
+			s.Pressed(s.Scale(0.95)),
+			myui.Animate(trTactile),
+		)
+		addBtnSt = s.Of(
+			s.Width(22), s.Height(22), s.Radius(6), centerBoth, s.NoShrink(true),
+			s.Cursor(s.CursorPointer),
+			s.Background(colSubtleBg),
+			s.BorderWidth(1),
+			s.BorderColor(colBorder),
+			s.Hover(s.Background(colAccentSoft), s.BorderColor(colAccentBlue)),
+			s.Pressed(s.Scale(0.93)),
+			myui.Animate(trTactile),
+		)
+	}
 
 	myui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-		renderComposeFieldRow(label, placeholder, sig)
+		myui.Row().Style(s.Width(s.Fill), s.Height(33), s.Align(s.Center), s.Gap(10)).Children(func() {
+			myui.Text(label).Style(s.Width(52), s.NoShrink(true), s.FontSize(12.5), s.TextColor(uiTextMutedCol()))
+			myui.TextInputBase(sig).
+				Placeholder(placeholder).
+				Style(
+					s.Grow(1),
+					s.MinWidth(0),
+					s.FontSize(13),
+					s.TextColor(uiTextPrimaryCol()),
+					s.Background(s.Transparent),
+				)
+			myui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
+				if target == "to" {
+					myui.Row().Style(ccBtnSt).Tooltip(func() string {
+						if m.composeCcExpanded.Get() {
+							return "收起抄送栏（抄送为空时可收起）"
+						}
+						return "展开抄送栏"
+					}).OnClick(func() {
+						m.ToggleComposeCcExpanded()
+					}).Children(func() {
+						myui.Text("抄送").Style(
+							s.FontSize(11.5),
+							s.FontWeight(s.Medium),
+							s.TextColor(func() s.Color {
+								if m.composeCcExpanded.Get() {
+									return uiAccentCol()
+								}
+								return uiTextSecondaryCol()
+							}),
+						)
+					})
+				}
+				myui.Row().Style(addBtnSt).Tooltip(pickTip).OnClick(func() {
+					m.OpenComposeContactPicker(target)
+				}).Children(func() {
+					myui.Icon(icoPlus).Style(s.Width(12), s.Height(12), s.TextColor(uiTextSecondaryCol()))
+				})
+			})
+		})
 		myui.Show(hasSug, func() {
 			myui.Row().Style(
 				s.Width(s.Fill),
@@ -1438,6 +1542,328 @@ func renderComposeRecipientRow(m *MailModel, label, placeholder string, sig *myu
 							})
 						}
 						myui.Text(entry.Email).Style(s.FontSize(11.5), s.TextColor(uiTextMutedCol()))
+					})
+				})
+			})
+		})
+	})
+}
+
+// renderComposeContactPickerDialog 渲染写信收件人/抄送栏的「选择联系人」多选弹窗（支持搜索、星标优先、多选去重加入）。
+func renderComposeContactPickerDialog(m *MailModel) {
+	myui.DialogBase(m.composeContactPickerOpen, func(backdrop, panel myui.Element) {
+		smartisan := isSmartisanUI()
+		backdrop.Style(
+			s.Padding(48, 36),
+			s.Background(s.RGBA(0, 0, 0, 0.36)),
+			centerBoth,
+		)
+		if smartisan {
+			panel.Style(
+				s.Width(500),
+				s.Height(520),
+				s.MaxWidth(560),
+				s.MaxHeight(600),
+				s.Padding(0),
+				smModalPanelAttr(true, 14),
+				s.Overflow(s.Clip),
+				s.Enter(s.Opacity(0), s.Scale(0.97), s.Y(8)),
+				s.Exit(s.Opacity(0), s.Scale(0.98), s.Y(4)),
+				myui.Animate(trDialog),
+			)
+		} else {
+			panel.Style(
+				s.Width(500),
+				s.Height(520),
+				s.MaxWidth(560),
+				s.MaxHeight(600),
+				s.Padding(0),
+				s.Radius(14),
+				s.Background(colCardBg),
+				s.BorderWidth(1),
+				s.BorderColor(colBorder),
+				s.Shadow(s.BoxShadow{X: 0, Y: 18, Blur: 48, Color: colModalShadow}),
+				s.Overflow(s.Clip),
+				s.Enter(s.Opacity(0), s.Scale(0.97), s.Y(8)),
+				s.Exit(s.Opacity(0), s.Scale(0.98), s.Y(4)),
+				myui.Animate(trDialog),
+			)
+		}
+
+		candidates := myui.NewMemoFunc(m.ComposeContactPickerCandidates, nil)
+		existingSet := myui.NewMemoFunc(m.ComposeContactPickerExistingSet, nil)
+		hasCandidates := myui.NewMemo(func() bool { return len(candidates.Get()) > 0 })
+		hasQuery := myui.NewMemo(func() bool { return strings.TrimSpace(m.composeContactPickerQuery.Get()) != "" })
+		selectedCount := myui.NewMemo(func() int { return len(m.composeContactPickerSelected.Get()) })
+
+		myui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			// 1. 顶部标题栏
+			myui.Row().Style(
+				s.Width(s.Fill),
+				s.Height(46),
+				s.Padding(0, 16),
+				smChromeTopAttr(smartisan),
+				s.Align(s.Center),
+				s.Justify(s.SpaceBetween),
+				s.Gap(10),
+			).Children(func() {
+				myui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+					myui.Icon(icoContacts).Style(s.Width(15), s.Height(15), s.TextColor(uiAccentCol()))
+					myui.Text(func() string {
+						if m.composeContactPickerTarget.Get() == "cc" {
+							return "选择抄送人"
+						}
+						return "选择收件人"
+					}).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(uiTextPrimaryCol()))
+				})
+				renderDialogCloseBtn(func() {
+					m.CloseComposeContactPicker()
+				})
+			})
+
+			// 2. 搜索框区域
+			var searchWrapSt s.Attr
+			if smartisan {
+				searchWrapSt = s.Of(s.Width(s.Fill), s.Height(34), s.Padding(0, 10), s.Align(s.Center), s.Gap(8), smWellAttr(true, 9))
+			} else {
+				searchWrapSt = s.Of(
+					s.Width(s.Fill), s.Height(34), s.Padding(0, 10), s.Radius(9),
+					s.Align(s.Center), s.Gap(8),
+					s.Background(colSubtleBg), s.BorderWidth(1), s.BorderColor(colBorder),
+				)
+			}
+			myui.Box().Style(
+				s.Width(s.Fill),
+				s.Padding(10, 16),
+				s.Background(uiCardBg()),
+				s.BorderWidth(0, 0, 1, 0),
+				s.BorderColor(uiBorderSubtleCol()),
+			).Children(func() {
+				myui.Row().Style(searchWrapSt).Children(func() {
+					myui.Icon(icoSearch).Style(s.Width(13.5), s.Height(13.5), s.NoShrink(true), s.TextColor(uiTextMutedCol()))
+					myui.TextInputBase(m.composeContactPickerQuery).
+						Placeholder("按姓名、邮箱或分组搜索联系人…").
+						Style(
+							s.Grow(1), s.MinWidth(0), s.FontSize(13),
+							s.TextColor(uiTextPrimaryCol()), s.Background(s.Transparent),
+						)
+					myui.Show(hasQuery, func() {
+						myui.Row().Style(
+							s.Width(20), s.Height(20), s.Radius(10), centerBoth,
+							s.Cursor(s.CursorPointer),
+							s.Hover(s.Background(colSubtleBg)),
+						).Tooltip("清空搜索").OnClick(func() {
+							m.composeContactPickerQuery.Set("")
+						}).Children(func() {
+							myui.Icon(icoClose).Style(s.Width(10.5), s.Height(10.5), s.TextColor(uiTextMutedCol()))
+						})
+					})
+				})
+			})
+
+			// 3. 联系人多选滚动列表
+			myui.ScrollView().Style(
+				s.Grow(1), s.MinHeight(0), s.Width(s.Fill),
+				s.Background(uiCardBg()),
+			).Children(func() {
+				myui.Show(hasCandidates, func() {
+					myui.Column().Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(3)).Children(func() {
+						myui.For(candidates, func(c ContactEntry) string {
+							return c.Email + "|" + c.Name + "|" + c.Group + "|" + strconv.FormatBool(c.Starred)
+						}, func(c ContactEntry) {
+							entry := c
+							emailKey := strings.ToLower(strings.TrimSpace(extractEmailAddr(entry.Email)))
+							avBg, avFg, avBorder := avatarColorsFor(entry.Email)
+							isExisting := myui.NewMemo(func() bool {
+								return existingSet.Get()[emailKey]
+							})
+							isSelected := myui.NewMemo(func() bool {
+								return m.composeContactPickerSelected.Get()[emailKey]
+							})
+							rowHovered := myui.NewSignal(false)
+							rowHoverBg := colSubtleBg
+							rowSelBg := colAccentSoft
+							if smartisan {
+								rowHoverBg = smCardHover
+								rowSelBg = smCardSelected
+							}
+							myui.Row().Style(
+								s.Width(s.Fill),
+								s.Padding(8, 10),
+								s.Radius(9),
+								s.Align(s.Center),
+								s.Gap(10),
+								s.Cursor(func() s.CursorShape {
+									if isExisting.Get() {
+										return s.CursorDefault
+									}
+									return s.CursorPointer
+								}),
+								s.Background(func() s.Color {
+									if isSelected.Get() {
+										return rowSelBg
+									}
+									if !isExisting.Get() && rowHovered.Get() {
+										return rowHoverBg
+									}
+									return s.Transparent
+								}),
+								myui.Animate(trTactile),
+							).OnHover(func(in bool) {
+								rowHovered.Set(in)
+							}).OnClick(func() {
+								if isExisting.Peek() {
+									return
+								}
+								m.ToggleComposeContactPickerEmail(entry.Email)
+							}).Children(func() {
+								// 复选框
+								myui.Row().Style(
+									s.Width(17), s.Height(17), s.Radius(5), centerBoth, s.NoShrink(true),
+									s.Background(func() s.Color {
+										if isSelected.Get() {
+											return uiAccentCol()
+										}
+										if isExisting.Get() {
+											return colSubtleBg
+										}
+										return s.Transparent
+									}),
+									s.BorderWidth(1.5),
+									s.BorderColor(func() s.Color {
+										if isSelected.Get() {
+											return uiAccentCol()
+										}
+										return uiBorderCol()
+									}),
+								).Children(func() {
+									myui.Show(func() bool { return isSelected.Get() || isExisting.Get() }, func() {
+										myui.Icon(icoCheck).Style(
+											s.Width(11), s.Height(11),
+											s.TextColor(func() s.Color {
+												if isSelected.Get() {
+													return s.Hex("#FFFFFF")
+												}
+												return uiTextMutedCol()
+											}),
+										)
+									})
+								})
+
+								// 头像
+								myui.Row().Style(
+									s.Width(28), s.Height(28), s.Radius(14), centerBoth, s.NoShrink(true),
+									s.Background(avBg), s.BorderWidth(1), s.BorderColor(avBorder),
+								).Children(func() {
+									myui.Text(mail.AvatarInitials(entry.Name, entry.Email)).Style(
+										s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(avFg),
+									)
+								})
+
+								// 姓名 + 分组 + 邮箱
+								myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+									myui.Row().Style(s.Align(s.Center), s.Gap(6), s.MinWidth(0)).Children(func() {
+										if entry.Starred {
+											myui.Icon(icoStarFilled).Style(s.Width(11.5), s.Height(11.5), s.NoShrink(true), s.TextColor(colAccentAmber))
+										}
+										myui.Text(entry.Name).Style(
+											s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(uiTextPrimaryCol()),
+											s.SingleLine(true),
+										)
+										if groups := mail.ParseContactGroups(entry.Group); len(groups) > 0 {
+											myui.Row().Style(
+												s.Height(17), s.Padding(0, 6), centerBoth, s.NoShrink(true),
+												smMiniTagAttr(smartisan, colAccentBlue, colAccentSoft, 4),
+											).Children(func() {
+												myui.Text(groups[0]).Style(s.FontSize(10), s.FontWeight(s.Medium), s.TextColor(uiAccentCol()))
+											})
+										}
+									})
+									myui.Text(entry.Email).Style(
+										s.FontSize(11.5), s.TextColor(uiTextMutedCol()), s.SingleLine(true),
+									)
+								})
+
+								// 已存在目标栏的提示标签
+								myui.Show(isExisting, func() {
+									myui.Row().Style(
+										s.Height(20), s.Padding(0, 7), s.Radius(6), centerBoth, s.NoShrink(true),
+										s.Background(colSubtleBg), s.BorderWidth(1), s.BorderColor(colBorder),
+									).Children(func() {
+										myui.Text("已添加").Style(s.FontSize(10.5), s.TextColor(uiTextMutedCol()))
+									})
+								})
+							})
+						})
+					})
+				}, func() {
+					myui.Column().Style(s.Width(s.Fill), s.Padding(56, 24), centerBoth, s.Gap(8)).Children(func() {
+						myui.Icon(icoContacts).Style(s.Width(28), s.Height(28), s.TextColor(uiTextMutedCol()))
+						myui.Text(func() string {
+							if hasQuery.Get() {
+								return "未找到匹配的联系人"
+							}
+							return "暂无已保存的联系人"
+						}).Style(s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(uiTextSecondaryCol()))
+						myui.Text("可在左侧边栏「联系人」中添加常用联系人，或直接在输入框键入邮箱").Style(
+							s.FontSize(12), s.TextColor(uiTextMutedCol()),
+						)
+					})
+				})
+			})
+
+			// 4. 底部操作栏
+			var cancelSt s.Attr
+			var confirmSt s.Attr
+			if smartisan {
+				cancelSt = s.Of(s.Height(30), s.Padding(0, 14), centerBoth, s.Cursor(s.CursorPointer), smButtonAttr(true, 8, true))
+				confirmSt = s.Of(s.Height(30), s.Padding(0, 16), centerBoth, s.Cursor(s.CursorPointer), smPrimaryButtonAttr(true, "accent", 8, true))
+			} else {
+				cancelSt = s.Of(
+					s.Height(30), s.Padding(0, 14), s.Radius(8), centerBoth, s.Cursor(s.CursorPointer),
+					s.Background(colSubtleBg), s.BorderWidth(1), s.BorderColor(colBorder),
+					s.Hover(s.Background(colMetaCardBg)), s.Pressed(s.Scale(0.97)), myui.Animate(trTactile),
+				)
+				confirmSt = s.Of(
+					s.Height(30), s.Padding(0, 16), s.Radius(8), centerBoth, s.Cursor(s.CursorPointer),
+					s.Background(colAccentBlue), s.Hover(s.Opacity(0.92)), s.Pressed(s.Scale(0.97)), myui.Animate(trTactile),
+				)
+			}
+			myui.Row().Style(
+				s.Width(s.Fill),
+				s.Height(52),
+				s.Padding(0, 16),
+				s.Background(uiCardBg()),
+				s.BorderWidth(1, 0, 0, 0),
+				s.BorderColor(uiBorderSubtleCol()),
+				s.Align(s.Center),
+				s.Justify(s.SpaceBetween),
+				s.Gap(10),
+			).Children(func() {
+				myui.Text(func() string {
+					n := selectedCount.Get()
+					if n > 0 {
+						return fmt.Sprintf("已选 %d 位联系人", n)
+					}
+					return "点击联系人可多选"
+				}).Style(s.FontSize(12), s.TextColor(uiTextMutedCol()))
+
+				myui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+					myui.Row().Style(cancelSt).OnClick(func() {
+						m.CloseComposeContactPicker()
+					}).Children(func() {
+						myui.Text("取消").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(uiTextPrimaryCol()))
+					})
+					myui.Row().Style(confirmSt).OnClick(func() {
+						m.ConfirmComposeContactPicker()
+					}).Children(func() {
+						myui.Text(func() string {
+							n := selectedCount.Get()
+							if n > 0 {
+								return fmt.Sprintf("确认添加 (%d)", n)
+							}
+							return "确认添加"
+						}).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#FFFFFF")))
 					})
 				})
 			})
@@ -3661,6 +4087,12 @@ func renderSettingsGeneralTab(m *MailModel) {
 					})
 				})
 			})
+			if runtime.GOOS == "darwin" {
+				renderSettingsDivider()
+				renderSettingsRow("隐藏程序坞（Dock）图标", "仅保留顶部菜单栏图标，可随时从菜单栏打开主窗口或退出应用", func() {
+					renderSettingsToggle(m.hideDockIcon, m.SetHideDockIcon, "隐藏程序坞图标开关")
+				})
+			}
 		})
 
 		renderSettingsCard(func() {

@@ -664,42 +664,324 @@ const composeEditorDocTemplate = `<!doctype html>
     return false;
   }
 
-  function cleanInlineStyle(rawStyle) {
-    if (!rawStyle) return '';
-    const parts = rawStyle.split(';');
-    const kept = [];
+  function stripCSSComments(css) {
+    return (css || '')
+      .replace(/<!--/g, ' ')
+      .replace(/-->/g, ' ')
+      .replace(/\/\*[\s\S]*?\*\//g, ' ');
+  }
+
+  function parseCSSDeclarations(raw) {
+    const out = [];
+    if (!raw) return out;
+    const parts = raw.split(';');
     for (let i = 0; i < parts.length; i++) {
       const decl = parts[i].trim();
       if (!decl) continue;
-      if (/expression\s*\(|javascript\s*:|vbscript\s*:|behavior\s*:|@import/i.test(decl)) continue;
+      if (/expression\s*\(|javascript\s*:|vbscript\s*:|behavior\s*:|@import|url\s*\(/i.test(decl)) continue;
       const idx = decl.indexOf(':');
       if (idx <= 0) continue;
       const prop = decl.slice(0, idx).trim().toLowerCase();
-      const val = decl.slice(idx + 1).trim();
+      let val = decl.slice(idx + 1).trim();
       if (!prop || !val) continue;
-      if (prop.startsWith('--') || prop === 'position' || prop === 'z-index' || prop === 'user-select' || prop === '-webkit-user-select' || prop === 'outline' || prop === 'caret-color') {
+      let important = false;
+      if (/\s*!important\s*$/i.test(val)) {
+        important = true;
+        val = val.replace(/\s*!important\s*$/i, '').trim();
+      }
+      if (!val) continue;
+      out.push({ prop, val, important });
+    }
+    return out;
+  }
+
+  function parseStyleSheetRules(cssText) {
+    const rules = [];
+    const src = stripCSSComments(cssText);
+    const len = src.length;
+    let i = 0;
+    while (i < len) {
+      while (i < len && /\s/.test(src[i])) i++;
+      if (i >= len) break;
+      if (src[i] === '@') {
+        // 跳过 @page / @font-face / @media / @import 等 at-rule，避免干扰常规选择器解析
+        while (i < len && src[i] !== '{' && src[i] !== ';') i++;
+        if (i < len && src[i] === ';') {
+          i++;
+          continue;
+        }
+        if (i < len && src[i] === '{') {
+          let depth = 1;
+          i++;
+          while (i < len && depth > 0) {
+            if (src[i] === '{') depth++;
+            else if (src[i] === '}') depth--;
+            i++;
+          }
+        }
         continue;
       }
-      // 保留表格与常见富文本样式，过滤 Word/WebKit 冗余私有属性
-      if (prop.startsWith('mso-') || prop.startsWith('-webkit-text-stroke')) continue;
+      const selStart = i;
+      while (i < len && src[i] !== '{' && src[i] !== '}') i++;
+      if (i >= len || src[i] !== '{') {
+        i++;
+        continue;
+      }
+      const selRaw = src.slice(selStart, i).trim();
+      i++; // 跳过 '{'
+      const bodyStart = i;
+      let depth = 1;
+      while (i < len && depth > 0) {
+        if (src[i] === '{') depth++;
+        else if (src[i] === '}') depth--;
+        i++;
+      }
+      const bodyRaw = src.slice(bodyStart, Math.max(bodyStart, i - 1)).trim();
+      if (!selRaw || !bodyRaw) continue;
+      const decls = parseCSSDeclarations(bodyRaw);
+      if (decls.length === 0) continue;
+      const selectors = selRaw.split(',').map((s) => s.trim()).filter(Boolean);
+      for (let k = 0; k < selectors.length; k++) {
+        const sel = selectors[k];
+        if (!sel || sel.indexOf(':') >= 0) continue;
+        rules.push({ selector: sel, decls });
+      }
+    }
+    return rules;
+  }
+
+  function calcSelectorSpecificity(sel) {
+    const ids = (sel.match(/#[A-Za-z0-9_-]+/g) || []).length;
+    const classes = (sel.match(/\.[A-Za-z0-9_-]+|\[[^\]]+\]/g) || []).length;
+    const stripped = sel.replace(/#[A-Za-z0-9_-]+|\.[A-Za-z0-9_-]+|\[[^\]]+\]/g, ' ');
+    const tags = (stripped.match(/\b[A-Za-z][A-Za-z0-9_-]*\b/g) || []).length;
+    return ids * 10000 + classes * 100 + tags;
+  }
+
+  // 将 Excel / WPS / 网页剪贴板 <head><style> 中的类规则内联到匹配元素，避免清洗 <style> 后丢失底色与边框
+  function inlineDocumentStyles(parsed) {
+    if (!parsed || !parsed.body) return;
+    const styleEls = parsed.querySelectorAll('style');
+    if (!styleEls || styleEls.length === 0) return;
+
+    const allRules = [];
+    for (let i = 0; i < styleEls.length; i++) {
+      const txt = styleEls[i].textContent || '';
+      if (!txt.trim()) continue;
+      const list = parseStyleSheetRules(txt);
+      for (let j = 0; j < list.length; j++) allRules.push(list[j]);
+    }
+    if (allRules.length === 0) return;
+
+    const matched = new Map();
+    let order = 0;
+    for (let i = 0; i < allRules.length; i++) {
+      const rule = allRules[i];
+      const spec = calcSelectorSpecificity(rule.selector);
+      let els;
+      try {
+        els = parsed.body.querySelectorAll(rule.selector);
+      } catch (_) {
+        continue;
+      }
+      for (let j = 0; j < els.length; j++) {
+        const el = els[j];
+        let bucket = matched.get(el);
+        if (!bucket) {
+          bucket = [];
+          matched.set(el, bucket);
+        }
+        for (let k = 0; k < rule.decls.length; k++) {
+          const d = rule.decls[k];
+          bucket.push({
+            prop: d.prop,
+            val: d.val,
+            important: d.important,
+            spec,
+            order: order++,
+          });
+        }
+      }
+    }
+
+    matched.forEach((entries, el) => {
+      const inlineDecls = parseCSSDeclarations(el.getAttribute('style') || '');
+      for (let i = 0; i < inlineDecls.length; i++) {
+        const d = inlineDecls[i];
+        entries.push({
+          prop: d.prop,
+          val: d.val,
+          important: d.important,
+          spec: 1000000,
+          order: order++,
+        });
+      }
+      entries.sort((a, b) => {
+        if (a.important !== b.important) return a.important ? 1 : -1;
+        if (a.spec !== b.spec) return a.spec - b.spec;
+        return a.order - b.order;
+      });
+      const merged = new Map();
+      for (let i = 0; i < entries.length; i++) {
+        const item = entries[i];
+        // 若后续设置通用简写属性（如 border），清理其被覆盖的细分边，保持合并结果与浏览器层叠一致
+        if (item.prop === 'border') {
+          merged.delete('border-top');
+          merged.delete('border-right');
+          merged.delete('border-bottom');
+          merged.delete('border-left');
+        } else if (item.prop === 'background') {
+          merged.delete('background-color');
+        } else if (item.prop === 'padding') {
+          merged.delete('padding-top');
+          merged.delete('padding-right');
+          merged.delete('padding-bottom');
+          merged.delete('padding-left');
+        }
+        merged.set(item.prop, item.val);
+      }
+      const rebuilt = [];
+      merged.forEach((v, k) => rebuilt.push(k + ': ' + v));
+      if (rebuilt.length > 0) {
+        el.setAttribute('style', rebuilt.join('; '));
+      }
+    });
+  }
+
+  function isLightColorValue(raw) {
+    if (!raw) return false;
+    const s = raw.trim().toLowerCase();
+    const hexMatch = s.match(/#([0-9a-f]{3}|[0-9a-f]{6})\b/i);
+    let r = -1, g = -1, b = -1;
+    if (hexMatch) {
+      let h = hexMatch[1];
+      if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+      r = parseInt(h.slice(0, 2), 16);
+      g = parseInt(h.slice(2, 4), 16);
+      b = parseInt(h.slice(4, 6), 16);
+    } else {
+      const rgbMatch = s.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+      if (rgbMatch) {
+        r = parseInt(rgbMatch[1], 10);
+        g = parseInt(rgbMatch[2], 10);
+        b = parseInt(rgbMatch[3], 10);
+      } else if (/^(?:white|ivory|snow|azure|aliceblue|beige|cornsilk|floralwhite|ghostwhite|honeydew|lavender|lavenderblush|lemonchiffon|lightcyan|lightgoldenrodyellow|lightgray|lightgrey|lightyellow|linen|mintcream|mistyrose|oldlace|papayawhip|seashell|whitesmoke|yellow)$/.test(s)) {
+        return true;
+      }
+    }
+    if (r < 0) return false;
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    return lum >= 168;
+  }
+
+  function hasMeaningfulBgValue(val) {
+    if (!val) return false;
+    const v = val.trim().toLowerCase();
+    return v !== '' && v !== 'none' && v !== 'transparent' && v !== 'initial' && v !== 'inherit' && v !== 'window' && v !== 'auto';
+  }
+
+  function normalizeExcelBorderVal(val) {
+    let out = val.replace(/\bwindowtext\b/gi, '#4B5563');
+    out = out.replace(/(^|\s)0?\.5pt\b/gi, '$11px');
+    return out.trim();
+  }
+
+  function cleanInlineStyle(rawStyle, tag, bgAttr) {
+    if (!rawStyle && !bgAttr) return '';
+    const parts = (rawStyle || '').split(';');
+    const entries = [];
+    let bgVal = bgAttr ? bgAttr.trim() : '';
+    let hasExplicitColor = false;
+    const isTableCell = tag === 'TD' || tag === 'TH' || tag === 'TR' || tag === 'TABLE';
+
+    for (let i = 0; i < parts.length; i++) {
+      const decl = parts[i].trim();
+      if (!decl) continue;
+      if (/expression\s*\(|javascript\s*:|vbscript\s*:|behavior\s*:|@import|url\s*\(/i.test(decl)) continue;
+      const idx = decl.indexOf(':');
+      if (idx <= 0) continue;
+      const prop = decl.slice(0, idx).trim().toLowerCase();
+      let val = decl.slice(idx + 1).trim().replace(/\s*!important\s*$/i, '').trim();
+      if (!prop || !val) continue;
+      if (
+        prop.startsWith('--') ||
+        prop.startsWith('mso-') ||
+        prop.startsWith('-webkit-text-stroke') ||
+        prop === 'position' ||
+        prop === 'z-index' ||
+        prop === 'user-select' ||
+        prop === '-webkit-user-select' ||
+        prop === 'outline' ||
+        prop === 'caret-color' ||
+        prop === 'tab-interval' ||
+        prop.startsWith('page-break')
+      ) {
+        continue;
+      }
+      if (isTableCell && prop === 'white-space' && /^nowrap$/i.test(val)) {
+        continue;
+      }
+      if (prop === 'background' || prop === 'background-color') {
+        if (!hasMeaningfulBgValue(val)) continue;
+        bgVal = val;
+      }
+      if (prop === 'border' || prop === 'border-top' || prop === 'border-right' || prop === 'border-bottom' || prop === 'border-left' || prop === 'border-color') {
+        val = normalizeExcelBorderVal(val);
+      }
+      entries.push({ prop, val });
+    }
+
+    const hasBg = hasMeaningfulBgValue(bgVal);
+    const kept = [];
+    for (let i = 0; i < entries.length; i++) {
+      let { prop, val } = entries[i];
+      if (prop === 'color') {
+        const low = val.toLowerCase();
+        if (low === 'windowtext') {
+          if (!hasBg) continue;
+          val = '#171717';
+        } else if (isTableCell && !hasBg && (low === 'black' || low === '#000' || low === '#000000' || low === 'rgb(0, 0, 0)' || low === 'rgb(0,0,0)')) {
+          // 无底色的 Excel 默认黑字改随主题色，避免深色模式下黑字贴黑底不可读
+          continue;
+        }
+        hasExplicitColor = true;
+      }
       kept.push(prop + ': ' + val);
     }
+
+    if (bgAttr && hasMeaningfulBgValue(bgAttr) && !entries.some((e) => e.prop === 'background' || e.prop === 'background-color')) {
+      kept.push('background-color: ' + bgAttr.trim());
+    }
+    if (hasBg && !hasExplicitColor && isLightColorValue(bgVal)) {
+      kept.push('color: #171717');
+    }
     return kept.join('; ');
+  }
+
+  function styleHasVisibleBorder(styleStr) {
+    if (!styleStr) return false;
+    const parts = styleStr.split(';');
+    for (let i = 0; i < parts.length; i++) {
+      const decl = parts[i].trim();
+      const idx = decl.indexOf(':');
+      if (idx <= 0) continue;
+      const prop = decl.slice(0, idx).trim().toLowerCase();
+      const val = decl.slice(idx + 1).trim().toLowerCase();
+      if (!/^border(?:-(?:top|right|bottom|left))?(?:-(?:width|style))?$/.test(prop)) continue;
+      if (!val || val === 'none' || val === 'hidden' || /^0(?:px|pt|em|rem)?(?:\s|$)/.test(val)) continue;
+      if (/\b(?:none|hidden)\b/.test(val)) continue;
+      return true;
+    }
+    return false;
   }
 
   function tableHasExplicitBorder(tbl) {
     const bAttr = (tbl.getAttribute('border') || '').trim();
     if (bAttr && bAttr !== '0' && bAttr !== 'none') return true;
-    const tblSt = (tbl.getAttribute('style') || '').toLowerCase();
-    if (/border(?:-(?:top|right|bottom|left))?\s*:/.test(tblSt) && !/border\s*:\s*(?:none|0(?:px)?)\b/.test(tblSt)) {
-      return true;
-    }
+    if (styleHasVisibleBorder(tbl.getAttribute('style') || '')) return true;
     const cells = tbl.querySelectorAll('td, th');
     for (let i = 0; i < cells.length; i++) {
-      const cst = (cells[i].getAttribute('style') || '').toLowerCase();
-      if (/border(?:-(?:top|right|bottom|left))?\s*:/.test(cst) && !/border\s*:\s*(?:none|0(?:px)?)\b/.test(cst)) {
-        return true;
-      }
+      if (styleHasVisibleBorder(cells[i].getAttribute('style') || '')) return true;
     }
     return false;
   }
@@ -714,14 +996,15 @@ const composeEditorDocTemplate = `<!doctype html>
       const cells = tbl.querySelectorAll('td, th');
       for (let j = 0; j < cells.length; j++) {
         const cell = cells[j];
-        if (!hasBorder && !cell.style.border && !cell.style.borderTop && !cell.style.borderLeft) {
+        if (!hasBorder && !styleHasVisibleBorder(cell.getAttribute('style') || '')) {
           cell.style.border = '1px solid #D1D5DB';
         }
         if (!cell.style.padding && !cell.style.paddingTop && !cell.style.paddingLeft) {
           cell.style.padding = '6px 10px';
         }
         if (!cell.style.verticalAlign) {
-          cell.style.verticalAlign = 'top';
+          const valign = (cell.getAttribute('valign') || '').trim();
+          cell.style.verticalAlign = valign || 'top';
         }
       }
     }
@@ -775,12 +1058,17 @@ const composeEditorDocTemplate = `<!doctype html>
       const w = node.getAttribute('width');
       if (w && /^\d+(?:px|%)?$/.test(w.trim())) el.setAttribute('width', w.trim());
     } else if (tag === 'TABLE') {
-      ['border', 'cellpadding', 'cellspacing', 'width', 'align'].forEach((a) => {
+      ['border', 'cellpadding', 'cellspacing', 'width', 'align', 'bgcolor'].forEach((a) => {
+        const v = node.getAttribute(a);
+        if (v !== null && v.trim() !== '') el.setAttribute(a, v.trim());
+      });
+    } else if (tag === 'TR') {
+      ['height', 'align', 'valign', 'bgcolor'].forEach((a) => {
         const v = node.getAttribute(a);
         if (v !== null && v.trim() !== '') el.setAttribute(a, v.trim());
       });
     } else if (tag === 'TD' || tag === 'TH') {
-      ['colspan', 'rowspan', 'width', 'align', 'valign', 'bgcolor'].forEach((a) => {
+      ['colspan', 'rowspan', 'width', 'height', 'align', 'valign', 'bgcolor'].forEach((a) => {
         const v = node.getAttribute(a);
         if (v !== null && v.trim() !== '') el.setAttribute(a, v.trim());
       });
@@ -794,7 +1082,8 @@ const composeEditorDocTemplate = `<!doctype html>
       if (color) el.style.color = color.trim();
     }
 
-    const st = cleanInlineStyle(node.getAttribute('style') || '');
+    const bgAttr = (tag === 'TABLE' || tag === 'TR' || tag === 'TD' || tag === 'TH') ? (node.getAttribute('bgcolor') || '') : '';
+    const st = cleanInlineStyle(node.getAttribute('style') || '', tag, bgAttr);
     if (st) el.setAttribute('style', st);
 
     for (let i = 0; i < node.childNodes.length; i++) {
@@ -804,9 +1093,39 @@ const composeEditorDocTemplate = `<!doctype html>
     return el;
   }
 
+  // 规范化剪贴板 HTML：去除可能残留的 CF_HTML 头，并为裸露的 <tr>/<td>/<col> 表格片段补齐 <table> 外壳，
+  // 防止 HTML5 DOMParser 按规范直接丢弃无 <table> 包裹的表格标签导致只剩纯文本。
+  function normalizePastedHTML(rawHTML) {
+    let html = rawHTML || '';
+    if (!html.trim()) return '';
+    if (/^\s*Version:/i.test(html)) {
+      const firstTag = html.indexOf('<');
+      if (firstTag > 0) html = html.slice(firstTag);
+    }
+    const hasTableTag = /<table\b/i.test(html);
+    const hasBareTablePart = /<(?:tr|td|th|tbody|thead|tfoot|col|colgroup)\b/i.test(html);
+    if (!hasTableTag && hasBareTablePart) {
+      const bodyRe = /(<body\b[^>]*>)([\s\S]*?)(<\/body>)/i;
+      if (bodyRe.test(html)) {
+        html = html.replace(bodyRe, '$1<table><tbody>$2</tbody></table>$3');
+      } else {
+        const styles = [];
+        const rest = html.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, (m) => {
+          styles.push(m);
+          return '';
+        });
+        html = '<html><head>' + styles.join('') + '</head><body><table><tbody>' + rest + '</tbody></table></body></html>';
+      }
+    }
+    return html;
+  }
+
   function sanitizePastedHTML(rawHTML) {
+    const normalized = normalizePastedHTML(rawHTML);
+    if (!normalized) return '';
     const parser = new DOMParser();
-    const parsed = parser.parseFromString(rawHTML, 'text/html');
+    const parsed = parser.parseFromString(normalized, 'text/html');
+    inlineDocumentStyles(parsed);
     const out = document.createElement('div');
     if (parsed && parsed.body) {
       for (let i = 0; i < parsed.body.childNodes.length; i++) {
@@ -816,6 +1135,44 @@ const composeEditorDocTemplate = `<!doctype html>
     }
     ensureTableReadableStyles(out);
     return out.innerHTML;
+  }
+
+  function escapeHTMLText(s) {
+    return (s || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  // 当某些环境/剪贴板工具未提供 text/html、仅提供多行制表符分隔文本（TSV）时，兜底转为标准 HTML 表格。
+  function tryPlainTSVToTableHTML(plainData) {
+    if (!plainData || plainData.indexOf('\t') < 0) return '';
+    const lines = plainData.replace(/\r\n?/g, '\n').split('\n');
+    while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+    while (lines.length > 0 && lines[0] === '') lines.shift();
+    if (lines.length < 2) return '';
+    let tabbedLines = 0;
+    let maxCols = 0;
+    const rows = [];
+    for (let i = 0; i < lines.length; i++) {
+      const cells = lines[i].split('\t');
+      if (cells.length >= 2) tabbedLines++;
+      if (cells.length > maxCols) maxCols = cells.length;
+      rows.push(cells);
+    }
+    if (tabbedLines < 2 || maxCols < 2) return '';
+    let html = '<table style="border-collapse:collapse;max-width:100%;margin:8px 0;font-size:13.5px;"><tbody>';
+    for (let r = 0; r < rows.length; r++) {
+      html += '<tr>';
+      for (let c = 0; c < maxCols; c++) {
+        const cellText = c < rows[r].length ? escapeHTMLText(rows[r][c]) : '';
+        html += '<td style="border:1px solid #D1D5DB;padding:6px 10px;vertical-align:top;">' + (cellText || '<br>') + '</td>';
+      }
+      html += '</tr>';
+    }
+    html += '</tbody></table>';
+    return html;
   }
 
   function compressImageFile(file) {
@@ -1026,7 +1383,7 @@ const composeEditorDocTemplate = `<!doctype html>
 
     // 若存在图片文件，且没有包含文字/表格的富文本 HTML（排除仅包裹单张图片的 HTML），按截图/图片插入
     const htmlHasRichTextOrTable = htmlData && (
-      /<table\b/i.test(htmlData) ||
+      /<(?:table|tr|td|th|tbody|thead|col)\b/i.test(htmlData) ||
       plainData.trim().length > 0
     );
     if (imageFiles.length > 0 && !htmlHasRichTextOrTable) {
@@ -1043,10 +1400,26 @@ const composeEditorDocTemplate = `<!doctype html>
       if (cleaned.trim() !== '') {
         document.execCommand('insertHTML', false, cleaned);
       } else if (plainData) {
-        document.execCommand('insertText', false, plainData);
+        const tsvTable = tryPlainTSVToTableHTML(plainData);
+        if (tsvTable) {
+          document.execCommand('insertHTML', false, tsvTable);
+        } else {
+          document.execCommand('insertText', false, plainData);
+        }
       }
       saveSelection();
       scheduleSync(true);
+      requestAnimationFrame(() => measureHeight());
+      return;
+    }
+
+    const tsvFallback = tryPlainTSVToTableHTML(plainData);
+    if (tsvFallback) {
+      e.preventDefault();
+      document.execCommand('insertHTML', false, tsvFallback);
+      saveSelection();
+      scheduleSync(true);
+      requestAnimationFrame(() => measureHeight());
       return;
     }
 

@@ -187,8 +187,10 @@ type MailModel struct {
 	uiStyle             *myui.Signal[string]
 	darkMode            *myui.Signal[bool]
 	listDensity         *myui.Signal[string] // "comfortable" | "compact"
-	showListAvatars     *myui.Signal[bool]
-	listServiceIcons    *myui.Signal[bool]
+	showListAvatars       *myui.Signal[bool]
+	listServiceIcons      *myui.Signal[bool]
+	hideDockIcon          *myui.Signal[bool]
+	onHideDockIconChanged func(bool)
 	autoSyncMinutes     *myui.Signal[int]    // 0 / 1 / 3 / 5 / 15
 	syncLimit           *myui.Signal[int]    // 30 / 50 / 100 / 200（默认 50）
 	groupByThread       *myui.Signal[bool]
@@ -324,9 +326,14 @@ type MailModel struct {
 	moreMenuOpen    *myui.Signal[bool]
 
 	// 撰写 / 回复 / 转发标准邮件弹窗
-	composeOpen         *myui.Signal[bool]
-	composeFromMenuOpen *myui.Signal[bool]
-	composeTitle        *myui.Signal[string] // "新建邮件" | "回复" | "回复全部" | "转发"
+	composeOpen                  *myui.Signal[bool]
+	composeFromMenuOpen          *myui.Signal[bool]
+	composeCcExpanded            *myui.Signal[bool]
+	composeContactPickerOpen     *myui.Signal[bool]
+	composeContactPickerTarget   *myui.Signal[string] // "to" | "cc"
+	composeContactPickerQuery    *myui.Signal[string]
+	composeContactPickerSelected *myui.Signal[map[string]bool]
+	composeTitle                 *myui.Signal[string] // "新建邮件" | "回复" | "回复全部" | "转发"
 	composeFromID       *myui.Signal[string]
 	composeTo           *myui.Signal[string]
 	composeCc           *myui.Signal[string]
@@ -820,6 +827,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		listDensity:            myui.NewSignal(initDensity),
 		showListAvatars:        myui.NewSignal(!prefs.HideListAvatars),
 		listServiceIcons:       myui.NewSignal(prefs.ListServiceIcons),
+		hideDockIcon:           myui.NewSignal(prefs.HideDockIcon),
 		autoSyncMinutes:        myui.NewSignal(initAutoSync),
 		syncLimit:              myui.NewSignal(initSyncLimit),
 		groupByThread:          myui.NewSignal(prefs.GroupByThread),
@@ -941,9 +949,14 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		clearFolderBusy:        myui.NewSignal(false),
 		snoozeMenuOpen:         myui.NewSignal(false),
 		moreMenuOpen:           myui.NewSignal(false),
-		composeOpen:            myui.NewSignal(false),
-		composeFromMenuOpen:    myui.NewSignal(false),
-		composeTitle:           myui.NewSignal("新建邮件"),
+		composeOpen:                  myui.NewSignal(false),
+		composeFromMenuOpen:          myui.NewSignal(false),
+		composeCcExpanded:            myui.NewSignal(false),
+		composeContactPickerOpen:     myui.NewSignal(false),
+		composeContactPickerTarget:   myui.NewSignal("to"),
+		composeContactPickerQuery:    myui.NewSignal(""),
+		composeContactPickerSelected: myui.NewSignalFunc(map[string]bool{}, nil),
+		composeTitle:                 myui.NewSignal("新建邮件"),
 		composeFromID:          myui.NewSignal(defaultFrom),
 		composeTo:              myui.NewSignal(""),
 		composeCc:              myui.NewSignal(""),
@@ -1812,6 +1825,7 @@ func (m *MailModel) SavePrefs() {
 		ListDensity:         density,
 		HideListAvatars:     !m.showListAvatars.Peek(),
 		ListServiceIcons:    m.listServiceIcons.Peek(),
+		HideDockIcon:        m.hideDockIcon.Peek(),
 		GroupByThread:       m.groupByThread.Peek(),
 		MarkReadOnOpen:      m.markReadOnOpen.Peek(),
 		BlockRemoteImages:   m.blockRemoteImages.Peek(),
@@ -2215,6 +2229,23 @@ func (m *MailModel) ToggleSidebarCollapsed() {
 func (m *MailModel) SetShowListAvatars(v bool) {
 	m.showListAvatars.Set(v)
 	m.SavePrefs()
+}
+
+// SetHideDockIcon 控制 macOS 是否隐藏程序坞（Dock）图标并持久化。
+func (m *MailModel) SetHideDockIcon(v bool) {
+	if m.hideDockIcon.Peek() == v {
+		return
+	}
+	m.hideDockIcon.Set(v)
+	m.SavePrefs()
+	if m.onHideDockIconChanged != nil {
+		m.onHideDockIconChanged(v)
+	}
+	if v {
+		m.Notify("已隐藏程序坞图标，可随时从顶部菜单栏打开主窗口")
+	} else {
+		m.Notify("已恢复显示程序坞图标")
+	}
 }
 
 // IsSmartisan 响应式返回当前是否处于锤子 OS 轻拟物风格。
@@ -3200,6 +3231,7 @@ func (m *MailModel) ClearMultiSelection() {
 // hasBlockingModalOpen 判断当前是否有模态弹窗打开，避免全局列表快捷键在弹窗内误触发。
 func (m *MailModel) hasBlockingModalOpen() bool {
 	return m.composeOpen.Peek() ||
+		m.composeContactPickerOpen.Peek() ||
 		m.settingsOpen.Peek() ||
 		m.manageAccountsOpen.Peek() ||
 		m.contactDialogOpen.Peek() ||
@@ -6784,6 +6816,8 @@ func (m *MailModel) OpenReplyCompose(mode, presetBody string) {
 	m.composeFromID.Set(fromID)
 	m.composeTo.Set(strings.Join(toList, ", "))
 	m.composeCc.Set(strings.Join(ccList, ", "))
+	m.composeCcExpanded.Set(len(ccList) > 0)
+	m.CloseComposeContactPicker()
 	m.composeSubject.Set(subject)
 	sigText, sigOn := m.resolveDefaultAccountSignature(fromID)
 	m.composeSigEnabled.Set(sigOn)
@@ -7498,10 +7532,192 @@ func (m *MailModel) ApplyBodyMention(c ContactEntry) {
 			m.composeTo.Set(c.Email)
 		} else if ccRaw == "" {
 			m.composeCc.Set(c.Email)
+			m.composeCcExpanded.Set(true)
 		} else {
 			m.composeCc.Set(ccRaw + ", " + c.Email)
+			m.composeCcExpanded.Set(true)
 		}
 	}
+}
+
+// ToggleComposeCcExpanded 在写信弹窗中展开或收起抄送栏（已填抄送人时保持展开，避免误隐内容）。
+func (m *MailModel) ToggleComposeCcExpanded() {
+	if !m.composeCcExpanded.Peek() {
+		m.composeCcExpanded.Set(true)
+		return
+	}
+	if strings.TrimSpace(m.composeCc.Peek()) == "" {
+		m.composeCcExpanded.Set(false)
+	}
+}
+
+// OpenComposeContactPicker 从写信收件人/抄送栏打开已保存联系人多选弹窗。
+func (m *MailModel) OpenComposeContactPicker(target string) {
+	if target != "cc" {
+		target = "to"
+	}
+	if target == "cc" {
+		m.composeCcExpanded.Set(true)
+	}
+	m.composeFromMenuOpen.Set(false)
+	if !m.isDemoMode.Peek() && m.engine != nil {
+		m.refreshContactsFromEngine()
+	}
+	m.composeContactPickerTarget.Set(target)
+	m.composeContactPickerQuery.Set("")
+	m.composeContactPickerSelected.Set(map[string]bool{})
+	m.composeContactPickerOpen.Set(true)
+}
+
+// CloseComposeContactPicker 关闭写信联系人多选弹窗并清理临时搜索与勾选状态。
+func (m *MailModel) CloseComposeContactPicker() {
+	m.composeContactPickerOpen.Set(false)
+	m.composeContactPickerQuery.Set("")
+	m.composeContactPickerSelected.Set(map[string]bool{})
+}
+
+// ToggleComposeContactPickerEmail 在写信联系人多选弹窗中切换某位联系人的选中状态。
+func (m *MailModel) ToggleComposeContactPickerEmail(email string) {
+	key := strings.ToLower(strings.TrimSpace(extractEmailAddr(email)))
+	if key == "" {
+		return
+	}
+	cur := m.composeContactPickerSelected.Peek()
+	next := make(map[string]bool, len(cur)+1)
+	for k, v := range cur {
+		if v {
+			next[k] = true
+		}
+	}
+	if next[key] {
+		delete(next, key)
+	} else {
+		next[key] = true
+	}
+	m.composeContactPickerSelected.Set(next)
+}
+
+// ComposeContactPickerCandidates 返回写信联系人选择弹窗中按搜索关键字过滤后的已保存联系人列表。
+func (m *MailModel) ComposeContactPickerCandidates() []ContactEntry {
+	query := strings.TrimSpace(m.composeContactPickerQuery.Get())
+	qLow := strings.ToLower(query)
+
+	var entries []ContactEntry
+	if m.contacts != nil {
+		book := m.contacts.book.Get()
+		if len(book) > 0 {
+			sorted := append([]mail.Contact(nil), book...)
+			mail.SortContacts(sorted)
+			entries = make([]ContactEntry, 0, len(sorted))
+			for _, c := range sorted {
+				if qLow != "" && !mail.MatchContactFilter(c, mail.ContactFilter{Query: query}) {
+					continue
+				}
+				name := strings.TrimSpace(c.DisplayName)
+				if name == "" {
+					name = c.Email
+				}
+				entries = append(entries, ContactEntry{
+					Email:   c.Email,
+					Name:    name,
+					Group:   c.GroupName,
+					Starred: c.Starred,
+					Count:   c.InteractionCount,
+				})
+			}
+			return entries
+		}
+	}
+
+	known := m.knownContacts.Get()
+	entries = make([]ContactEntry, 0, len(known))
+	for _, c := range known {
+		if qLow != "" &&
+			!strings.Contains(strings.ToLower(c.Name), qLow) &&
+			!strings.Contains(strings.ToLower(c.Email), qLow) &&
+			!strings.Contains(strings.ToLower(c.Group), qLow) {
+			continue
+		}
+		entries = append(entries, c)
+	}
+	return entries
+}
+
+// ComposeContactPickerExistingSet 返回当前目标字段（收件人或抄送）中已包含的邮箱集合（小写）。
+func (m *MailModel) ComposeContactPickerExistingSet() map[string]bool {
+	target := m.composeContactPickerTarget.Get()
+	raw := m.composeTo.Get()
+	if target == "cc" {
+		raw = m.composeCc.Get()
+	}
+	existing := map[string]bool{}
+	for _, item := range splitRecipients(raw) {
+		addr := strings.ToLower(strings.TrimSpace(extractEmailAddr(item)))
+		if addr != "" {
+			existing[addr] = true
+		}
+	}
+	return existing
+}
+
+// ConfirmComposeContactPicker 将联系人选择弹窗中勾选的联系人去重合并至目标输入框并关闭弹窗。
+func (m *MailModel) ConfirmComposeContactPicker() {
+	selected := m.composeContactPickerSelected.Peek()
+	if len(selected) == 0 {
+		m.CloseComposeContactPicker()
+		return
+	}
+	target := m.composeContactPickerTarget.Peek()
+	sig := m.composeTo
+	if target == "cc" {
+		sig = m.composeCc
+	}
+
+	parts := splitRecipients(sig.Peek())
+	seen := make(map[string]bool, len(parts)+len(selected))
+	for _, p := range parts {
+		if addr := strings.ToLower(strings.TrimSpace(extractEmailAddr(p))); addr != "" {
+			seen[addr] = true
+		}
+	}
+
+	// 按通讯录顺序追加，确保展示顺序与写入顺序一致
+	added := map[string]bool{}
+	if m.contacts != nil {
+		sorted := append([]mail.Contact(nil), m.contacts.book.Peek()...)
+		mail.SortContacts(sorted)
+		for _, c := range sorted {
+			key := strings.ToLower(strings.TrimSpace(extractEmailAddr(c.Email)))
+			if key == "" || !selected[key] || seen[key] {
+				continue
+			}
+			parts = append(parts, strings.TrimSpace(c.Email))
+			seen[key] = true
+			added[key] = true
+		}
+	}
+	for _, c := range m.knownContacts.Peek() {
+		key := strings.ToLower(strings.TrimSpace(extractEmailAddr(c.Email)))
+		if key == "" || !selected[key] || seen[key] || added[key] {
+			continue
+		}
+		parts = append(parts, strings.TrimSpace(c.Email))
+		seen[key] = true
+		added[key] = true
+	}
+	for key, ok := range selected {
+		if !ok || seen[key] {
+			continue
+		}
+		parts = append(parts, key)
+		seen[key] = true
+	}
+
+	sig.Set(strings.Join(parts, ", "))
+	if target == "cc" && len(parts) > 0 {
+		m.composeCcExpanded.Set(true)
+	}
+	m.CloseComposeContactPicker()
 }
 
 func lastCommaToken(raw string) string {
@@ -7610,6 +7826,8 @@ func (m *MailModel) OpenCompose(to, subject, body string) {
 	m.composeFromID.Set(fromID)
 	m.composeTo.Set(to)
 	m.composeCc.Set("")
+	m.composeCcExpanded.Set(false)
+	m.CloseComposeContactPicker()
 	m.composeSubject.Set(subject)
 	sigText, sigOn := m.resolveDefaultAccountSignature(fromID)
 	m.composeSigEnabled.Set(sigOn)
@@ -8620,6 +8838,8 @@ func (m *MailModel) resetComposeFields() {
 	m.composeSending.Set(false)
 	m.composeTo.Set("")
 	m.composeCc.Set("")
+	m.composeCcExpanded.Set(false)
+	m.CloseComposeContactPicker()
 	m.composeSubject.Set("")
 	m.composeBody.Set("")
 	m.composeBodyHTML.Set("")

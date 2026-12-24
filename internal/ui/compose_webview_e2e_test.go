@@ -400,6 +400,111 @@ func TestRealWKWebViewRichCopyPasteE2E(t *testing.T) {
 	})
 	t.Logf("[PASS] 场景4b 无边框表格粘贴自动补齐细边框")
 
+	// 4b-2. 粘贴典型 Windows Excel CF_HTML（含 Version 头、<head><style><!-- .xl* --></style>、合并单元格、底色与 .5pt windowtext 边框）
+	excelStyledCFHTML := "Version:0.9\r\nStartHTML:0000000097\r\nEndHTML:0000000999\r\nStartFragment:0000000500\r\nEndFragment:0000000950\r\n" +
+		`<html xmlns:x="urn:schemas-microsoft-com:office:excel"><head><style>` +
+		`<!--table {mso-displayed-decimal-separator:"\.";} ` +
+		`td {color:windowtext;font-size:11.0pt;border:none;} ` +
+		`.xl65 {color:#FFFFFF;font-weight:700;background:#4472C4;mso-pattern:black none;border:.5pt solid windowtext;text-align:center;} ` +
+		`.xl66 {background:#D9E1F2;border:.5pt solid windowtext;} -->` +
+		`</style></head><body><table><!--StartFragment-->` +
+		`<tr height="24"><td class="xl65" colspan="2">季度汇总表头</td></tr>` +
+		`<tr height="20"><td class="xl66" rowspan="2">华东大区</td><td class="xl66">Q1 达标</td></tr>` +
+		`<tr height="20"><td class="xl66">Q2 超额</td></tr>` +
+		`<!--EndFragment--></table></body></html>`
+	excelStyledJSON, _ := json.Marshal(excelStyledCFHTML)
+	evalString(t, editorPage, fmt.Sprintf(`(() => {
+		const ed = document.getElementById('editor');
+		ed.focus();
+		const r = document.createRange();
+		r.selectNodeContents(ed);
+		r.collapse(false);
+		const sel = window.getSelection();
+		sel.removeAllRanges();
+		sel.addRange(r);
+		const ev = new Event('paste', { bubbles: true, cancelable: true });
+		Object.defineProperty(ev, 'clipboardData', {
+			value: {
+				items: [],
+				getData(t) { return t === 'text/html' ? %s : '季度汇总表头\n华东大区\tQ1 达标'; }
+			}
+		});
+		ed.dispatchEvent(ev);
+		return 'ok';
+	})()`, string(excelStyledJSON)))
+	waitUntil(t, "Excel 带样式表格保留合并单元格、底色与边框并同步", 4*time.Second, func() bool {
+		h := model.composeBodyHTML.Peek()
+		low := strings.ToLower(h)
+		return strings.Contains(h, "季度汇总表头") &&
+			strings.Contains(low, `colspan="2"`) &&
+			strings.Contains(low, `rowspan="2"`) &&
+			(strings.Contains(low, "#4472c4") || strings.Contains(low, "rgb(68, 114, 196)")) &&
+			(strings.Contains(low, "#d9e1f2") || strings.Contains(low, "rgb(217, 225, 242)")) &&
+			!strings.Contains(low, "mso-pattern") &&
+			!strings.Contains(low, "windowtext")
+	})
+	t.Logf("[PASS] 场景4b-2 Excel CF_HTML 样式内联（底色/加粗/边框/colspan/rowspan）全部保留")
+
+	// 4b-3. 粘贴裸 <tr><td> 片段（无外层 <table>，复现 Excel/WPS 仅返回 StartFragment 片段导致退化纯文本的经典 bug）
+	bareFragmentHTML := `<style><!-- .xl70 { background:#FFF2CC; border:.5pt solid windowtext; } --></style>` +
+		`<col width="88"><tr height="22"><td class="xl70" colspan="2">裸片段合并表头</td></tr>` +
+		`<tr height="20"><td class="xl70">裸片段左格</td><td class="xl70">裸片段右格</td></tr>`
+	bareFragJSON, _ := json.Marshal(bareFragmentHTML)
+	evalString(t, editorPage, fmt.Sprintf(`(() => {
+		const ed = document.getElementById('editor');
+		ed.focus();
+		const r = document.createRange();
+		r.selectNodeContents(ed);
+		r.collapse(false);
+		const sel = window.getSelection();
+		sel.removeAllRanges();
+		sel.addRange(r);
+		const ev = new Event('paste', { bubbles: true, cancelable: true });
+		Object.defineProperty(ev, 'clipboardData', {
+			value: {
+				items: [],
+				getData(t) { return t === 'text/html' ? %s : '裸片段合并表头\n裸片段左格\t裸片段右格'; }
+			}
+		});
+		ed.dispatchEvent(ev);
+		return 'ok';
+	})()`, string(bareFragJSON)))
+	waitUntil(t, "裸 <tr> 片段自动补齐 <table> 外壳并保留合并单元格与底色", 4*time.Second, func() bool {
+		h := model.composeBodyHTML.Peek()
+		low := strings.ToLower(h)
+		return strings.Contains(h, "裸片段合并表头") &&
+			strings.Contains(h, "裸片段左格") &&
+			strings.Contains(low, "<td") &&
+			(strings.Contains(low, "#fff2cc") || strings.Contains(low, "rgb(255, 242, 204)"))
+	})
+	t.Logf("[PASS] 场景4b-3 裸 <tr>/<td> 片段自动补壳不退化为纯文本")
+
+	// 4b-4. 粘贴无 text/html 的多行 TSV 纯文本，验证兜底转为标准表格
+	evalString(t, editorPage, `(() => {
+		const ed = document.getElementById('editor');
+		ed.focus();
+		const r = document.createRange();
+		r.selectNodeContents(ed);
+		r.collapse(false);
+		const sel = window.getSelection();
+		sel.removeAllRanges();
+		sel.addRange(r);
+		const ev = new Event('paste', { bubbles: true, cancelable: true });
+		Object.defineProperty(ev, 'clipboardData', {
+			value: {
+				items: [],
+				getData(t) { return t === 'text/plain' ? 'TSV指标\tTSV数值\n吞吐量\t980Mbps' : ''; }
+			}
+		});
+		ed.dispatchEvent(ev);
+		return 'ok';
+	})()`)
+	waitUntil(t, "纯文本 TSV 自动转为标准 HTML 表格并同步", 4*time.Second, func() bool {
+		h := model.composeBodyHTML.Peek()
+		return strings.Contains(h, "TSV指标") && strings.Contains(h, "980Mbps")
+	})
+	t.Logf("[PASS] 场景4b-4 纯文本 TSV 兜底转表格通过")
+
 	// 4c. 粘贴剪贴板 PNG 截图 File
 	clipPNG := makeE2EPNG(180, 70, color.RGBA{16, 185, 129, 255}, color.RGBA{37, 99, 235, 255})
 	clipB64 := base64.StdEncoding.EncodeToString(clipPNG)

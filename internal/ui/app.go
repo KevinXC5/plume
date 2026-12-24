@@ -635,6 +635,7 @@ func Run(opts RunOptions) error {
 		win.Focus()
 		if runtime.GOOS == "darwin" {
 			mygo.App.Focus()
+			activatePlatformApp()
 		}
 		restoreVisibleWebViews()
 	}
@@ -907,7 +908,28 @@ func Run(opts RunOptions) error {
 			log.Printf("[ui] 当前运行环境不支持原生 WebView，将回退纯文本渲染")
 		}
 
+		if runtime.GOOS == "darwin" {
+			model.onHideDockIconChanged = func(hidden bool) {
+				mygo.RunOnMain(func() {
+					applyPlatformDockHidden(hidden, model.darkMode.Peek())
+					if win != nil && !win.IsDestroyed() && win.IsVisible() && !win.IsMinimized() {
+						mygo.App.Focus()
+						activatePlatformApp()
+						win.Focus()
+					}
+				})
+			}
+			if model.hideDockIcon.Peek() {
+				applyPlatformDockHidden(true, model.darkMode.Peek())
+			}
+		}
+
 		win.Show()
+		if runtime.GOOS == "darwin" && model.hideDockIcon.Peek() {
+			mygo.App.Focus()
+			activatePlatformApp()
+			win.Focus()
+		}
 
 		pendingNotifyMu.Lock()
 		pendingID := pendingNotifyID

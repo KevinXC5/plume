@@ -4,23 +4,27 @@ package ui
 
 import (
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/ebitengine/purego/objc"
+	"github.com/egoist/mygo"
 )
 
 var (
-	dockIconOnce     sync.Once
-	selSharedApp     objc.SEL
-	selDataBytes     objc.SEL
-	selAlloc         objc.SEL
-	selInitData      objc.SEL
-	selSetIcon       objc.SEL
-	selRelease       objc.SEL
-	selIsHidden      objc.SEL
-	clsNSApp         objc.Class
-	clsNSData        objc.Class
-	clsNSImage       objc.Class
+	dockIconOnce        sync.Once
+	dockIconHidden      atomic.Bool
+	selSharedApp        objc.SEL
+	selDataBytes        objc.SEL
+	selAlloc            objc.SEL
+	selInitData         objc.SEL
+	selSetIcon          objc.SEL
+	selRelease          objc.SEL
+	selIsHidden         objc.SEL
+	selActivateIgnoring objc.SEL
+	clsNSApp            objc.Class
+	clsNSData           objc.Class
+	clsNSImage          objc.Class
 
 	appVisOnce      sync.Once
 	appVisMu        sync.Mutex
@@ -41,6 +45,7 @@ func initDockIconSelectors() {
 		selSetIcon = objc.RegisterName("setApplicationIconImage:")
 		selRelease = objc.RegisterName("release")
 		selIsHidden = objc.RegisterName("isHidden")
+		selActivateIgnoring = objc.RegisterName("activateIgnoringOtherApps:")
 	})
 }
 
@@ -133,8 +138,35 @@ func isPlatformAppHidden() bool {
 	return byte(nsApp.Send(selIsHidden)) != 0
 }
 
+// activatePlatformApp 在 macOS 上强制将当前应用激活到前台（含无 Dock 图标的 Accessory 激活策略）。
+func activatePlatformApp() {
+	initDockIconSelectors()
+	if clsNSApp == 0 || selSharedApp == 0 || selActivateIgnoring == 0 {
+		return
+	}
+	nsApp := objc.ID(clsNSApp).Send(selSharedApp)
+	if nsApp == 0 {
+		return
+	}
+	nsApp.Send(selActivateIgnoring, uintptr(1))
+}
+
+// applyPlatformDockHidden 在 macOS 上动态切换隐藏/显示程序坞（Dock）图标（纯 Go 零 CGO，需在主线程调用）。
+func applyPlatformDockHidden(hidden, dark bool) {
+	dockIconHidden.Store(hidden)
+	if hidden {
+		mygo.App.Dock.Hide()
+		return
+	}
+	mygo.App.Dock.Show()
+	applyPlatformAppIcon(dark)
+}
+
 // applyPlatformAppIcon 在 macOS 运行时根据当前深浅色动态切换 Dock 应用图标（纯 Go 零 CGO）。
 func applyPlatformAppIcon(dark bool) {
+	if dockIconHidden.Load() {
+		return
+	}
 	data := embeddedIconLight
 	if dark {
 		data = embeddedIconDark

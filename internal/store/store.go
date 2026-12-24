@@ -98,6 +98,7 @@ type Prefs struct {
 	ListDensity         string                      `json:"listDensity,omitempty"` // "comfortable" | "compact"
 	HideListAvatars     bool                        `json:"hideListAvatars,omitempty"`
 	ListServiceIcons    bool                        `json:"listServiceIcons,omitempty"`
+	HideDockIcon        bool                        `json:"hideDockIcon,omitempty"` // 仅 macOS：隐藏程序坞（Dock）图标，仅保留顶部菜单栏图标
 	GroupByThread       bool                        `json:"groupByThread"`
 	MarkReadOnOpen      bool                        `json:"markReadOnOpen"`
 	BlockRemoteImages   bool                        `json:"blockRemoteImages"`

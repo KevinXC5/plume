@@ -741,6 +741,8 @@ func (m *MailModel) OpenDraftCompose(draft mail.Message) {
 	m.composeFromID.Set(fromID)
 	m.composeTo.Set(strings.Join(draft.To, ", "))
 	m.composeCc.Set(strings.Join(draft.Cc, ", "))
+	m.composeCcExpanded.Set(len(draft.Cc) > 0)
+	m.CloseComposeContactPicker()
 	m.composeSubject.Set(subject)
 	// 草稿正文中已包含上次保存时的内容与签名，默认不再重复叠加第二道签名（用户可随时手动开启）
 	sigText, _ := m.resolveDefaultAccountSignature(fromID)
