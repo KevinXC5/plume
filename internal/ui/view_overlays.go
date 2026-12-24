@@ -784,12 +784,16 @@ func renderComposeDialog(m *MailModel) {
 		).Children(func() {
 			myui.Column().Style(
 				s.Width(s.Fill),
+				s.MinHeight(s.Fill),
 				s.Padding(14, 22, 28, 22),
 				s.Gap(12),
 			).Children(func() {
-				// 动态估算正文高度：有原文或签名时保持紧凑舒适的输入起步高度，随输入内容自然延展
+				// 动态估算正文高度：无签名与原文时自动铺满剩余画布，有原文或签名时保持紧凑起步高度并随输入自然延展
 				showSigBlock := myui.NewMemo(func() bool {
 					return m.composeSigEnabled.Get() && strings.TrimSpace(m.composeSigText.Get()) != ""
+				})
+				isStandaloneBody := myui.NewMemo(func() bool {
+					return !showSigBlock.Get() && !(hasQuote.Get() && m.composeIncludeQuote.Get())
 				})
 				useRichEditor := myui.NewMemo(func() bool {
 					return m.composeEditorCapable || m.composeEditorView.Get() != nil
@@ -838,7 +842,13 @@ func renderComposeDialog(m *MailModel) {
 				myui.Show(useRichEditor, func() {
 					myui.Box().Style(
 						s.Width(s.Fill),
-						s.Height(func() s.Length { return s.Px(editorHeight.Get()) }),
+						s.MinHeight(func() s.Length { return s.Px(editorHeight.Get()) }),
+						s.Grow(func() float32 {
+							if isStandaloneBody.Get() {
+								return 1
+							}
+							return 0
+						}),
 						s.Background(uiCardBg()),
 					).Children(func() {
 						myui.DynamicOn(m.composeEditorView.Get, func(wv *mygo.WebView) {
@@ -855,7 +865,13 @@ func renderComposeDialog(m *MailModel) {
 						}).
 						Style(
 							s.Width(s.Fill),
-							s.Height(func() s.Length { return s.Px(bodyHeight.Get()) }),
+							s.MinHeight(func() s.Length { return s.Px(bodyHeight.Get()) }),
+							s.Grow(func() float32 {
+								if isStandaloneBody.Get() {
+									return 1
+								}
+								return 0
+							}),
 							s.Padding(2, 0),
 							s.Background(s.Transparent),
 							s.FontSize(14),

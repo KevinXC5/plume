@@ -261,7 +261,7 @@ func (mw *managedComposeEditorWebView) createWebViewOnMain(dark, smartisan bool)
 	if mw.win == nil || mw.win.IsDestroyed() {
 		return nil, os.ErrClosed
 	}
-	bgExpr := "light-dark(#FFFFFF, #1A1B1E)"
+	bgExpr := "light-dark(#FFFFFF, #202226)"
 	if smartisan {
 		bgExpr = "light-dark(#FFFFFF, #25262A)"
 	}
@@ -529,14 +529,14 @@ const composeEditorDocTemplate = `<!doctype html>
     --code-bg: #F3F4F6;
   }
   html.dark {
-    --bg: #1A1B1E;
+    --bg: #202226;
     --fg: #E6E8EE;
     --muted: #7C8496;
     --border: #3A3F4B;
-    --subtle-bg: #23252C;
+    --subtle-bg: #262930;
     --accent: #60A5FA;
     --quote-border: #4F5B78;
-    --code-bg: #262932;
+    --code-bg: #2A2D36;
   }
   html.dark.smartisan {
     --bg: #25262A;
@@ -545,6 +545,8 @@ const composeEditorDocTemplate = `<!doctype html>
   html, body {
     margin: 0;
     padding: 0;
+    min-height: 100%;
+    height: 100%;
     background: var(--bg);
     color: var(--fg);
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -1366,6 +1368,23 @@ const composeEditorDocTemplate = `<!doctype html>
       pushSyncNow();
     }, 60);
   }
+
+  // 点击编辑器下方的空白画布时自动将光标聚焦到正文末尾，实现整块正文区无死角可输入
+  document.addEventListener('mousedown', (e) => {
+    if (e.target === document.documentElement || e.target === document.body) {
+      e.preventDefault();
+      editor.focus();
+      const sel = window.getSelection();
+      if (sel) {
+        const r = document.createRange();
+        r.selectNodeContents(editor);
+        r.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(r);
+      }
+      saveSelection();
+    }
+  });
 
   // 富文本粘贴：支持剪贴板截图、表格/Word/网页富文本 HTML、与 Shift 纯文本粘贴
   editor.addEventListener('paste', (e) => {
