@@ -76,6 +76,29 @@ func DecodeHeader(raw string) string {
 	return decoded
 }
 
+// DecodeCharsetBytes 按指定字符集将原始文本字节流解码为 UTF-8 字符串，
+// 兼容 GBK / GB18030 / Big5 等中文编码，并在未声明字符集且非合法 UTF-8 时回退 GB18030。
+func DecodeCharsetBytes(raw []byte, charsetName string) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	cs := strings.ToLower(strings.TrimSpace(charsetName))
+	if cs != "" && cs != "utf-8" && cs != "utf8" && cs != "us-ascii" && cs != "ascii" {
+		if r, err := charset.Reader(cs, bytes.NewReader(raw)); err == nil && r != nil {
+			if decoded, rerr := io.ReadAll(r); rerr == nil && len(decoded) > 0 {
+				return string(decoded)
+			}
+		}
+	}
+	if utf8.Valid(raw) {
+		return string(raw)
+	}
+	if decoded, err := simplifiedchinese.GB18030.NewDecoder().Bytes(raw); err == nil && len(decoded) > 0 {
+		return string(decoded)
+	}
+	return string(raw)
+}
+
 // ParseAddress 解析 "姓名 <email@example.com>" 为展示名与纯邮箱地址。
 func ParseAddress(raw string) (name, email string) {
 	trimmed := strings.TrimSpace(raw)
@@ -192,15 +215,16 @@ func ParseAddressList(raw string) []string {
 
 // ParsedBody 保存解析完整 MIME 邮件后的正文、内联图片、附件元数据、引用关系及原始邮件头中的发件人兜底信息。
 type ParsedBody struct {
-	Text        string
-	HTML        string
-	Attachments []Attachment
-	InlineData  map[string]string // cid -> data:mime;base64,...
-	FromName    string
-	FromEmail   string
-	MessageID   string
-	InReplyTo   string
-	References  []string
+	Text                 string
+	HTML                 string
+	Attachments          []Attachment
+	InlineData           map[string]string // cid -> data:mime;base64,...
+	CompleteTextSections map[string]bool   // 已确认完整读到 MIME 分段边界的非附件文本分段（如 "1.1"、"1.2"）
+	FromName             string
+	FromEmail            string
+	MessageID            string
+	InReplyTo            string
+	References           []string
 }
 
 // NormalizeMessageIDToken 剥离 RFC 5322 Message-ID 外层尖括号与空白并统一小写，用于跨端稳定比对引用链。
@@ -419,28 +443,50 @@ func ParseMIMEBody(raw []byte) ParsedBody {
 	return res
 }
 
-func walkMIMEEntity(e *message.Entity, out *ParsedBody, candidates *[]mimePartCandidate, partIdx int, partPath []int, inRelated bool) {
+func walkMIMEEntity(e *message.Entity, out *ParsedBody, candidates *[]mimePartCandidate, partIdx int, partPath []int, inRelated bool) ([]string, bool) {
 	ct, params, _ := e.Header.ContentType()
 	ct = strings.ToLower(strings.TrimSpace(ct))
 
 	if mr := e.MultipartReader(); mr != nil {
 		childRelated := inRelated || ct == "multipart/related"
 		idx := 0
+		var (
+			allComplete  []string
+			prevSections []string
+			prevClean    bool
+		)
+		commitPrev := func() {
+			if prevClean && len(prevSections) > 0 {
+				if out.CompleteTextSections == nil {
+					out.CompleteTextSections = make(map[string]bool)
+				}
+				for _, sec := range prevSections {
+					out.CompleteTextSections[sec] = true
+				}
+				allComplete = append(allComplete, prevSections...)
+			}
+			prevSections = nil
+			prevClean = false
+		}
 		for {
 			p, err := mr.NextPart()
 			if err == io.EOF {
-				break
+				// 抵达合法的 multipart 闭合边界，确认上一个子段完整未截断
+				commitPrev()
+				return allComplete, true
 			}
 			if err != nil && !message.IsUnknownCharset(err) {
-				break
+				// 原始字节流在当前位置截断，不能把上一个子段标记为完整
+				return allComplete, false
 			}
+			// 已进入下一子段，说明上一个子段已完整抵达其结束边界
+			commitPrev()
 			if p != nil {
 				idx++
 				childPath := append(slices.Clone(partPath), idx)
-				walkMIMEEntity(p, out, candidates, partIdx*100+idx, childPath, childRelated)
+				prevSections, prevClean = walkMIMEEntity(p, out, candidates, partIdx*100+idx, childPath, childRelated)
 			}
 		}
-		return
 	}
 
 	if ct == "" {
@@ -456,7 +502,12 @@ func walkMIMEEntity(e *message.Entity, out *ParsedBody, candidates *[]mimePartCa
 	cid := strings.Trim(strings.TrimSpace(e.Header.Get("Content-ID")), "<>")
 	cloc := strings.TrimSpace(e.Header.Get("Content-Location"))
 
-	data, _ := io.ReadAll(io.LimitReader(e.Body, 12<<20)) // 单 part 保护上限 12 MiB
+	const maxPartBytes = 12 << 20 // 单 part 保护上限 12 MiB
+	data, readErr := io.ReadAll(io.LimitReader(e.Body, maxPartBytes+1))
+	hitLimit := len(data) > maxPartBytes
+	if hitLimit {
+		data = data[:maxPartBytes]
+	}
 
 	isAttachmentOrResource := disp == "attachment" ||
 		(filename != "" && ct != "text/plain" && ct != "text/html") ||
@@ -478,19 +529,26 @@ func walkMIMEEntity(e *message.Entity, out *ParsedBody, candidates *[]mimePartCa
 			inRelated:       inRelated,
 			data:            data,
 		})
-		return
+		return nil, readErr == nil && !hitLimit
 	}
 
+	captured := false
 	switch ct {
 	case "text/plain":
 		if out.Text == "" {
 			out.Text = strings.TrimSpace(string(data))
+			captured = true
 		}
 	case "text/html":
 		if out.HTML == "" {
 			out.HTML = strings.TrimSpace(string(data))
+			captured = true
 		}
 	}
+	if captured && len(partPath) > 0 && readErr == nil && !hitLimit {
+		return []string{formatIMAPPartPath(partPath)}, true
+	}
+	return nil, readErr == nil && !hitLimit
 }
 
 // resolveImageContentType 返回有效的 image/* MIME 类型，兼容部分客户端将内嵌图片标为 application/octet-stream 的情况。

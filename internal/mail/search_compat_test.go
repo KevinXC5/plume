@@ -3,6 +3,7 @@ package mail
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"mime"
 	"net"
@@ -438,4 +439,294 @@ func TestIMAPSearchBogusFullMailboxAndNonASCIIEnvelopeFallback(t *testing.T) {
 			t.Fatal("Gmail / iCloud 等标准邮箱应直走原生 UTF-8 搜索")
 		}
 	})
+}
+
+func TestSearchTruncatedAttachmentAndTargetedTextPartVerification(t *testing.T) {
+	// 1. 构造带大附件邮件：Part 1 (multipart/alternative) 的 1.1 text/plain 与 1.2 text/html 均在前 64 KiB 内完整结束，
+	//    Part 2 为 1.3 MB Word 附件，在 64 KiB 处截断。
+	var rawBuf strings.Builder
+	rawBuf.WriteString("From: =?UTF-8?B?6ZmG56eR?= <ops@example.org>\r\n")
+	rawBuf.WriteString("Subject: =?UTF-8?B?5Zub5bedNUfovajkuqTlubPlj7Dpg6jnvbI=?=\r\n")
+	rawBuf.WriteString("MIME-Version: 1.0\r\n")
+	rawBuf.WriteString("Content-Type: multipart/mixed; boundary=\"MIXED\"\r\n\r\n")
+	rawBuf.WriteString("--MIXED\r\n")
+	rawBuf.WriteString("Content-Type: multipart/alternative; boundary=\"ALT\"\r\n\r\n")
+	rawBuf.WriteString("--ALT\r\n")
+	rawBuf.WriteString("Content-Type: text/plain; charset=UTF-8\r\n\r\n")
+	rawBuf.WriteString("各位领导、同事好：已完成平台部署工作，请进一步推进交付，谢谢。\r\n")
+	rawBuf.WriteString("--ALT\r\n")
+	rawBuf.WriteString("Content-Type: text/html; charset=UTF-8\r\n\r\n")
+	rawBuf.WriteString("<p>各位领导、同事好：已完成平台部署工作，请进一步推进交付，谢谢。</p>\r\n")
+	rawBuf.WriteString("--ALT--\r\n")
+	rawBuf.WriteString("--MIXED\r\n")
+	rawBuf.WriteString("Content-Type: application/msword; name=\"deploy.doc\"\r\n")
+	rawBuf.WriteString("Content-Disposition: attachment; filename=\"deploy.doc\"\r\n")
+	rawBuf.WriteString("Content-Transfer-Encoding: base64\r\n\r\n")
+	rawBuf.WriteString(strings.Repeat("QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB\r\n", 2000))
+	truncatedRaw := []byte(rawBuf.String()[:imapSearchPartialBodyBytes])
+
+	parsed := ParseMIMEBody(truncatedRaw)
+	if !parsed.CompleteTextSections["1.1"] || !parsed.CompleteTextSections["1.2"] {
+		t.Fatalf("附件前的完整文本分段应被识别为 CompleteTextSections，实际=%v", parsed.CompleteTextSections)
+	}
+
+	bsWithAttachment := &imap.BodyStructureMultiPart{
+		Subtype: "mixed",
+		Children: []imap.BodyStructure{
+			&imap.BodyStructureMultiPart{
+				Subtype: "alternative",
+				Children: []imap.BodyStructure{
+					&imap.BodyStructureSinglePart{Type: "text", Subtype: "plain", Params: map[string]string{"charset": "UTF-8"}, Size: 120},
+					&imap.BodyStructureSinglePart{Type: "text", Subtype: "html", Params: map[string]string{"charset": "UTF-8"}, Size: 160},
+				},
+			},
+			&imap.BodyStructureSinglePart{
+				Type:     "application",
+				Subtype:  "msword",
+				Encoding: "base64",
+				Size:     1300000,
+				Extended: &imap.BodyStructureSinglePartExt{
+					Disposition: &imap.BodyStructureDisposition{Value: "attachment", Params: map[string]string{"filename": "deploy.doc"}},
+				},
+			},
+		},
+	}
+
+	if missing := missingBodyTextParts(bsWithAttachment, parsed.CompleteTextSections); len(missing) != 0 {
+		t.Fatalf("所有文本分段已在前 64 KiB 完整解出时，不应有缺失文本分段，实际=%+v", missing)
+	}
+	msgUnrelated := Message{
+		Subject:       "四川5G轨交企业平台项目完成部署",
+		Snippet:       BuildSnippet("", parsed.Text, parsed.HTML),
+		BodyText:      parsed.Text,
+		BodyHTML:      parsed.HTML,
+		BodyTruncated: true,
+	}
+	if verifyFetchedSearchMatch(msgUnrelated, "搬家", SearchFieldAll, nil) {
+		t.Fatal("带大附件但正文不含关键词的邮件绝不应通过本地搜索核验")
+	}
+	if verifyFetchedSearchMatch(msgUnrelated, "搬家", SearchFieldBody, nil) {
+		t.Fatal("正文模式下带大附件但正文不含关键词的邮件绝不应通过本地搜索核验")
+	}
+	// 零网络请求验证：即使 c 为 nil，因为缺失分段为空，fetchAndVerifyTruncatedBodyLocked 应直接返回 false 而不会触发网络请求
+	if fetchAndVerifyTruncatedBodyLocked(context.Background(), nil, nil, 1, bsWithAttachment, parsed.CompleteTextSections, &msgUnrelated, "搬家", SearchFieldBody, nil) {
+		t.Fatal("文本分段完整的带附件无关邮件应零流量直接淘汰")
+	}
+
+	// 2. 场景：前 64 KiB 被内嵌大图占满，真正包含「搬家」的 text/plain 位于 Part 2（Base64 编码），
+	//    fetchAndVerifyTruncatedBodyLocked 应只拉取 Part 2 解码核验并精准命中。
+	hitPartB64 := base64.StdEncoding.EncodeToString([]byte("通知：下周五安排部门整体搬家，请提前打包个人物品。"))
+	missPartB64 := base64.StdEncoding.EncodeToString([]byte("通知：下周五安排常规设备巡检，请提前做好记录。"))
+
+	clientConn, serverConn := net.Pipe()
+	done := make(chan struct{})
+	var fetchedCmds []string
+	var cmdMu sync.Mutex
+	go func() {
+		defer close(done)
+		defer serverConn.Close()
+		r := bufio.NewReader(serverConn)
+		w := bufio.NewWriter(serverConn)
+		_, _ = fmt.Fprintf(w, "* OK [CAPABILITY IMAP4rev1] Mock Ready\r\n")
+		_ = w.Flush()
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			line = strings.TrimRight(line, "\r\n")
+			parts := strings.SplitN(line, " ", 2)
+			if len(parts) < 2 {
+				continue
+			}
+			tag, rest := parts[0], parts[1]
+			upper := strings.ToUpper(rest)
+			if strings.HasPrefix(upper, "FETCH ") {
+				cmdMu.Lock()
+				fetchedCmds = append(fetchedCmds, rest)
+				cmdMu.Unlock()
+				fields := strings.Fields(rest)
+				seq, _ := strconv.Atoi(fields[1])
+				payload := missPartB64
+				if seq == 1 {
+					payload = hitPartB64
+				}
+				_, _ = fmt.Fprintf(w, "* %d FETCH (BODY[2] {%d}\r\n%s)\r\n%s OK FETCH completed\r\n", seq, len(payload), payload, tag)
+			} else if strings.HasPrefix(upper, "LOGOUT") {
+				_, _ = fmt.Fprintf(w, "* BYE\r\n%s OK LOGOUT\r\n", tag)
+				_ = w.Flush()
+				return
+			} else {
+				_, _ = fmt.Fprintf(w, "%s OK done\r\n", tag)
+			}
+			_ = w.Flush()
+		}
+	}()
+	c := imapclient.New(clientConn, nil)
+	if err := c.WaitGreeting(); err != nil {
+		t.Fatalf("等待 greeting 失败: %v", err)
+	}
+	defer func() {
+		_ = c.Close()
+		<-done
+	}()
+
+	bsImageBeforeText := &imap.BodyStructureMultiPart{
+		Subtype: "mixed",
+		Children: []imap.BodyStructure{
+			&imap.BodyStructureSinglePart{Type: "image", Subtype: "png", Encoding: "base64", Size: 200000},
+			&imap.BodyStructureSinglePart{Type: "text", Subtype: "plain", Encoding: "base64", Params: map[string]string{"charset": "UTF-8"}, Size: uint32(len(hitPartB64))},
+		},
+	}
+
+	msgHit := Message{Subject: "下周安排", BodyTruncated: true}
+	if !fetchAndVerifyTruncatedBodyLocked(context.Background(), c, clientConn, 1, bsImageBeforeText, nil, &msgHit, "搬家", SearchFieldBody, nil) {
+		t.Fatal("落在 64 KiB 之后且真包含「搬家」的文本分段应定向拉取核验命中")
+	}
+	if !strings.Contains(msgHit.BodyText, "搬家") || !strings.Contains(msgHit.Snippet, "搬家") {
+		t.Fatalf("命中后应补齐正文与摘要以便高亮展示，BodyText=%q Snippet=%q", msgHit.BodyText, msgHit.Snippet)
+	}
+
+	msgMiss := Message{Subject: "下周安排", BodyTruncated: true}
+	if fetchAndVerifyTruncatedBodyLocked(context.Background(), c, clientConn, 2, bsImageBeforeText, nil, &msgMiss, "搬家", SearchFieldBody, nil) {
+		t.Fatal("落在 64 KiB 之后但不包含「搬家」的文本分段核验后应被淘汰")
+	}
+
+	cmdMu.Lock()
+	defer cmdMu.Unlock()
+	if len(fetchedCmds) != 2 ||
+		!strings.Contains(strings.ToUpper(fetchedCmds[0]), "BODY.PEEK[2]") ||
+		strings.Contains(fetchedCmds[0], "<0.") {
+		t.Fatalf("常规大小文本分段应发送标准 BODY.PEEK[2]（不附带部分偏移）并跳过图片/附件，实际命令=%v", fetchedCmds)
+	}
+}
+
+func TestIMAPSearchShortQueryBogusFullMailboxBodyDropped(t *testing.T) {
+	// 模拟企业邮对 2 字中文「搬家」的 SEARCH TEXT/BODY 异常返回全箱 25 封无关邮件，
+	// 抽样最新 3 封严格核验 0 命中后应立即判定 bogus 并丢弃。
+	clientConn, serverConn := net.Pipe()
+	done := make(chan struct{})
+	const total = 25
+
+	var sampleBody strings.Builder
+	sampleBody.WriteString("From: ops@example.org\r\n")
+	sampleBody.WriteString("Subject: Routine Notice\r\n")
+	sampleBody.WriteString("MIME-Version: 1.0\r\n")
+	sampleBody.WriteString("Content-Type: text/plain; charset=UTF-8\r\n\r\n")
+	sampleBody.WriteString("常规系统部署通知，已完成验证。")
+	sampleRaw := sampleBody.String()
+
+	go func() {
+		defer close(done)
+		defer serverConn.Close()
+		r := bufio.NewReader(serverConn)
+		w := bufio.NewWriter(serverConn)
+		_, _ = fmt.Fprintf(w, "* OK [CAPABILITY IMAP4rev1] Mock Ready\r\n")
+		_ = w.Flush()
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			line = strings.TrimRight(line, "\r\n")
+			for strings.HasSuffix(line, "}") {
+				open := strings.LastIndexByte(line, '{')
+				if open < 0 {
+					break
+				}
+				sizeStr := strings.TrimSuffix(line[open+1:len(line)-1], "+")
+				n, perr := strconv.Atoi(sizeStr)
+				if perr != nil || n < 0 {
+					break
+				}
+				if !strings.HasSuffix(line, "+}") {
+					_, _ = fmt.Fprintf(w, "+ Ready\r\n")
+					_ = w.Flush()
+				}
+				lit := make([]byte, n)
+				for off := 0; off < n; {
+					k, rerr := r.Read(lit[off:])
+					if rerr != nil {
+						return
+					}
+					off += k
+				}
+				restLine, rerr := r.ReadString('\n')
+				if rerr != nil {
+					return
+				}
+				line = line[:open] + string(lit) + strings.TrimRight(restLine, "\r\n")
+			}
+			parts := strings.SplitN(line, " ", 2)
+			if len(parts) < 2 {
+				continue
+			}
+			tag, rest := parts[0], parts[1]
+			upper := strings.ToUpper(rest)
+			switch {
+			case strings.HasPrefix(upper, "SEARCH "):
+				nums := make([]string, total)
+				for i := 0; i < total; i++ {
+					nums[i] = strconv.Itoa(i + 1)
+				}
+				_, _ = fmt.Fprintf(w, "* SEARCH %s\r\n%s OK SEARCH completed\r\n", strings.Join(nums, " "), tag)
+			case strings.HasPrefix(upper, "FETCH "):
+				fields := strings.Fields(rest)
+				seqs := parseMockSeqRange(fields[1], total)
+				for _, seq := range seqs {
+					_, _ = fmt.Fprintf(w,
+						`* %d FETCH (UID %d RFC822.SIZE %d ENVELOPE ("Mon, 01 Dec 2026 10:00:00 +0800" "Routine Notice" (("Ops" NIL "ops" "example.org")) NIL NIL NIL NIL NIL NIL "<m%d@example.org>") BODY[]<0> {%d}`+"\r\n%s)\r\n",
+						seq, seq+1000, len(sampleRaw), seq, len(sampleRaw), sampleRaw,
+					)
+				}
+				_, _ = fmt.Fprintf(w, "%s OK FETCH completed\r\n", tag)
+			case strings.HasPrefix(upper, "LOGOUT"):
+				_, _ = fmt.Fprintf(w, "* BYE\r\n%s OK LOGOUT\r\n", tag)
+				_ = w.Flush()
+				return
+			default:
+				_, _ = fmt.Fprintf(w, "%s OK done\r\n", tag)
+			}
+			_ = w.Flush()
+		}
+	}()
+
+	c := imapclient.New(clientConn, nil)
+	if err := c.WaitGreeting(); err != nil {
+		t.Fatalf("等待 greeting 失败: %v", err)
+	}
+	defer func() {
+		_ = c.Close()
+		<-done
+	}()
+
+	nums, bogus := searchMailboxBodyLocked(context.Background(), c, clientConn, "me@example.org", "INBOX", total, "搬家", SearchFieldBody)
+	if !bogus || len(nums) != 0 {
+		t.Fatalf("2 字中文短词全箱异常响应抽样 0 命中后应判定 bogus 并丢弃，got nums=%v bogus=%v", nums, bogus)
+	}
+}
+
+func TestSearchMultiTokenANDConsistency(t *testing.T) {
+	msg := Message{
+		FromName:  "蒋艳",
+		FromEmail: "jiangyan@example.org",
+		Subject:   "开放平台部D2A搬家计划方案",
+		BodyText:  "第一批次安排在周五完成搬迁与工位布置。",
+		BodyHTML:  "<div>第一批次安排在周五完成搬迁与工位布置，补充说明：门禁卡同步更新。</div>",
+		Attachments: []Attachment{
+			{ID: "a1", Filename: "D2A搬家楼层分布方案.xlsx", Size: 4096},
+		},
+	}
+	if !MessageMatchesSearchField(msg, "搬家 方案", SearchFieldSubject) {
+		t.Fatal("多词主题搜索应按 AND 精准命中「开放平台部D2A搬家计划方案」")
+	}
+	if MessageMatchesSearchField(msg, "搬家 预算", SearchFieldSubject) {
+		t.Fatal("多词主题搜索缺少任一词时不应命中")
+	}
+	if !MessageMatchesSearchField(msg, "门禁卡 布置", SearchFieldBody) {
+		t.Fatal("正文搜索应同时覆盖仅存在于 HTML 正文中的词并按 AND 命中")
+	}
+	if !MessageMatchesSearchField(msg, "D2A 方案", SearchFieldAttachment) {
+		t.Fatal("多词附件名搜索应按 AND 精准命中")
+	}
 }

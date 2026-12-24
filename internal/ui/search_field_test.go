@@ -99,6 +99,27 @@ func TestSearchFieldSelectorAndContactSuggestionZeroViolations(t *testing.T) {
 		t.Fatalf("按发件人搜索「林晨」应仅命中 m-from 且过滤无关远端脏数据，实际=%+v", gotFrom)
 	}
 
+	// 3b. 切到「正文」和「全部」：正文已完整加载且不含关键词的无关邮件，同样不得被远端脏命中放行
+	m.remoteSearchQuery.Set("林晨")
+	m.remoteSearchField.Set(mail.SearchFieldBody)
+	m.remoteSearchHits.Set(map[string]bool{"m-unrelated": true})
+	m.SetSearchField(mail.SearchFieldBody)
+	tt.Advance(100 * time.Millisecond)
+	if gotBody := m.filteredMessages.Peek(); len(gotBody) != 0 {
+		t.Fatalf("正文模式下正文已完整且不含关键词的无关邮件不得被远端脏命中放行，实际=%+v", gotBody)
+	}
+
+	m.remoteSearchQuery.Set("林晨")
+	m.remoteSearchField.Set(mail.SearchFieldAll)
+	m.remoteSearchHits.Set(map[string]bool{"m-unrelated": true})
+	m.SetSearchField(mail.SearchFieldAll)
+	tt.Advance(100 * time.Millisecond)
+	for _, item := range m.filteredMessages.Peek() {
+		if item.ID == "m-unrelated" {
+			t.Fatal("全部模式下正文已完整且不含关键词的无关邮件不得被远端脏命中放行")
+		}
+	}
+
 	// 4. 切到「收件人」与「主题」
 	m.SetSearchField(mail.SearchFieldTo)
 	tt.Advance(100 * time.Millisecond)

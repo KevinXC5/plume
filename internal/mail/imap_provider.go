@@ -1033,8 +1033,17 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 						}
 						batchMsgs := make([]Message, 0, len(fetched))
 						for _, item := range fetched {
-							msg := p.convertIMAPMessage(item, bodySection, partialLimit, targetBox, folderRole)
-							if !verifyFetchedSearchMatch(msg, item.RFC822Size, partialLimit, q, searchField, opts.AltQueries, trustTruncatedBody) {
+							msg, completeTextSecs := p.convertIMAPMessageWithMeta(item, bodySection, partialLimit, targetBox, folderRole)
+							matched := verifyFetchedSearchMatch(msg, q, searchField, opts.AltQueries)
+							if !matched && trustTruncatedBody &&
+								(searchField == SearchFieldAll || searchField == SearchFieldBody) &&
+								msg.BodyTruncated {
+								matched = fetchAndVerifyTruncatedBodyLocked(
+									ctx, c, conn, item.SeqNum, item.BodyStructure, completeTextSecs,
+									&msg, q, searchField, opts.AltQueries,
+								)
+							}
+							if !matched {
 								continue
 							}
 							batchMsgs = append(batchMsgs, msg)
@@ -1535,20 +1544,239 @@ func searchEnvelopeScanLimit(role FolderRole) uint32 {
 	}
 }
 
-// verifyFetchedSearchMatch 对拉回的候选邮件做二次字段核验：
-// - 头字段（发件人/收件人/主题/附件）拥有完整元数据，100% 严格核验，杜绝服务端返回脏序号污染列表；
-// - 正文/全字段在可信正文命中且因 64 KiB 部分拉取被截断时允许放行，避免误杀长邮件后半段命中。
-func verifyFetchedSearchMatch(msg Message, rfc822Size, partialLimit int64, q string, field SearchField, altQueries []string, trustTruncatedBody bool) bool {
-	if MessageMatchesSearchField(msg, q, field, altQueries...) {
-		return true
+const (
+	imapSearchVerifyPartMaxBytes  = 1 << 20 // 定向文本正文核验单分段上限 1 MiB（跳过附件与内嵌图片）
+	imapSearchVerifyTotalMaxBytes = 2 << 20 // 单封邮件定向文本正文核验累计上限 2 MiB
+	imapSearchVerifyMaxParts      = 4       // 单封邮件最多补拉 4 个缺失文本分段
+)
+
+type imapTextPartSpec struct {
+	partPath  []int
+	section   string
+	mediaType string
+	encoding  string
+	charset   string
+	size      uint32
+}
+
+// collectBodyTextParts 从 IMAP BODYSTRUCTURE 中提取所有非附件文字正文分段（text/plain 与 text/html）。
+func collectBodyTextParts(bs imap.BodyStructure) []imapTextPartSpec {
+	if bs == nil {
+		return nil
 	}
-	f := NormalizeSearchField(field)
-	if trustTruncatedBody && (f == SearchFieldAll || f == SearchFieldBody) {
-		if msg.BodyTruncated || (partialLimit > 0 && rfc822Size > partialLimit) {
+	var out []imapTextPartSpec
+	bs.Walk(func(path []int, part imap.BodyStructure) bool {
+		sp, ok := part.(*imap.BodyStructureSinglePart)
+		if !ok {
 			return true
 		}
+		ct := strings.ToLower(strings.TrimSpace(sp.MediaType()))
+		if ct == "" {
+			ct = "text/plain"
+		}
+		if ct != "text/plain" && ct != "text/html" {
+			return true
+		}
+		if d := sp.Disposition(); d != nil && strings.EqualFold(strings.TrimSpace(d.Value), "attachment") {
+			return true
+		}
+		secPath := slices.Clone(path)
+		if len(secPath) == 0 {
+			secPath = []int{1}
+		}
+		cs := ""
+		for k, v := range sp.Params {
+			if strings.EqualFold(k, "charset") {
+				cs = strings.TrimSpace(v)
+				break
+			}
+		}
+		out = append(out, imapTextPartSpec{
+			partPath:  secPath,
+			section:   formatIMAPPartPath(secPath),
+			mediaType: ct,
+			encoding:  sp.Encoding,
+			charset:   cs,
+			size:      sp.Size,
+		})
+		return true
+	})
+	return out
+}
+
+// missingBodyTextParts 返回尚未在前 64 KiB 完整解出的正文文本分段；
+// 若全部文本分段已在前 64 KiB 完整读到 MIME 边界（例如带大附件的普通邮件），返回空切片，无需任何额外网络请求。
+func missingBodyTextParts(bs imap.BodyStructure, completeSections map[string]bool) []imapTextPartSpec {
+	parts := collectBodyTextParts(bs)
+	if len(parts) == 0 {
+		return nil
 	}
-	return false
+	var missing []imapTextPartSpec
+	for _, sp := range parts {
+		if !completeSections[sp.section] {
+			missing = append(missing, sp)
+		}
+	}
+	return missing
+}
+
+// verifyFetchedSearchMatch 对拉回的候选邮件执行严格字段核验，严禁仅因邮件体积/附件超 64 KiB 而免检放行。
+func verifyFetchedSearchMatch(msg Message, q string, field SearchField, altQueries []string) bool {
+	return MessageMatchesSearchField(msg, q, field, altQueries...)
+}
+
+// fetchAndVerifyTruncatedBodyLocked 仅在邮件的文字正文分段确实未在前 64 KiB 完整读出时，
+// 通过 BODY.PEEK[partPath] 定向拉取缺失文本分段（完全跳过大附件与内嵌图）并严格核验是否命中关键词。
+func fetchAndVerifyTruncatedBodyLocked(
+	ctx context.Context,
+	c *imapclient.Client,
+	conn deadlineCloser,
+	seqNum uint32,
+	bs imap.BodyStructure,
+	completeTextSections map[string]bool,
+	msg *Message,
+	q string,
+	field SearchField,
+	altQueries []string,
+) bool {
+	if msg == nil || seqNum == 0 || ctx.Err() != nil {
+		return false
+	}
+
+	var specs []imapTextPartSpec
+	if bs != nil {
+		specs = missingBodyTextParts(bs, completeTextSections)
+		if len(specs) == 0 {
+			// 所有文字正文分段已在前 64 KiB 内完整读出，仅附件/图片被截断，零额外流量直接淘汰
+			return false
+		}
+	} else {
+		// 极少数不返回 BODYSTRUCTURE 的老旧服务器兜底仅拉取第 1 分段前 512 KiB
+		specs = []imapTextPartSpec{{
+			partPath:  []int{1},
+			section:   "1",
+			mediaType: "text/plain",
+		}}
+	}
+
+	type fetchPartReq struct {
+		spec imapTextPartSpec
+		sec  *imap.FetchItemBodySection
+	}
+	var (
+		reqs      []fetchPartReq
+		sections  []*imap.FetchItemBodySection
+		budgetRem = int64(imapSearchVerifyTotalMaxBytes)
+	)
+	for _, sp := range specs {
+		if len(reqs) >= imapSearchVerifyMaxParts || budgetRem <= 0 {
+			break
+		}
+		partLimit := int64(imapSearchVerifyPartMaxBytes)
+		if bs == nil {
+			partLimit = 512 * 1024
+		}
+		if partLimit > budgetRem {
+			partLimit = budgetRem
+		}
+		sec := &imap.FetchItemBodySection{
+			Part: sp.partPath,
+			Peek: true,
+		}
+		// 仅当未返回 BODYSTRUCTURE、未标明大小或单分段超出上限时才附带部分偏移参数，
+		// 常规文本分段直接发送标准 BODY.PEEK[part] 以兼容老旧企业邮服务器。
+		if bs == nil || sp.size == 0 || int64(sp.size) > partLimit {
+			sec.Partial = &imap.SectionPartial{Offset: 0, Size: partLimit}
+		}
+		reqs = append(reqs, fetchPartReq{spec: sp, sec: sec})
+		sections = append(sections, sec)
+		if bs != nil && sp.size > 0 && int64(sp.size) < partLimit {
+			budgetRem -= int64(sp.size)
+		} else {
+			budgetRem -= partLimit
+		}
+	}
+	if len(sections) == 0 {
+		return false
+	}
+
+	var seqSet imap.SeqSet
+	seqSet.AddNum(seqNum)
+	applyConnDeadline(ctx, conn, 10*time.Second)
+	items, err := collectFetchSafe(ctx, c.Fetch(seqSet, &imap.FetchOptions{
+		BodySection: sections,
+	}))
+	if err != nil || len(items) == 0 {
+		return false
+	}
+
+	var extraPlainParts []string
+	var extraHTML string
+	for _, req := range reqs {
+		rawPart := items[0].FindBodySection(req.sec)
+		if len(rawPart) == 0 {
+			continue
+		}
+		decoded, derr := decodeIMAPPartBytes(rawPart, req.spec.encoding, imapSearchVerifyPartMaxBytes)
+		if derr != nil || len(decoded) == 0 {
+			continue
+		}
+		text := DecodeCharsetBytes(decoded, req.spec.charset)
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		if req.spec.mediaType == "text/html" {
+			if extraHTML == "" {
+				extraHTML = text
+			}
+			if plain := HTMLToPlainText(text); plain != "" {
+				extraPlainParts = append(extraPlainParts, plain)
+			}
+		} else {
+			extraPlainParts = append(extraPlainParts, strings.TrimSpace(text))
+		}
+	}
+	if len(extraPlainParts) == 0 && extraHTML == "" {
+		return false
+	}
+
+	probe := *msg
+	joinedExtra := strings.Join(extraPlainParts, "\n")
+	if joinedExtra != "" {
+		if probe.BodyText == "" {
+			probe.BodyText = joinedExtra
+		} else if !strings.Contains(probe.BodyText, joinedExtra) {
+			probe.BodyText = probe.BodyText + "\n" + joinedExtra
+		}
+	}
+	if probe.BodyHTML == "" && extraHTML != "" {
+		probe.BodyHTML = extraHTML
+	}
+	if !MessageMatchesSearchField(probe, q, field, altQueries...) {
+		return false
+	}
+
+	// 核验真命中后把补齐的正文写回 msg，便于搜索结果高亮上下文并写入本地 FTS5
+	msg.BodyText = probe.BodyText
+	if msg.BodyHTML == "" && extraHTML != "" {
+		msg.BodyHTML = extraHTML
+	}
+	msg.Snippet = BuildSnippet("", msg.BodyText, msg.BodyHTML)
+	return true
+}
+
+func splitRawSearchTerms(raw string) []string {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // supportsReliableUTF8Search 判断服务端是否具备可靠的现代 UTF-8 SEARCH 能力；
@@ -1597,7 +1825,7 @@ func runSingleIMAPSearchLocked(
 	}
 	sort.Slice(nums, func(i, j int) bool { return nums[i] < nums[j] })
 
-	// 异常吐全箱检测：若返回条数达到总邮件数 90% 及以上，抽样拉最新 3 封 ENVELOPE 核验是否真命中
+	// 异常吐全箱检测：若返回条数达到总邮件数 90% 及以上，抽样拉最新 3 封核验是否真命中
 	if totalMsgs >= 20 && len(nums) >= int(totalMsgs)*9/10 {
 		if verifyHeader {
 			sampleN := 3
@@ -1629,9 +1857,100 @@ func runSingleIMAPSearchLocked(
 			log.Printf("[imap-search] %s (%s) %s SEARCH 异常返回全箱 (%d/%d)，已丢弃",
 				acctEmail, box, keyLabel, len(nums), totalMsgs)
 			return nil, false, true
+		} else {
+			// 1~2 字短词全文检索返回 90%+ 整箱时，抽样拉最新 3 封严格核验正文与信封，0 命中立即判定脏响应丢弃
+			sampleN := 3
+			if len(nums) < sampleN {
+				sampleN = len(nums)
+			}
+			var seqSet imap.SeqSet
+			seqSet.AddNum(nums[len(nums)-sampleN:]...)
+			sampleSec := &imap.FetchItemBodySection{
+				Peek:    true,
+				Partial: &imap.SectionPartial{Offset: 0, Size: imapSearchPartialBodyBytes},
+			}
+			applyConnDeadline(ctx, conn, 10*time.Second)
+			items, ferr := collectFetchSafe(ctx, c.Fetch(seqSet, &imap.FetchOptions{
+				UID:           true,
+				Envelope:      true,
+				RFC822Size:    true,
+				BodyStructure: &imap.FetchItemBodyStructure{Extended: true},
+				BodySection:   []*imap.FetchItemBodySection{sampleSec},
+			}))
+			if ferr == nil && len(items) > 0 {
+				matched := 0
+				for _, item := range items {
+					if sampleItemMatchesBodySearchLocked(ctx, c, conn, item, sampleSec, q, verifyField, altQueries) {
+						matched++
+						break
+					}
+				}
+				if matched == 0 {
+					log.Printf("[imap-search] %s (%s) %s SEARCH 短词异常返回全箱 (%d/%d) 且抽样 0 命中，已丢弃",
+						acctEmail, box, keyLabel, len(nums), totalMsgs)
+					return nil, false, true
+				}
+			}
 		}
 	}
 	return nums, true, false
+}
+
+// sampleItemMatchesBodySearchLocked 对全箱异常抽样拉回的单封候选邮件执行严格正文与信封核验。
+func sampleItemMatchesBodySearchLocked(
+	ctx context.Context,
+	c *imapclient.Client,
+	conn deadlineCloser,
+	item *imapclient.FetchMessageBuffer,
+	sec *imap.FetchItemBodySection,
+	q string,
+	field SearchField,
+	altQueries []string,
+) bool {
+	if item == nil {
+		return false
+	}
+	if NormalizeSearchField(field) == SearchFieldAll && envelopeMatchesSearch(item.Envelope, q, SearchFieldAll, altQueries) {
+		return true
+	}
+	raw := item.FindBodySection(sec)
+	var parsed ParsedBody
+	if len(raw) > 0 {
+		parsed = ParseMIMEBody(raw)
+	}
+	msg := Message{
+		Snippet:       BuildSnippet("", parsed.Text, parsed.HTML),
+		BodyText:      parsed.Text,
+		BodyHTML:      parsed.HTML,
+		BodyTruncated: int64(len(raw)) >= imapSearchPartialBodyBytes || (item.RFC822Size > 0 && int64(len(raw)) < item.RFC822Size),
+	}
+	if env := item.Envelope; env != nil {
+		msg.Subject = DecodeHeader(env.Subject)
+		msg.FromName, msg.FromEmail = resolveIMAPFrom(env, parsed)
+		for _, a := range env.To {
+			if a.Name != "" {
+				msg.To = append(msg.To, fmt.Sprintf("%s <%s>", DecodeHeader(a.Name), a.Addr()))
+			} else {
+				msg.To = append(msg.To, a.Addr())
+			}
+		}
+		for _, a := range env.Cc {
+			msg.Cc = append(msg.Cc, a.Addr())
+		}
+	}
+	if item.BodyStructure != nil {
+		msg.Attachments = mergeAttachmentsWithBodyStructure(item.BodyStructure, parsed.Attachments, parsed.HTML, parsed.InlineData, msg.BodyTruncated)
+	}
+	if verifyFetchedSearchMatch(msg, q, field, altQueries) {
+		return true
+	}
+	if msg.BodyTruncated {
+		return fetchAndVerifyTruncatedBodyLocked(
+			ctx, c, conn, item.SeqNum, item.BodyStructure, parsed.CompleteTextSections,
+			&msg, q, field, altQueries,
+		)
+	}
+	return false
 }
 
 // searchMailboxByFieldLocked 按 SearchField 发出最基础的单键 SEARCH（不使用嵌套 OR），
@@ -1662,9 +1981,15 @@ func searchMailboxByFieldLocked(
 	}
 
 	runHeader := func(key, val string, vf SearchField) (ok, bogus bool) {
-		crit := &imap.SearchCriteria{
-			Header: []imap.SearchCriteriaHeaderField{{Key: key, Value: val}},
+		terms := splitRawSearchTerms(val)
+		if len(terms) == 0 {
+			return true, false
 		}
+		headers := make([]imap.SearchCriteriaHeaderField, 0, len(terms))
+		for _, term := range terms {
+			headers = append(headers, imap.SearchCriteriaHeaderField{Key: key, Value: term})
+		}
+		crit := &imap.SearchCriteria{Header: headers}
 		res, ok, bogus := runSingleIMAPSearchLocked(ctx, c, conn, acctEmail, box, totalMsgs, key, crit, vf, true, q, altQueries)
 		if ok {
 			addNums(res)
@@ -1717,12 +2042,14 @@ func searchMailboxByFieldLocked(
 	case SearchFieldAttachment:
 		// 仅纯 ASCII 附件名尝试一次 TEXT 快搜，随后结合 BODYSTRUCTURE 精确核验/兜底
 		if isASCIIString(q) {
-			res, ok, bogus := runSingleIMAPSearchLocked(ctx, c, conn, acctEmail, box, totalMsgs, "TEXT",
-				&imap.SearchCriteria{Text: []string{q}}, SearchFieldAttachment, false, q, nil)
-			if ok {
-				addNums(res)
-			} else if bogus {
-				serverBroken = true
+			if terms := splitRawSearchTerms(q); len(terms) > 0 {
+				res, ok, bogus := runSingleIMAPSearchLocked(ctx, c, conn, acctEmail, box, totalMsgs, "TEXT",
+					&imap.SearchCriteria{Text: terms}, SearchFieldAttachment, false, q, nil)
+				if ok {
+					addNums(res)
+				} else if bogus {
+					serverBroken = true
+				}
 			}
 		}
 	default: // SearchFieldAll
@@ -1752,10 +2079,14 @@ func searchMailboxBodyLocked(
 	q string,
 	field SearchField,
 ) (nums []uint32, bogus bool) {
+	terms := splitRawSearchTerms(q)
+	if len(terms) == 0 {
+		return nil, false
+	}
 	f := NormalizeSearchField(field)
 	if f == SearchFieldBody {
 		res, ok, b := runSingleIMAPSearchLocked(ctx, c, conn, acctEmail, box, totalMsgs, "BODY",
-			&imap.SearchCriteria{Body: []string{q}}, SearchFieldBody, false, q, nil)
+			&imap.SearchCriteria{Body: terms}, SearchFieldBody, false, q, nil)
 		if ok {
 			return res, false
 		}
@@ -1763,7 +2094,7 @@ func searchMailboxBodyLocked(
 			return nil, true
 		}
 		res, ok, b = runSingleIMAPSearchLocked(ctx, c, conn, acctEmail, box, totalMsgs, "TEXT",
-			&imap.SearchCriteria{Text: []string{q}}, SearchFieldBody, false, q, nil)
+			&imap.SearchCriteria{Text: terms}, SearchFieldBody, false, q, nil)
 		if ok {
 			return res, false
 		}
@@ -1771,7 +2102,7 @@ func searchMailboxBodyLocked(
 	}
 
 	res, ok, b := runSingleIMAPSearchLocked(ctx, c, conn, acctEmail, box, totalMsgs, "TEXT",
-		&imap.SearchCriteria{Text: []string{q}}, SearchFieldAll, false, q, nil)
+		&imap.SearchCriteria{Text: terms}, SearchFieldAll, false, q, nil)
 	if ok {
 		return res, false
 	}
@@ -1779,7 +2110,7 @@ func searchMailboxBodyLocked(
 		return nil, true
 	}
 	res, ok, b = runSingleIMAPSearchLocked(ctx, c, conn, acctEmail, box, totalMsgs, "BODY",
-		&imap.SearchCriteria{Body: []string{q}}, SearchFieldAll, false, q, nil)
+		&imap.SearchCriteria{Body: terms}, SearchFieldAll, false, q, nil)
 	if ok {
 		return res, false
 	}
@@ -1791,28 +2122,23 @@ func envelopeMatchesSearch(env *imap.Envelope, q string, field SearchField, altQ
 	if env == nil {
 		return false
 	}
-	ql := strings.ToLower(strings.TrimSpace(q))
-	if ql == "" {
+	tokens := splitSearchTokens(q)
+	if len(tokens) == 0 {
 		return true
 	}
+	ql := strings.ToLower(strings.TrimSpace(q))
 	alts := make([]string, 0, len(altQueries))
 	for _, a := range altQueries {
 		if al := strings.ToLower(strings.TrimSpace(a)); al != "" && al != ql {
 			alts = append(alts, al)
 		}
 	}
-	matchText := func(s string) bool {
-		return strings.Contains(strings.ToLower(s), ql)
-	}
-	matchAddrList := func(addrs []imap.Address) bool {
+	matchAltList := func(addrs []imap.Address) bool {
+		if len(alts) == 0 {
+			return false
+		}
 		for _, a := range addrs {
-			if matchText(DecodeHeader(a.Name)) {
-				return true
-			}
 			addr := strings.ToLower(a.Addr())
-			if strings.Contains(addr, ql) {
-				return true
-			}
 			for _, al := range alts {
 				if strings.Contains(addr, al) {
 					return true
@@ -1821,21 +2147,50 @@ func envelopeMatchesSearch(env *imap.Envelope, q string, field SearchField, altQ
 		}
 		return false
 	}
+	appendAddrs := func(b *strings.Builder, addrs []imap.Address) {
+		for _, a := range addrs {
+			if name := DecodeHeader(a.Name); name != "" {
+				b.WriteString(name)
+				b.WriteByte(' ')
+			}
+			if addr := a.Addr(); addr != "" {
+				b.WriteString(addr)
+				b.WriteByte(' ')
+			}
+		}
+	}
 
 	switch NormalizeSearchField(field) {
 	case SearchFieldFrom:
-		return matchAddrList(env.From)
+		if matchAltList(env.From) {
+			return true
+		}
+		var b strings.Builder
+		appendAddrs(&b, env.From)
+		return textMatchesSearchTokens(b.String(), tokens)
 	case SearchFieldTo:
-		return matchAddrList(env.To) || matchAddrList(env.Cc)
+		if matchAltList(env.To) || matchAltList(env.Cc) {
+			return true
+		}
+		var b strings.Builder
+		appendAddrs(&b, env.To)
+		appendAddrs(&b, env.Cc)
+		return textMatchesSearchTokens(b.String(), tokens)
 	case SearchFieldSubject:
-		return matchText(DecodeHeader(env.Subject))
+		return textMatchesSearchTokens(DecodeHeader(env.Subject), tokens)
 	case SearchFieldBody, SearchFieldAttachment:
 		return false
 	default:
-		return matchText(DecodeHeader(env.Subject)) ||
-			matchAddrList(env.From) ||
-			matchAddrList(env.To) ||
-			matchAddrList(env.Cc)
+		if matchAltList(env.From) || matchAltList(env.To) || matchAltList(env.Cc) {
+			return true
+		}
+		var b strings.Builder
+		b.WriteString(DecodeHeader(env.Subject))
+		b.WriteByte(' ')
+		appendAddrs(&b, env.From)
+		appendAddrs(&b, env.To)
+		appendAddrs(&b, env.Cc)
+		return textMatchesSearchTokens(b.String(), tokens)
 	}
 }
 
@@ -1966,7 +2321,8 @@ func scanMailboxAttachmentsLocked(
 }
 
 func bodyStructureMatchesAttachmentName(bs imap.BodyStructure, qLower string) bool {
-	if bs == nil || qLower == "" {
+	tokens := splitSearchTokens(qLower)
+	if bs == nil || len(tokens) == 0 {
 		return false
 	}
 	matched := false
@@ -1978,7 +2334,7 @@ func bodyStructureMatchesAttachmentName(bs imap.BodyStructure, qLower string) bo
 		if !ok {
 			return true
 		}
-		if name := decodeBodyStructureFilename(sp); name != "" && strings.Contains(strings.ToLower(name), qLower) {
+		if name := decodeBodyStructureFilename(sp); name != "" && textMatchesSearchTokens(name, tokens) {
 			matched = true
 			return false
 		}
@@ -2027,6 +2383,11 @@ func roleForIMAPMailbox(box string, folders []Folder) FolderRole {
 }
 
 func (p *IMAPProvider) convertIMAPMessage(buf *imapclient.FetchMessageBuffer, sec *imap.FetchItemBodySection, partialLimit int64, box string, role FolderRole) Message {
+	msg, _ := p.convertIMAPMessageWithMeta(buf, sec, partialLimit, box, role)
+	return msg
+}
+
+func (p *IMAPProvider) convertIMAPMessageWithMeta(buf *imapclient.FetchMessageBuffer, sec *imap.FetchItemBodySection, partialLimit int64, box string, role FolderRole) (Message, map[string]bool) {
 	uidStr := strconv.FormatUint(uint64(buf.UID), 10)
 	fromName, fromEmail := "", ""
 	subject := "（无主题）"
@@ -2137,7 +2498,7 @@ func (p *IMAPProvider) convertIMAPMessage(buf *imapclient.FetchMessageBuffer, se
 		AvatarColorHex:  AvatarColorFor(fromEmail),
 	}
 	msg.AISummaryPoints, msg.QuickReplies = BuildLocalSummary(&msg)
-	return msg
+	return msg, parsed.CompleteTextSections
 }
 
 // resolveIMAPFrom 依次从 IMAP ENVELOPE（From → Sender → ReplyTo）与原始 RFC 2822 邮件头中解析发件人，

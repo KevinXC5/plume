@@ -239,12 +239,45 @@ func NormalizeSearchField(f SearchField) SearchField {
 	}
 }
 
-// MessageMatchesSearchField 按指定字段判断邮件是否匹配关键词（可选附带联系人邮箱反查出的补充检索词）。
-func MessageMatchesSearchField(e Message, query string, field SearchField, altQueries ...string) bool {
-	q := strings.ToLower(strings.TrimSpace(query))
-	if q == "" {
+// splitSearchTokens 将用户输入按空白拆分为小写检索词（与 SQLite FTS5 及高亮规则保持一致）。
+func splitSearchTokens(query string) []string {
+	fields := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
+	if len(fields) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// textMatchesSearchTokens 判断文本是否包含全部搜索词（AND 语义，大小写不敏感）。
+func textMatchesSearchTokens(text string, tokens []string) bool {
+	if len(tokens) == 0 {
 		return true
 	}
+	if text == "" {
+		return false
+	}
+	lower := strings.ToLower(text)
+	for _, tok := range tokens {
+		if !strings.Contains(lower, tok) {
+			return false
+		}
+	}
+	return true
+}
+
+// MessageMatchesSearchField 按指定字段判断邮件是否匹配关键词（可选附带联系人邮箱反查出的补充检索词）。
+func MessageMatchesSearchField(e Message, query string, field SearchField, altQueries ...string) bool {
+	tokens := splitSearchTokens(query)
+	if len(tokens) == 0 {
+		return true
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
 	f := NormalizeSearchField(field)
 
 	alts := make([]string, 0, len(altQueries))
@@ -253,11 +286,11 @@ func MessageMatchesSearchField(e Message, query string, field SearchField, altQu
 			alts = append(alts, al)
 		}
 	}
-	matchAnyAddr := func(s string) bool {
-		sl := strings.ToLower(s)
-		if strings.Contains(sl, q) {
-			return true
+	matchAltAddr := func(s string) bool {
+		if len(alts) == 0 || s == "" {
+			return false
 		}
+		sl := strings.ToLower(s)
 		for _, al := range alts {
 			if strings.Contains(sl, al) {
 				return true
@@ -268,54 +301,102 @@ func MessageMatchesSearchField(e Message, query string, field SearchField, altQu
 
 	switch f {
 	case SearchFieldFrom:
-		return strings.Contains(strings.ToLower(e.FromName), q) || matchAnyAddr(e.FromEmail)
+		if matchAltAddr(e.FromEmail) {
+			return true
+		}
+		fromCombined := strings.ToLower(e.FromName + " " + e.FromEmail)
+		for _, tok := range tokens {
+			if !strings.Contains(fromCombined, tok) {
+				return false
+			}
+		}
+		return true
 	case SearchFieldTo:
 		for _, addr := range e.To {
-			if matchAnyAddr(addr) {
+			if matchAltAddr(addr) {
 				return true
 			}
 		}
 		for _, addr := range e.Cc {
-			if matchAnyAddr(addr) {
+			if matchAltAddr(addr) {
 				return true
 			}
 		}
-		return false
+		var b strings.Builder
+		for _, addr := range e.To {
+			b.WriteString(addr)
+			b.WriteByte(' ')
+		}
+		for _, addr := range e.Cc {
+			b.WriteString(addr)
+			b.WriteByte(' ')
+		}
+		return textMatchesSearchTokens(b.String(), tokens)
 	case SearchFieldSubject:
-		return strings.Contains(strings.ToLower(e.Subject), q)
+		return textMatchesSearchTokens(e.Subject, tokens)
 	case SearchFieldBody:
-		return strings.Contains(strings.ToLower(e.Snippet), q) ||
-			strings.Contains(strings.ToLower(e.BodyText), q)
+		if textMatchesSearchTokens(e.Snippet+" "+e.BodyText, tokens) {
+			return true
+		}
+		if e.BodyHTML != "" {
+			return textMatchesSearchTokens(e.Snippet+" "+e.BodyText+" "+HTMLToPlainText(e.BodyHTML), tokens)
+		}
+		return false
 	case SearchFieldAttachment:
+		if len(e.Attachments) == 0 {
+			return false
+		}
 		for _, att := range e.Attachments {
-			if strings.Contains(strings.ToLower(att.Filename), q) {
+			if textMatchesSearchTokens(att.Filename, tokens) {
 				return true
 			}
 		}
 		return false
 	default:
-		if strings.Contains(strings.ToLower(e.FromName), q) ||
-			matchAnyAddr(e.FromEmail) ||
-			strings.Contains(strings.ToLower(e.Subject), q) ||
-			strings.Contains(strings.ToLower(e.Snippet), q) ||
-			strings.Contains(strings.ToLower(e.AccountLabel), q) ||
-			strings.Contains(strings.ToLower(e.BodyText), q) {
+		if matchAltAddr(e.FromEmail) {
 			return true
 		}
 		for _, addr := range e.To {
-			if matchAnyAddr(addr) {
+			if matchAltAddr(addr) {
 				return true
 			}
 		}
 		for _, addr := range e.Cc {
-			if matchAnyAddr(addr) {
+			if matchAltAddr(addr) {
 				return true
 			}
 		}
+		var b strings.Builder
+		b.WriteString(e.FromName)
+		b.WriteByte(' ')
+		b.WriteString(e.FromEmail)
+		b.WriteByte(' ')
+		b.WriteString(e.Subject)
+		b.WriteByte(' ')
+		b.WriteString(e.Snippet)
+		b.WriteByte(' ')
+		b.WriteString(e.AccountLabel)
+		b.WriteByte(' ')
+		b.WriteString(e.BodyText)
+		for _, addr := range e.To {
+			b.WriteByte(' ')
+			b.WriteString(addr)
+		}
+		for _, addr := range e.Cc {
+			b.WriteByte(' ')
+			b.WriteString(addr)
+		}
 		for _, att := range e.Attachments {
-			if strings.Contains(strings.ToLower(att.Filename), q) {
-				return true
-			}
+			b.WriteByte(' ')
+			b.WriteString(att.Filename)
+		}
+		if textMatchesSearchTokens(b.String(), tokens) {
+			return true
+		}
+		if e.BodyHTML != "" {
+			b.WriteByte(' ')
+			b.WriteString(HTMLToPlainText(e.BodyHTML))
+			return textMatchesSearchTokens(b.String(), tokens)
 		}
 		return false
 	}

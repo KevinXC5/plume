@@ -1248,9 +1248,17 @@ func (m *MailModel) initMemos() {
 				matchedLocal := mail.MessageMatchesSearchField(*e, q, searchField)
 				matchedLocalFTS := localQ == q && localField == searchField && localHits[e.ID]
 				// 头字段与附件拥有完整元数据，仅信任本地核验结果，防止异常邮局脏数据污染列表；
-				// 全部/正文模式允许远端正文命中放行（覆盖超 64 KiB 截断的长邮件）。
+				// 全部/正文模式下，远端候选已由 IMAP 侧完成正文分段严格核验，
+				// 若本地正文已完整加载（驻留内存或已索引至 FTS5 且当前 FTS 已查完），不再盲信远端命中。
 				allowRemoteTrust := searchField == mail.SearchFieldAll || searchField == mail.SearchFieldBody
 				matchedRemote := allowRemoteTrust && remoteQ == q && remoteField == searchField && remoteHits[e.ID]
+				if matchedRemote && !e.BodyTruncated {
+					if e.BodyText != "" || e.BodyHTML != "" {
+						matchedRemote = false
+					} else if e.BodyFullLoaded && e.BodyTextRef != "" && localQ == q && localField == searchField {
+						matchedRemote = false
+					}
+				}
 				if !matchedLocal && !matchedLocalFTS && !matchedRemote {
 					continue
 				}
@@ -5547,6 +5555,9 @@ func (m *MailModel) searchRemoteInternal(manual bool) {
 			m.remoteSearchQuery.Set(qLower)
 			m.remoteSearchField.Set(field)
 			m.remoteSearchHits.Set(finalHits)
+			if foundCount > 0 {
+				m.ScheduleLocalSearch()
+			}
 			m.ensureSelectionVisible()
 			if manual {
 				if foundCount > 0 {
