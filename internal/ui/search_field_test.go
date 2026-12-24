@@ -2,12 +2,14 @@ package ui
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	myui "github.com/egoist/mygo/ui"
 
 	"github.com/KevinXC5/plume/internal/mail"
+	"github.com/KevinXC5/plume/internal/store"
 )
 
 func TestSearchFieldSelectorAndContactSuggestionZeroViolations(t *testing.T) {
@@ -222,5 +224,91 @@ func TestSearchHighlightSpansAndPreviewExcerpt(t *testing.T) {
 	if attPreview != "附件：季度压测报告.xlsx" {
 		t.Fatalf("按附件搜索应展示命中的附件名，实际=%q", attPreview)
 	}
+}
+
+func TestExternalBodyFTSSearchExcerptHighlightZeroViolations(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New 失败: %v", err)
+	}
+	eng, err := mail.NewEngine(st)
+	if err != nil {
+		t.Fatalf("NewEngine 失败: %v", err)
+	}
+	defer eng.Close()
+
+	longBody := "各位领导、同事：\n根据集团公司关于2027年度工程硕博士招生工作的通知要求，现开展本年度人员遴选。" +
+		strings.Repeat("请各部门按时汇总并核对申报材料与英语成绩要求，逾期不再受理。", 8) +
+		"\n经部门审核后形成推荐名单并报送至公司人力资源部，随后进入高校面试考核环节。\n补充说明：请提前做好准备。"
+
+	msg := mail.Message{
+		ID:         "acct-work:INBOX:101",
+		AccountID:  "acct-work",
+		RemoteID:   "INBOX\x00101",
+		FromName:   "杨硕",
+		FromEmail:  "yangshuo@example.org",
+		Subject:    "【重要紧急通知】关于开展2027年度人员遴选",
+		Snippet:    mail.BuildSnippet("", longBody, ""),
+		BodyText:   longBody,
+		Date:       time.Now(),
+		FolderRole: mail.RoleInbox,
+		FolderIDs:  []string{"INBOX"},
+	}
+	if err := eng.MailDB().UpsertMessages([]mail.Message{msg}); err != nil {
+		t.Fatalf("写入 SQLite 失败: %v", err)
+	}
+	_, loaded, err := eng.MailDB().LoadAccountCache("acct-work")
+	if err != nil || len(loaded) != 1 {
+		t.Fatalf("从 SQLite 读取外置正文邮件失败: len=%d err=%v", len(loaded), err)
+	}
+	if loaded[0].BodyText != "" || loaded[0].BodyTextRef == "" {
+		t.Fatalf("落库后内存 BodyText 应清空并转为外置引用，BodyText=%q Ref=%q", loaded[0].BodyText, loaded[0].BodyTextRef)
+	}
+
+	m := NewMailModel(eng, false)
+	m.messages.Set(loaded)
+	tt := myui.NewTester(BuildAppView(m), 1440, 900)
+	tt.Advance(150 * time.Millisecond)
+
+	// 1. 正文模式搜「面试」：应命中外置正文并提取出带「面试」的上下文高亮摘要
+	m.SetSearchField(mail.SearchFieldBody)
+	m.searchQuery.Set("面试")
+	tt.Advance(150 * time.Millisecond)
+
+	if got := m.filteredMessages.Peek(); len(got) != 1 || got[0].ID != msg.ID {
+		t.Fatalf("正文模式搜索外置压缩正文「面试」应命中 1 封，实际=%+v", got)
+	}
+	ex := m.localSearchExcerpts.Peek()[msg.ID]
+	if !strings.Contains(ex, "面试") || !strings.HasPrefix(ex, "…") {
+		t.Fatalf("外置正文深处命中应生成带省略号且包含「面试」的上下文摘要，实际=%q", ex)
+	}
+	preview := buildSearchPreviewTextWithExcerpt(loaded[0], "面试", mail.SearchFieldBody, ex)
+	if !strings.Contains(preview, "面试") {
+		t.Fatalf("列表第 3 行预览应包含命中关键词「面试」，实际=%q", preview)
+	}
+	hasHitStyle := false
+	for _, sp := range buildSearchHighlightSpans(preview, "面试") {
+		if sp.Text == "面试" && !reflect.ValueOf(sp.Style).IsZero() {
+			hasHitStyle = true
+			break
+		}
+	}
+	if !hasHitStyle {
+		t.Fatalf("列表第 3 行预览应为「面试」生成高亮样式 Span，preview=%q", preview)
+	}
+
+	// 2. 切到「全部」模式同样保持外置正文高亮，清空搜索框后释放 excerpt 缓存
+	m.SetSearchField(mail.SearchFieldAll)
+	tt.Advance(120 * time.Millisecond)
+	if !strings.Contains(m.localSearchExcerpts.Peek()[msg.ID], "面试") {
+		t.Fatalf("全部模式搜索外置压缩正文同样应保留命中上下文摘要，实际=%q", m.localSearchExcerpts.Peek()[msg.ID])
+	}
+	m.searchQuery.Set("")
+	tt.Advance(120 * time.Millisecond)
+	if len(m.localSearchExcerpts.Peek()) != 0 {
+		t.Fatalf("清空搜索框后应释放本地搜索上下文缓存，实际=%+v", m.localSearchExcerpts.Peek())
+	}
+
+	assertZeroSignalViolations(t, tt)
 }
 

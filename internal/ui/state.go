@@ -122,13 +122,15 @@ type MailModel struct {
 	activeFolderTxt *myui.Signal[string]
 	searchQuery       *myui.Signal[string]
 	searchField       *myui.Signal[mail.SearchField]
-	localSearchQuery  *myui.Signal[string]
-	localSearchField  *myui.Signal[mail.SearchField]
-	localSearchHits   *myui.Signal[map[string]bool]
-	remoteSearchBusy  *myui.Signal[bool]
-	remoteSearchQuery *myui.Signal[string]
-	remoteSearchField *myui.Signal[mail.SearchField]
-	remoteSearchHits  *myui.Signal[map[string]bool]
+	localSearchQuery     *myui.Signal[string]
+	localSearchField     *myui.Signal[mail.SearchField]
+	localSearchHits      *myui.Signal[map[string]bool]
+	localSearchExcerpts  *myui.Signal[map[string]string]
+	remoteSearchBusy     *myui.Signal[bool]
+	remoteSearchQuery    *myui.Signal[string]
+	remoteSearchField    *myui.Signal[mail.SearchField]
+	remoteSearchHits     *myui.Signal[map[string]bool]
+	remoteSearchExcerpts *myui.Signal[map[string]string]
 	selectedID        *myui.Signal[string]
 	activeReaderID    *myui.Signal[string]
 	selectedIDs       *myui.Signal[map[string]bool]
@@ -774,10 +776,12 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		localSearchQuery:       myui.NewSignal(""),
 		localSearchField:       myui.NewSignal(mail.SearchFieldAll),
 		localSearchHits:        myui.NewSignalFunc(map[string]bool{}, nil),
+		localSearchExcerpts:    myui.NewSignalFunc(map[string]string{}, nil),
 		remoteSearchBusy:       myui.NewSignal(false),
 		remoteSearchQuery:      myui.NewSignal(""),
 		remoteSearchField:      myui.NewSignal(mail.SearchFieldAll),
 		remoteSearchHits:       myui.NewSignalFunc(map[string]bool{}, nil),
+		remoteSearchExcerpts:   myui.NewSignalFunc(map[string]string{}, nil),
 		selectedID:             myui.NewSignal(initSelected),
 		activeReaderID:         myui.NewSignal(initSelected),
 		selectedIDs:            myui.NewSignalFunc(map[string]bool{}, nil),
@@ -5232,23 +5236,25 @@ func (m *MailModel) ScheduleLocalSearch() {
 			m.localSearchQuery.Set("")
 			m.localSearchField.Set(mail.SearchFieldAll)
 			m.localSearchHits.Set(map[string]bool{})
+			m.localSearchExcerpts.Set(map[string]string{})
 		}
 		return
 	}
 
-	runQuery := func(ctx context.Context) map[string]bool {
-		hits, err := m.engine.LocalSearchHitsByField(ctx, rawQ, field)
+	runQuery := func(ctx context.Context) (map[string]bool, map[string]string) {
+		hits, excerpts, err := m.engine.LocalSearchHitsWithExcerptsByField(ctx, rawQ, field)
 		if err != nil {
-			return map[string]bool{}
+			return map[string]bool{}, map[string]string{}
 		}
-		return hits
+		return hits, excerpts
 	}
 
 	if m.win == nil {
-		hits := runQuery(context.Background())
+		hits, excerpts := runQuery(context.Background())
 		m.localSearchQuery.Set(qLower)
 		m.localSearchField.Set(field)
 		m.localSearchHits.Set(hits)
+		m.localSearchExcerpts.Set(excerpts)
 		return
 	}
 
@@ -5272,7 +5278,7 @@ func (m *MailModel) ScheduleLocalSearch() {
 			return
 		}
 		defer cancel()
-		hits := runQuery(ctx)
+		hits, excerpts := runQuery(ctx)
 		if ctx.Err() != nil {
 			return
 		}
@@ -5287,9 +5293,36 @@ func (m *MailModel) ScheduleLocalSearch() {
 			m.localSearchQuery.Set(qLower)
 			m.localSearchField.Set(field)
 			m.localSearchHits.Set(hits)
+			m.localSearchExcerpts.Set(excerpts)
 		})
 	})
 	m.localSearchMu.Unlock()
+}
+
+// searchExcerptFor 响应式读取外置正文或远端检索返回的命中上下文摘要，供列表第 3 行高亮展示。
+func (m *MailModel) searchExcerptFor(msgID, rawQuery string, field mail.SearchField) string {
+	if msgID == "" {
+		return ""
+	}
+	qLower := strings.ToLower(strings.TrimSpace(rawQuery))
+	if qLower == "" {
+		return ""
+	}
+	f := mail.NormalizeSearchField(field)
+	if f != mail.SearchFieldAll && f != mail.SearchFieldBody {
+		return ""
+	}
+	if m.localSearchQuery.Get() == qLower && mail.NormalizeSearchField(m.localSearchField.Get()) == f {
+		if ex := m.localSearchExcerpts.Get()[msgID]; ex != "" {
+			return ex
+		}
+	}
+	if m.remoteSearchQuery.Get() == qLower && mail.NormalizeSearchField(m.remoteSearchField.Get()) == f {
+		if ex := m.remoteSearchExcerpts.Get()[msgID]; ex != "" {
+			return ex
+		}
+	}
+	return ""
 }
 
 // ScheduleContactLocalSearch 为联系人往来邮件弹窗提供本地 SQLite FTS5 正文检索支持。
@@ -5390,6 +5423,7 @@ func (m *MailModel) ScheduleRemoteSearch() {
 		m.remoteSearchQuery.Set("")
 		m.remoteSearchField.Set(mail.SearchFieldAll)
 		m.remoteSearchHits.Set(map[string]bool{})
+		m.remoteSearchExcerpts.Set(map[string]string{})
 		if m.searchField.Peek() != mail.SearchFieldAll {
 			m.searchField.Set(mail.SearchFieldAll)
 		}
@@ -5484,28 +5518,46 @@ func (m *MailModel) searchRemoteInternal(manual bool) {
 			mu         sync.Mutex
 			wg         sync.WaitGroup
 			hitSet     = make(map[string]bool)
+			excerptSet = make(map[string]string)
 			totalFound int
 		)
+		wantExcerpt := field == mail.SearchFieldAll || field == mail.SearchFieldBody
 		publishBatch := func(batch []mail.Message) {
 			if len(batch) == 0 || !isCurrent() {
 				return
 			}
 			mu.Lock()
 			added := 0
+			excerptUpdated := false
 			for _, e := range batch {
 				if !hitSet[e.ID] {
 					hitSet[e.ID] = true
 					totalFound++
 					added++
 				}
+				if wantExcerpt && excerptSet[e.ID] == "" {
+					if ex, ok := mail.ExtractSearchExcerpt(e.BodyText, q); ok {
+						excerptSet[e.ID] = ex
+						excerptUpdated = true
+					} else if e.BodyHTML != "" {
+						if ex, ok := mail.ExtractSearchExcerpt(mail.HTMLToPlainText(e.BodyHTML), q); ok {
+							excerptSet[e.ID] = ex
+							excerptUpdated = true
+						}
+					}
+				}
 			}
-			if added == 0 {
+			if added == 0 && !excerptUpdated {
 				mu.Unlock()
 				return
 			}
 			snapHits := make(map[string]bool, len(hitSet))
 			for k, v := range hitSet {
 				snapHits[k] = v
+			}
+			snapExcerpts := make(map[string]string, len(excerptSet))
+			for k, v := range excerptSet {
+				snapExcerpts[k] = v
 			}
 			mu.Unlock()
 
@@ -5519,6 +5571,7 @@ func (m *MailModel) searchRemoteInternal(manual bool) {
 				m.remoteSearchQuery.Set(qLower)
 				m.remoteSearchField.Set(field)
 				m.remoteSearchHits.Set(snapHits)
+				m.remoteSearchExcerpts.Set(snapExcerpts)
 				m.ensureSelectionVisible()
 			})
 		}
@@ -5548,6 +5601,10 @@ func (m *MailModel) searchRemoteInternal(manual bool) {
 		for k, v := range hitSet {
 			finalHits[k] = v
 		}
+		finalExcerpts := make(map[string]string, len(excerptSet))
+		for k, v := range excerptSet {
+			finalExcerpts[k] = v
+		}
 		foundCount := totalFound
 		mu.Unlock()
 
@@ -5563,6 +5620,7 @@ func (m *MailModel) searchRemoteInternal(manual bool) {
 			m.remoteSearchQuery.Set(qLower)
 			m.remoteSearchField.Set(field)
 			m.remoteSearchHits.Set(finalHits)
+			m.remoteSearchExcerpts.Set(finalExcerpts)
 			if foundCount > 0 {
 				m.ScheduleLocalSearch()
 			}

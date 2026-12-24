@@ -1953,7 +1953,8 @@ func renderEmailRow(m *MailModel, id string) {
 					if q == "" || !shouldHighlightPreview(field) {
 						return []myui.Span{{Text: cur.Snippet}}
 					}
-					preview := buildSearchPreviewText(cur, q, field)
+					excerpt := m.searchExcerptFor(cur.ID, q, field)
+					preview := buildSearchPreviewTextWithExcerpt(cur, q, field, excerpt)
 					return buildSearchHighlightSpans(preview, q)
 				}).Style(
 					s.Width(s.Fill),

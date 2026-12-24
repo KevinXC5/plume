@@ -507,15 +507,28 @@ func (e *Engine) LocalSearchHits(ctx context.Context, query string) (map[string]
 
 // LocalSearchHitsByField 按指定搜索字段执行本地 SQLite 检索，返回完整命中 ID 集合。
 func (e *Engine) LocalSearchHitsByField(ctx context.Context, query string, field SearchField) (map[string]bool, error) {
+	hits, _, err := e.LocalSearchHitsWithExcerptsByField(ctx, query, field)
+	return hits, err
+}
+
+// LocalSearchHitsWithExcerptsByField 按指定搜索字段执行本地 SQLite 检索，
+// 除返回完整命中 ID 集合外，还为「正文深处命中（默认摘要不含关键词）」的邮件提取紧凑上下文片段供列表高亮。
+func (e *Engine) LocalSearchHitsWithExcerptsByField(ctx context.Context, query string, field SearchField) (map[string]bool, map[string]string, error) {
 	hits := make(map[string]bool)
+	excerpts := make(map[string]string)
 	if e == nil || e.db == nil {
-		return hits, nil
+		return hits, excerpts, nil
 	}
-	err := e.db.visitLocalIDsByField(ctx, "", query, field, 0, func(id string) { hits[id] = true })
+	err := e.db.visitLocalHitsByField(ctx, "", query, field, 0, true, func(id, excerpt string) {
+		hits[id] = true
+		if excerpt != "" {
+			excerpts[id] = excerpt
+		}
+	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return hits, nil
+	return hits, excerpts, nil
 }
 
 // LoadMessageHTML 返回单封邮件自包含的完整 HTML（含 data URI 内嵌图，适合导出或需要完整文本的场景）。

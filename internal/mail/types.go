@@ -271,6 +271,98 @@ func textMatchesSearchTokens(text string, tokens []string) bool {
 	return true
 }
 
+// ExtractSearchExcerpt 从正文中围绕最早命中的搜索词截取单行上下文片段（前约 12 字 + 后约 72 字），
+// 用于本地 SQLite 外置压缩正文与远端检索结果在列表第 3 行精准定位高亮关键词。
+func ExtractSearchExcerpt(bodyText, query string) (string, bool) {
+	if bodyText == "" {
+		return "", false
+	}
+	tokens := splitSearchTokens(query)
+	if len(tokens) == 0 {
+		return "", false
+	}
+
+	// 将正文中的换行与连续空白压缩为单空格，避免多行空隙占满预览窗口
+	var sb strings.Builder
+	sb.Grow(min(len(bodyText), 1024))
+	lastSpace := false
+	for _, r := range bodyText {
+		if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\f' || r == '\v' || r == '\u00a0' || r == '\u3000' {
+			if sb.Len() > 0 && !lastSpace {
+				sb.WriteByte(' ')
+				lastSpace = true
+			}
+			continue
+		}
+		sb.WriteRune(r)
+		lastSpace = false
+	}
+	clean := strings.TrimSpace(sb.String())
+	if clean == "" {
+		return "", false
+	}
+
+	src := []rune(clean)
+	lower := []rune(strings.ToLower(clean))
+	// 极端 Unicode 大小写映射导致 rune 长度不一致时，按逐 rune 转小写保证下标一一对齐
+	if len(lower) != len(src) {
+		lower = make([]rune, len(src))
+		for i, r := range src {
+			lr := []rune(strings.ToLower(string(r)))
+			if len(lr) > 0 {
+				lower[i] = lr[0]
+			} else {
+				lower[i] = r
+			}
+		}
+	}
+
+	bestStart, bestEnd := -1, -1
+	for _, tok := range tokens {
+		tr := []rune(tok)
+		tlen := len(tr)
+		if tlen == 0 || tlen > len(lower) {
+			continue
+		}
+		for i := 0; i <= len(lower)-tlen; i++ {
+			matched := true
+			for j := 0; j < tlen; j++ {
+				if lower[i+j] != tr[j] {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				if bestStart < 0 || i < bestStart {
+					bestStart = i
+					bestEnd = i + tlen
+				}
+				break
+			}
+		}
+	}
+	if bestStart < 0 {
+		return "", false
+	}
+
+	const (
+		beforeCtx = 12
+		afterCtx  = 72
+	)
+	start := bestStart - beforeCtx
+	prefix := ""
+	if start > 0 {
+		prefix = "…"
+	} else {
+		start = 0
+	}
+	end := bestEnd + afterCtx
+	if end > len(src) {
+		end = len(src)
+	}
+	return prefix + string(src[start:end]), true
+}
+
 // MessageMatchesSearchField 按指定字段判断邮件是否匹配关键词（可选附带联系人邮箱反查出的补充检索词）。
 func MessageMatchesSearchField(e Message, query string, field SearchField, altQueries ...string) bool {
 	tokens := splitSearchTokens(query)

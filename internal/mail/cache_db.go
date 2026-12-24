@@ -2468,6 +2468,12 @@ func (m *MailDB) visitLocalIDs(ctx context.Context, accountID, query string, lim
 }
 
 func (m *MailDB) visitLocalIDsByField(ctx context.Context, accountID, query string, field SearchField, limit int, visit func(string)) error {
+	return m.visitLocalHitsByField(ctx, accountID, query, field, limit, false, func(id, _ string) {
+		visit(id)
+	})
+}
+
+func (m *MailDB) visitLocalHitsByField(ctx context.Context, accountID, query string, field SearchField, limit int, withExcerpt bool, visit func(id, excerpt string)) error {
 	q := strings.TrimSpace(query)
 	if m == nil || q == "" {
 		return nil
@@ -2522,21 +2528,30 @@ func (m *MailDB) visitLocalIDsByField(ctx context.Context, accountID, query stri
 			if err := rows.Scan(&id); err != nil {
 				return err
 			}
-			visit(id)
+			visit(id, "")
 		}
 		return rows.Err()
 	}
 
+	wantExcerpt := withExcerpt && (f == SearchFieldAll || f == SearchFieldBody)
 	ftsQuery, shortTokens := splitTrigramAndShortTokensByField(q, f)
 	var (
 		sqlBuf strings.Builder
 		args   []any
 	)
-	sqlBuf.WriteString(`
+	if wantExcerpt {
+		sqlBuf.WriteString(`
+		SELECT m.id, f.snippet, f.body_text
+		FROM messages_fts f
+		JOIN messages m ON m.rowid = f.rowid
+		WHERE 1 = 1`)
+	} else {
+		sqlBuf.WriteString(`
 		SELECT m.id
 		FROM messages_fts f
 		JOIN messages m ON m.rowid = f.rowid
 		WHERE 1 = 1`)
+	}
 	if accountID != "" {
 		sqlBuf.WriteString(` AND m.account_id = ?`)
 		args = append(args, accountID)
@@ -2579,12 +2594,28 @@ func (m *MailDB) visitLocalIDsByField(ctx context.Context, accountID, query stri
 	}
 	defer rows.Close()
 
+	tokens := splitSearchTokens(q)
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return err
+		if wantExcerpt {
+			var id, snippet, bodyText string
+			if err := rows.Scan(&id, &snippet, &bodyText); err != nil {
+				return err
+			}
+			excerpt := ""
+			// 仅当默认摘要本身未包含关键词、而外置正文深处命中时，裁剪一段紧凑上下文传给列表高亮
+			if !textMatchesSearchTokens(snippet, tokens) {
+				if ex, ok := ExtractSearchExcerpt(bodyText, q); ok {
+					excerpt = ex
+				}
+			}
+			visit(id, excerpt)
+		} else {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			visit(id, "")
 		}
-		visit(id)
 	}
 	return rows.Err()
 }

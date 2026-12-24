@@ -225,11 +225,16 @@ func extractMatchedBodyExcerpt(bodyText string, terms [][]rune) (string, bool) {
 	return prefix + string(runes[start:end]), true
 }
 
-// buildSearchPreviewText 为搜索结果列表生成最贴近命中位置的第 3 行预览文本：
-// - 默认摘要已命中时直接使用原摘要；
-// - 正文深处命中时截取命中点前后上下文；
-// - 按收件人或附件筛选（或全部模式下仅命中收件人/附件）时展示对应命中的收件人或附件文件名。
+// buildSearchPreviewText 为搜索结果列表生成最贴近命中位置的第 3 行预览文本。
 func buildSearchPreviewText(cur mail.Message, query string, field mail.SearchField) string {
+	return buildSearchPreviewTextWithExcerpt(cur, query, field, "")
+}
+
+// buildSearchPreviewTextWithExcerpt 为搜索结果列表生成最贴近命中位置的第 3 行预览文本：
+// - 默认摘要已命中时直接使用原摘要；
+// - 正文深处命中时优先从内存正文提取，若正文已外置压缩至 SQLite 则复用 FTS5/远端预裁剪的 cachedExcerpt；
+// - 按收件人或附件筛选（或全部模式下仅命中收件人/附件）时展示对应命中的收件人或附件文件名。
+func buildSearchPreviewTextWithExcerpt(cur mail.Message, query string, field mail.SearchField, cachedExcerpt string) string {
 	terms := searchHighlightTerms(query)
 	if len(terms) == 0 {
 		return cur.Snippet
@@ -257,6 +262,20 @@ func buildSearchPreviewText(cur mail.Message, query string, field mail.SearchFie
 		}
 		return "", false
 	}
+	findBodyExcerpt := func() (string, bool) {
+		if excerpt, ok := extractMatchedBodyExcerpt(cur.BodyText, terms); ok {
+			return excerpt, true
+		}
+		if cachedExcerpt != "" && textMatchesSearchTerms(cachedExcerpt, terms) {
+			return cachedExcerpt, true
+		}
+		if cur.BodyHTML != "" {
+			if excerpt, ok := extractMatchedBodyExcerpt(mail.HTMLToPlainText(cur.BodyHTML), terms); ok {
+				return excerpt, true
+			}
+		}
+		return "", false
+	}
 
 	switch f {
 	case mail.SearchFieldFrom, mail.SearchFieldSubject:
@@ -275,7 +294,7 @@ func buildSearchPreviewText(cur mail.Message, query string, field mail.SearchFie
 		if textMatchesSearchTerms(cur.Snippet, terms) {
 			return cur.Snippet
 		}
-		if excerpt, ok := extractMatchedBodyExcerpt(cur.BodyText, terms); ok {
+		if excerpt, ok := findBodyExcerpt(); ok {
 			return excerpt
 		}
 		return cur.Snippet
@@ -283,7 +302,7 @@ func buildSearchPreviewText(cur mail.Message, query string, field mail.SearchFie
 		if textMatchesSearchTerms(cur.Snippet, terms) {
 			return cur.Snippet
 		}
-		if excerpt, ok := extractMatchedBodyExcerpt(cur.BodyText, terms); ok {
+		if excerpt, ok := findBodyExcerpt(); ok {
 			return excerpt
 		}
 		if s, ok := findMatchedRecipient(); ok {
