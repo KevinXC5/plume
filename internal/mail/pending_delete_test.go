@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -58,6 +59,7 @@ func TestPendingDeletePreventsReappearDuringInFlightAndStaleSync(t *testing.T) {
 
 	trashEntered := make(chan struct{})
 	trashRelease := make(chan struct{})
+	var staleSyncOnce sync.Once
 	staleSyncEntered := make(chan struct{})
 	staleSyncRelease := make(chan struct{})
 
@@ -65,10 +67,13 @@ func TestPendingDeletePreventsReappearDuringInFlightAndStaleSync(t *testing.T) {
 		phase2StubProvider: phase2StubProvider{
 			syncFn: func(_ context.Context, opts SyncOptions) (*SyncResult, error) {
 				// 模拟云端仍返回删前旧快照（含 m1、m2、m3）
-				select {
-				case staleSyncEntered <- struct{}{}:
+				firstCall := false
+				staleSyncOnce.Do(func() {
+					firstCall = true
+					close(staleSyncEntered)
+				})
+				if firstCall {
 					<-staleSyncRelease
-				default:
 				}
 				return &SyncResult{
 					Messages:      []Message{m1, m2, m3},
