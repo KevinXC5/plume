@@ -870,288 +870,306 @@ func renderTrayPreviewRow(
 
 	myui.Row().Style(
 		s.Width(s.Fill),
-		s.Padding(8, 8, 8, 9),
+		s.Padding(8, 10, 8, 9),
 		s.Radius(9),
-		s.Align(s.Center),
-		s.Gap(6),
+		s.Align(s.Start),
+		s.Gap(10),
 		s.Background(s.Transparent),
 		s.Hover(s.Background(rowHoverBg)),
 		myui.Animate(trTactile),
 	).Children(func() {
-		// 主体区：点击直达该封邮件
+		// 左侧头像：点击直达该封邮件
 		myui.Row().Style(
-			s.Grow(1),
-			s.MinWidth(0),
-			s.Align(s.Start),
-			s.Gap(10),
+			s.Width(30),
+			s.Height(30),
+			s.Radius(15),
+			s.NoShrink(true),
+			s.Margin(2, 0, 0, 0),
+			centerBoth,
 			s.Cursor(s.CursorPointer),
+			s.Background(avBg),
+			s.BorderWidth(1),
+			s.BorderColor(avBorder),
 		).OnClick(func() {
 			if actions.OnOpenMessage != nil {
 				actions.OnOpenMessage(msgID)
 			}
 		}).Children(func() {
-			myui.Row().Style(
-				s.Width(30),
-				s.Height(30),
-				s.Radius(15),
-				s.NoShrink(true),
-				s.Margin(1, 0, 0, 0),
-				centerBoth,
-				s.Background(avBg),
-				s.BorderWidth(1),
-				s.BorderColor(avBorder),
-			).Children(func() {
-				myui.Text(item.AvatarText).Style(
-					s.FontSize(12),
-					s.FontWeight(s.Semibold),
-					s.TextColor(avFg),
-				)
-			})
-
-			myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2.5)).Children(func() {
-				myui.Row().Style(
-					s.Width(s.Fill),
-					s.Align(s.Center),
-					s.Justify(s.SpaceBetween),
-					s.Gap(6),
-				).Children(func() {
-					myui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(5)).Children(func() {
-						if smartisan {
-							renderStatusLed(smAccent, 5, true)
-						}
-						myui.Text(item.Sender).Style(
-							s.Grow(1),
-							s.MinWidth(0),
-							s.FontSize(13),
-							s.FontWeight(s.Semibold),
-							s.TextColor(primaryCol),
-							s.SingleLine(true),
-						)
-					})
-					myui.Text(item.TimeText).Style(
-						s.NoShrink(true),
-						s.FontSize(11),
-						s.FontWeight(s.Medium),
-						s.TextColor(mutedCol),
-						s.SingleLine(true),
-					)
-				})
-
-				myui.Text(item.Subject).Style(
-					s.Width(s.Fill),
-					s.FontSize(12),
-					s.FontWeight(s.Medium),
-					s.TextColor(subjectCol),
-					s.SingleLine(true),
-				)
-
-				if item.Snippet != "" {
-					myui.Text(item.Snippet).Style(
-						s.Width(s.Fill),
-						s.FontSize(11.5),
-						s.TextColor(mutedCol),
-						s.SingleLine(true),
-					)
-				}
-			})
+			myui.Text(item.AvatarText).Style(
+				s.FontSize(12),
+				s.FontWeight(s.Semibold),
+				s.TextColor(avFg),
+			)
 		})
 
-		// 右侧独立快捷操作区（可选验证码复制胶囊 + 已读 + 删除），与主体区互为兄弟节点避免点击冒泡
-		myui.Row().Style(s.Align(s.Center), s.Gap(4), s.NoShrink(true)).Children(func() {
-			if code != "" {
-				myui.Row().Label("复制验证码").Tooltip("点击复制验证码").Style(
-					s.Height(24),
-					s.Padding(0, 8, 0, 9),
-					s.Radius(999),
-					s.Gap(4.5),
-					centerBoth,
-					s.NoShrink(true),
-					s.Cursor(s.CursorPointer),
-					s.Background(func() s.Color {
-						if isCopied.Get() {
-							return colOTPCopiedBg
-						}
-						return colOTPCardBg
-					}),
-					s.BorderWidth(1),
-					s.BorderColor(func() s.Color {
-						if isCopied.Get() {
-							return colOTPCopiedBorder
-						}
-						return colOTPCardBorder
-					}),
-					s.Hover(s.Scale(1.03)),
-					s.Pressed(s.Scale(0.95)),
-					myui.Animate(trTactile),
-				).OnClick(func() {
-					if copiedMsgID != nil {
-						copiedMsgID.Set(msgID)
+		// 右侧主体列：第 1 排满宽「发件人 + 右对齐时间」，第 2 排左「主题/摘要」+ 右「操作按钮组」，时间与按钮互不挤占
+		myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
+			// 第 1 排：发件人 + 贴齐最右边的时间（点击打开邮件）
+			myui.Row().Style(
+				s.Width(s.Fill),
+				s.Align(s.Center),
+				s.Justify(s.SpaceBetween),
+				s.Gap(8),
+				s.Cursor(s.CursorPointer),
+			).OnClick(func() {
+				if actions.OnOpenMessage != nil {
+					actions.OnOpenMessage(msgID)
+				}
+			}).Children(func() {
+				myui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(5)).Children(func() {
+					if smartisan {
+						renderStatusLed(smAccent, 5, true)
 					}
-					if actions.OnCopyCode != nil {
-						actions.OnCopyCode(msgID, code)
-					}
-				}).Children(func() {
-					myui.Text(func() string {
-						if isCopied.Get() {
-							return "已复制"
-						}
-						return code
-					}).Style(
-						s.FontSize(11.5),
+					myui.Text(item.Sender).Style(
+						s.Grow(1),
+						s.MinWidth(0),
+						s.FontSize(13),
 						s.FontWeight(s.Semibold),
-						s.TextColor(func() s.Color {
-							if isCopied.Get() {
-								return colOTPCopiedFg
-							}
-							return accentFg
-						}),
-						s.SingleLine(true),
-					)
-					myui.Icon(func() *myui.SVG {
-						if isCopied.Get() {
-							return icoCheck
-						}
-						return icoCopy
-					}).Style(
-						s.Width(11),
-						s.Height(11),
-						s.TextColor(func() s.Color {
-							if isCopied.Get() {
-								return colOTPCopiedFg
-							}
-							return accentFg
-						}),
-					)
-				})
-			}
-
-			var delBtn myui.Element
-			renderDeleteMenu := func(panel myui.Element) {
-				styleArcPopover(panel, 126)
-				myui.Row().Label("移至废纸篓").Style(
-					s.Width(s.Fill),
-					s.Height(30),
-					s.Padding(0, 9),
-					s.Radius(7),
-					s.Align(s.Center),
-					s.Gap(7),
-					s.Cursor(s.CursorPointer),
-					s.Background(s.Transparent),
-					s.Hover(s.Background(rowHoverBg)),
-					s.Pressed(s.Scale(0.97)),
-					myui.Animate(trTactile),
-				).OnClick(func() {
-					delMenuOpen.Set(false)
-					if actions.OnDeleteMessage != nil {
-						actions.OnDeleteMessage(msgID)
-					}
-				}).Children(func() {
-					myui.Icon(icoTrash).Style(s.Width(13), s.Height(13), s.NoShrink(true), s.TextColor(mutedCol))
-					myui.Text("移至废纸篓").Style(
-						s.FontSize(12),
-						s.FontWeight(s.Medium),
 						s.TextColor(primaryCol),
 						s.SingleLine(true),
 					)
 				})
+				myui.Text(item.TimeText).Style(
+					s.NoShrink(true),
+					s.FontSize(11),
+					s.FontWeight(s.Medium),
+					s.TextColor(mutedCol),
+					s.SingleLine(true),
+				)
+			})
 
-				myui.Row().Label("彻底删除").Style(
-					s.Width(s.Fill),
-					s.Height(30),
-					s.Padding(0, 9),
-					s.Radius(7),
-					s.Align(s.Center),
-					s.Gap(7),
+			// 第 2 排：左「主题 + 摘要」（点击打开邮件）+ 右「可选验证码胶囊 + 已读 + 删除」（兄弟节点不冒泡）
+			myui.Row().Style(
+				s.Width(s.Fill),
+				s.Align(s.Center),
+				s.Gap(8),
+			).Children(func() {
+				myui.Column().Style(
+					s.Grow(1),
+					s.MinWidth(0),
+					s.Gap(2),
 					s.Cursor(s.CursorPointer),
-					s.Background(s.Transparent),
-					s.Hover(s.Background(colTrayPopQuitHoverBg)),
-					s.Pressed(s.Scale(0.97)),
-					myui.Animate(trTactile),
 				).OnClick(func() {
-					delMenuOpen.Set(false)
-					if actions.OnPermanentDeleteMessage != nil {
-						actions.OnPermanentDeleteMessage(msgID)
+					if actions.OnOpenMessage != nil {
+						actions.OnOpenMessage(msgID)
 					}
 				}).Children(func() {
-					myui.Icon(icoClose).Style(s.Width(13), s.Height(13), s.NoShrink(true), s.TextColor(colTrayPopQuitHoverFg))
-					myui.Text("彻底删除").Style(
+					myui.Text(item.Subject).Style(
+						s.Width(s.Fill),
 						s.FontSize(12),
-						s.FontWeight(s.Semibold),
-						s.TextColor(colTrayPopQuitHoverFg),
+						s.FontWeight(s.Medium),
+						s.TextColor(subjectCol),
 						s.SingleLine(true),
 					)
-				})
-			}
 
-			if smartisan {
-				myui.Row().Label("已读").Tooltip("标为已读").Style(
-					s.Width(25),
-					s.Height(24),
-					s.NoShrink(true),
-					centerBoth,
-					s.Cursor(s.CursorPointer),
-					smButtonAttr(true, 6.5, true),
-				).OnClick(func() {
-					delMenuOpen.Set(false)
-					if actions.OnMarkRead != nil {
-						actions.OnMarkRead(msgID)
+					if item.Snippet != "" {
+						myui.Text(item.Snippet).Style(
+							s.Width(s.Fill),
+							s.FontSize(11.5),
+							s.TextColor(mutedCol),
+							s.SingleLine(true),
+						)
 					}
-				}).Children(func() {
-					myui.Icon(icoCheck).Style(s.Width(12), s.Height(12), s.TextColor(colTrayPopOkFg))
 				})
 
-				delBtn = myui.Row().Label("删除").Tooltip("删除邮件").Style(
-					s.Width(25),
-					s.Height(24),
-					s.NoShrink(true),
-					centerBoth,
-					s.Cursor(s.CursorPointer),
-					smButtonAttr(true, 6.5, true),
-				).OnClick(func() {
-					delMenuOpen.Set(!delMenuOpen.Peek())
-				}).Children(func() {
-					myui.Icon(icoTrash).Style(
-						s.Width(12),
-						s.Height(12),
-						s.TextColor(colTrayPopQuitHoverFg),
-					)
-				})
-				myui.Popover(delBtn, delMenuOpen, renderDeleteMenu)
-				return
-			}
-
-			// Arc 风格恢复悬停平滑展开文字的胶囊动画（已读绿色，删除红色，点击删除弹出浮层菜单）
-			renderArcStandaloneExpandingPill(ArcExpandingAction{
-				ID:    "tray-read-" + msgID,
-				Icon:  icoCheck,
-				Label: "已读",
-				IconColorFn: func() s.Color {
-					return colTrayPopOkFg
-				},
-				OnClick: func() {
-					delMenuOpen.Set(false)
-					if actions.OnMarkRead != nil {
-						actions.OnMarkRead(msgID)
+				// 右侧独立快捷操作区（可选验证码复制胶囊 + 已读 + 删除）
+				myui.Row().Style(s.Align(s.Center), s.Gap(4), s.NoShrink(true)).Children(func() {
+					if code != "" {
+						myui.Row().Label("复制验证码").Tooltip("点击复制验证码").Style(
+							s.Height(24),
+							s.Padding(0, 8, 0, 9),
+							s.Radius(999),
+							s.Gap(4.5),
+							centerBoth,
+							s.NoShrink(true),
+							s.Cursor(s.CursorPointer),
+							s.Background(func() s.Color {
+								if isCopied.Get() {
+									return colOTPCopiedBg
+								}
+								return colOTPCardBg
+							}),
+							s.BorderWidth(1),
+							s.BorderColor(func() s.Color {
+								if isCopied.Get() {
+									return colOTPCopiedBorder
+								}
+								return colOTPCardBorder
+							}),
+							s.Hover(s.Scale(1.03)),
+							s.Pressed(s.Scale(0.95)),
+							myui.Animate(trTactile),
+						).OnClick(func() {
+							if copiedMsgID != nil {
+								copiedMsgID.Set(msgID)
+							}
+							if actions.OnCopyCode != nil {
+								actions.OnCopyCode(msgID, code)
+							}
+						}).Children(func() {
+							myui.Text(func() string {
+								if isCopied.Get() {
+									return "已复制"
+								}
+								return code
+							}).Style(
+								s.FontSize(11.5),
+								s.FontWeight(s.Semibold),
+								s.TextColor(func() s.Color {
+									if isCopied.Get() {
+										return colOTPCopiedFg
+									}
+									return accentFg
+								}),
+								s.SingleLine(true),
+							)
+							myui.Icon(func() *myui.SVG {
+								if isCopied.Get() {
+									return icoCheck
+								}
+								return icoCopy
+							}).Style(
+								s.Width(11),
+								s.Height(11),
+								s.TextColor(func() s.Color {
+									if isCopied.Get() {
+										return colOTPCopiedFg
+									}
+									return accentFg
+								}),
+							)
+						})
 					}
-				},
-			}, 24, false)
 
-			renderArcStandaloneExpandingPill(ArcExpandingAction{
-				ID:                   "tray-delete-" + msgID,
-				Icon:                 icoTrash,
-				Label:                "删除",
-				Danger:               true,
-				ActiveFn:             delMenuOpen.Get,
-				KeepExpandedOnActive: true,
-				IconColorFn: func() s.Color {
-					return colTrayPopQuitHoverFg
-				},
-				OnClick: func() {
-					delMenuOpen.Set(!delMenuOpen.Peek())
-				},
-				PopoverOpen: delMenuOpen,
-				PopoverFn:   renderDeleteMenu,
-			}, 24, false)
+					var delBtn myui.Element
+					renderDeleteMenu := func(panel myui.Element) {
+						styleArcPopover(panel, 126)
+						myui.Row().Label("移至废纸篓").Style(
+							s.Width(s.Fill),
+							s.Height(30),
+							s.Padding(0, 9),
+							s.Radius(7),
+							s.Align(s.Center),
+							s.Gap(7),
+							s.Cursor(s.CursorPointer),
+							s.Background(s.Transparent),
+							s.Hover(s.Background(rowHoverBg)),
+							s.Pressed(s.Scale(0.97)),
+							myui.Animate(trTactile),
+						).OnClick(func() {
+							delMenuOpen.Set(false)
+							if actions.OnDeleteMessage != nil {
+								actions.OnDeleteMessage(msgID)
+							}
+						}).Children(func() {
+							myui.Icon(icoTrash).Style(s.Width(13), s.Height(13), s.NoShrink(true), s.TextColor(mutedCol))
+							myui.Text("移至废纸篓").Style(
+								s.FontSize(12),
+								s.FontWeight(s.Medium),
+								s.TextColor(primaryCol),
+								s.SingleLine(true),
+							)
+						})
+
+						myui.Row().Label("彻底删除").Style(
+							s.Width(s.Fill),
+							s.Height(30),
+							s.Padding(0, 9),
+							s.Radius(7),
+							s.Align(s.Center),
+							s.Gap(7),
+							s.Cursor(s.CursorPointer),
+							s.Background(s.Transparent),
+							s.Hover(s.Background(colTrayPopQuitHoverBg)),
+							s.Pressed(s.Scale(0.97)),
+							myui.Animate(trTactile),
+						).OnClick(func() {
+							delMenuOpen.Set(false)
+							if actions.OnPermanentDeleteMessage != nil {
+								actions.OnPermanentDeleteMessage(msgID)
+							}
+						}).Children(func() {
+							myui.Icon(icoClose).Style(s.Width(13), s.Height(13), s.NoShrink(true), s.TextColor(colTrayPopQuitHoverFg))
+							myui.Text("彻底删除").Style(
+								s.FontSize(12),
+								s.FontWeight(s.Semibold),
+								s.TextColor(colTrayPopQuitHoverFg),
+								s.SingleLine(true),
+							)
+						})
+					}
+
+					if smartisan {
+						myui.Row().Label("已读").Tooltip("标为已读").Style(
+							s.Width(25),
+							s.Height(24),
+							s.NoShrink(true),
+							centerBoth,
+							s.Cursor(s.CursorPointer),
+							smButtonAttr(true, 6.5, true),
+						).OnClick(func() {
+							delMenuOpen.Set(false)
+							if actions.OnMarkRead != nil {
+								actions.OnMarkRead(msgID)
+							}
+						}).Children(func() {
+							myui.Icon(icoCheck).Style(s.Width(12), s.Height(12), s.TextColor(colTrayPopOkFg))
+						})
+
+						delBtn = myui.Row().Label("删除").Tooltip("删除邮件").Style(
+							s.Width(25),
+							s.Height(24),
+							s.NoShrink(true),
+							centerBoth,
+							s.Cursor(s.CursorPointer),
+							smButtonAttr(true, 6.5, true),
+						).OnClick(func() {
+							delMenuOpen.Set(!delMenuOpen.Peek())
+						}).Children(func() {
+							myui.Icon(icoTrash).Style(
+								s.Width(12),
+								s.Height(12),
+								s.TextColor(colTrayPopQuitHoverFg),
+							)
+						})
+						myui.Popover(delBtn, delMenuOpen, renderDeleteMenu)
+						return
+					}
+
+					// Arc 风格恢复悬停平滑展开文字的胶囊动画（已读绿色，删除红色，点击删除弹出浮层菜单）
+					renderArcStandaloneExpandingPill(ArcExpandingAction{
+						ID:    "tray-read-" + msgID,
+						Icon:  icoCheck,
+						Label: "已读",
+						IconColorFn: func() s.Color {
+							return colTrayPopOkFg
+						},
+						OnClick: func() {
+							delMenuOpen.Set(false)
+							if actions.OnMarkRead != nil {
+								actions.OnMarkRead(msgID)
+							}
+						},
+					}, 24, false)
+
+					renderArcStandaloneExpandingPill(ArcExpandingAction{
+						ID:                   "tray-delete-" + msgID,
+						Icon:                 icoTrash,
+						Label:                "删除",
+						Danger:               true,
+						ActiveFn:             delMenuOpen.Get,
+						KeepExpandedOnActive: true,
+						IconColorFn: func() s.Color {
+							return colTrayPopQuitHoverFg
+						},
+						OnClick: func() {
+							delMenuOpen.Set(!delMenuOpen.Peek())
+						},
+						PopoverOpen: delMenuOpen,
+						PopoverFn:   renderDeleteMenu,
+					}, 24, false)
+				})
+			})
 		})
 	})
 }
