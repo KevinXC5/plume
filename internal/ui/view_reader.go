@@ -662,7 +662,19 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 			})
 		})
 
-		// 6. 附件卡片区（紧邻收件人详情卡片下方，附带常见文件类型图标，点击一键下载并打开）
+		// 6. 一次性验证码快捷复制条（仅识别到高置信度验证码时出现，支持补拉正文后响应式更新）
+		detailEmailID := email.ID
+		detailOTP := myui.NewMemo(func() string {
+			if cur := m.selectedMessage.Get(); cur != nil && cur.ID == detailEmailID {
+				return m.ExtractVerificationCodeFor(*cur)
+			}
+			return m.ExtractVerificationCodeFor(email)
+		})
+		myui.DynamicOn(detailOTP.Get, func(code string) {
+			renderVerificationCodeBar(m, "reader:"+detailEmailID, code)
+		})
+
+		// 7. 附件卡片区（紧邻收件人详情卡片下方，附带常见文件类型图标，点击一键下载并打开）
 		if len(email.Attachments) > 0 {
 			myui.Column().Style(s.Width(s.Fill), s.Gap(7)).Children(func() {
 				myui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Wrap(true)).Children(func() {
@@ -1137,6 +1149,14 @@ func renderGroupedAccordionItem(m *MailModel, initial mail.Message) {
 				)
 			}
 
+			// 一次性验证码快捷复制条（随补拉完整正文响应式更新）
+			groupOTP := myui.NewMemo(func() string {
+				return m.ExtractVerificationCodeFor(liveMsg.Get())
+			})
+			myui.DynamicOn(groupOTP.Get, func(code string) {
+				renderVerificationCodeBar(m, "reader-group:"+msgID, code)
+			})
+
 			// 附件卡片区
 			if len(msg.Attachments) > 0 {
 				myui.Column().Style(s.Width(s.Fill), s.Gap(7)).Children(func() {
@@ -1387,6 +1407,165 @@ func renderAISummaryCard(m *MailModel, emailID string) {
 					})
 				}
 			})
+		})
+	})
+}
+
+// renderVerificationCodeBar 在邮件正文上方渲染克制的一次性验证码快捷复制条（未识别到验证码时不渲染任何节点）。
+func renderVerificationCodeBar(m *MailModel, scopeKey, code string) {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return
+	}
+	smartisan := isSmartisanUI()
+	textPriCol := uiTextPrimaryCol()
+	textSecCol := uiTextSecondaryCol()
+	accentFg := colAccentBlue
+	if smartisan {
+		accentFg = smAccent
+	}
+
+	isCopied := myui.NewMemo(func() bool {
+		return m != nil && m.otpCopiedKey != nil && m.otpCopiedKey.Get() == scopeKey
+	})
+
+	myui.Row().Style(
+		s.Width(s.Fill),
+		s.Padding(9, 12, 9, 14),
+		s.Radius(11),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+		s.Gap(12),
+		s.Background(func() s.Color {
+			if isCopied.Get() {
+				return colOTPCopiedBg
+			}
+			return colOTPCardBg
+		}),
+		s.BorderWidth(1),
+		s.BorderColor(func() s.Color {
+			if isCopied.Get() {
+				return colOTPCopiedBorder
+			}
+			return colOTPCardBorder
+		}),
+		s.Enter(s.Opacity(0), s.Y(-3)),
+		myui.Animate(trTactile),
+	).Children(func() {
+		myui.Row().Style(s.Align(s.Center), s.Gap(8), s.MinWidth(0), s.Grow(1)).Children(func() {
+			myui.Icon(icoShield).Style(
+				s.Width(15),
+				s.Height(15),
+				s.NoShrink(true),
+				s.TextColor(func() s.Color {
+					if isCopied.Get() {
+						return colOTPCopiedFg
+					}
+					return accentFg
+				}),
+			)
+			myui.Text("验证码").Style(
+				s.FontSize(12.5),
+				s.FontWeight(s.Medium),
+				s.TextColor(textSecCol),
+				s.NoWrap(true),
+			)
+			myui.Text(code).Style(
+				s.FontSize(15),
+				s.FontWeight(s.Bold),
+				s.TextColor(textPriCol),
+				s.SingleLine(true),
+			)
+		})
+
+		if smartisan {
+			myui.Row().Label("复制验证码").Style(
+				s.Height(28),
+				s.Padding(0, 12),
+				s.Gap(5),
+				centerBoth,
+				s.NoShrink(true),
+				s.Cursor(s.CursorPointer),
+				smButtonAttr(true, 7, true),
+			).OnClick(func() {
+				if m != nil {
+					m.CopyVerificationCode(scopeKey, code)
+				}
+			}).Children(func() {
+				myui.Icon(func() *myui.SVG {
+					if isCopied.Get() {
+						return icoCheck
+					}
+					return icoCopy
+				}).Style(
+					s.Width(12.5),
+					s.Height(12.5),
+					s.TextColor(func() s.Color {
+						if isCopied.Get() {
+							return colOTPCopiedFg
+						}
+						return smAccent
+					}),
+				)
+				myui.Text(func() string {
+					if isCopied.Get() {
+						return "已复制"
+					}
+					return "复制验证码"
+				}).Style(
+					s.FontSize(12),
+					s.FontWeight(s.Semibold),
+					s.TextColor(func() s.Color {
+						if isCopied.Get() {
+							return colOTPCopiedFg
+						}
+						return textPriCol
+					}),
+					s.NoWrap(true),
+				)
+			})
+			return
+		}
+
+		myui.Row().Label("复制验证码").Style(
+			s.Height(28),
+			s.Padding(0, 12),
+			s.Radius(999),
+			s.Gap(5),
+			centerBoth,
+			s.NoShrink(true),
+			s.Cursor(s.CursorPointer),
+			s.Background(func() s.Color {
+				if isCopied.Get() {
+					return colOTPCopiedFg
+				}
+				return colArcPrimaryBg
+			}),
+			s.Hover(s.Scale(1.03)),
+			s.Pressed(s.Scale(0.95)),
+			myui.Animate(trTactile),
+		).OnClick(func() {
+			if m != nil {
+				m.CopyVerificationCode(scopeKey, code)
+			}
+		}).Children(func() {
+			myui.Icon(func() *myui.SVG {
+				if isCopied.Get() {
+					return icoCheck
+				}
+				return icoCopy
+			}).Style(s.Width(12.5), s.Height(12.5), s.TextColor(colArcPrimaryFg))
+			myui.Text(func() string {
+				if isCopied.Get() {
+					return "已复制"
+				}
+				return "复制验证码"
+			}).Style(
+				s.FontSize(12),
+				s.FontWeight(s.Semibold),
+				s.TextColor(colArcPrimaryFg),
+				s.NoWrap(true),
+			)
 		})
 	})
 }

@@ -696,6 +696,9 @@ func Run(opts RunOptions) error {
 	mygo.App.OnReady(func() {
 		model.notifySysSupported.Set(mygo.NotificationsSupported())
 		model.refreshBgSnapshot()
+		installPlatformOTPNotificationSupport(func(code string) {
+			log.Printf("[notify] 已通过系统通知一键复制验证码 (len=%d)", len(code))
+		})
 		applyThemeMode(model.themeMode.Peek())
 		// 跟随系统外观模式时，实时响应 macOS 深/浅色切换并同步 Dock 双图标
 		mygo.Theme.OnUpdated(func() {
@@ -822,6 +825,23 @@ func Run(opts RunOptions) error {
 			OnMarkRead: func(msgID string) {
 				model.dispatch(func() {
 					model.MarkRead(msgID)
+				})
+			},
+			OnCopyCode: func(_ string, code string) {
+				code = strings.TrimSpace(code)
+				if code == "" {
+					return
+				}
+				mygo.Clipboard.WriteText(code)
+			},
+			OnDeleteMessage: func(msgID string) {
+				model.dispatch(func() {
+					model.DeleteMessage(msgID)
+				})
+			},
+			OnPermanentDeleteMessage: func(msgID string) {
+				model.dispatch(func() {
+					model.PermanentDeleteMessageByID(msgID)
 				})
 			},
 			OnOpenCompose: func() {
@@ -1052,6 +1072,10 @@ func Run(opts RunOptions) error {
 						copy(msgsCopy, ev.Messages)
 						for i := range msgsCopy {
 							msgsCopy[i].Snippet = "已隐藏正文预览"
+							msgsCopy[i].BodyText = ""
+							msgsCopy[i].BodyHTML = ""
+							msgsCopy[i].BodyTextRef = ""
+							msgsCopy[i].BodyHTMLRef = ""
 						}
 						popupEv.Messages = msgsCopy
 					}
@@ -1059,9 +1083,20 @@ func Run(opts RunOptions) error {
 				}
 				first := ev.Messages[0]
 				if sendSystem {
-					sender := strings.TrimSpace(first.FromName)
+					notifyMsg := first
+					otpCode := ""
+					if previewOn {
+						for i := range ev.Messages {
+							if c := model.ExtractVerificationCodeFor(ev.Messages[i]); c != "" {
+								notifyMsg = ev.Messages[i]
+								otpCode = c
+								break
+							}
+						}
+					}
+					sender := strings.TrimSpace(notifyMsg.FromName)
 					if sender == "" {
-						sender = strings.TrimSpace(first.FromEmail)
+						sender = strings.TrimSpace(notifyMsg.FromEmail)
 					}
 					if sender == "" {
 						sender = "新邮件"
@@ -1070,38 +1105,78 @@ func Run(opts RunOptions) error {
 					if acctLabel != "" {
 						title = sender + " · " + acctLabel
 					}
-					sub := strings.TrimSpace(first.Subject)
+					sub := strings.TrimSpace(notifyMsg.Subject)
 					if sub == "" {
 						sub = "（无主题）"
 					}
-					body := first.Snippet
+					body := notifyMsg.Snippet
 					if !previewOn {
 						body = "您收到新邮件"
-					}
-					if len(ev.Messages) > 1 {
+					} else if otpCode != "" {
+						if trimmed := strings.TrimSpace(body); trimmed != "" && !strings.HasPrefix(trimmed, "验证码") {
+							body = "验证码：" + otpCode + "\n" + trimmed
+						} else if trimmed == "" {
+							body = "验证码：" + otpCode
+						}
+						if len(ev.Messages) > 1 {
+							body += "\n另有 " + strconv.Itoa(len(ev.Messages)-1) + " 封新邮件"
+						}
+					} else if len(ev.Messages) > 1 {
 						body = sender + " 等发来 " + strconv.Itoa(len(ev.Messages)) + " 封新邮件"
 					}
-					n := mygo.NewNotification(mygo.NotificationOptions{
-						ID:       mailNotifyIDPrefix + first.ID,
-						Title:    title,
-						Subtitle: sub,
-						Body:     body,
-						Silent:   !snap.NotifySound,
-						Group:    "plume-new-mail",
-					})
-					// 跳转由全局 App.OnNotificationClick 统一承接，此处仅在点击后撤掉通知中心该条目
-					n.OnClick(func() {
-						n.Close()
-					})
-					go func(msgID, label string) {
-						ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-						defer cancel()
-						if err := n.ShowContext(ctx); err != nil {
-							log.Printf("[notify] 发送系统通知失败 (account=%s, id=%s): %v", label, msgID, err)
-							return
-						}
-						log.Printf("[notify] 系统通知已投递 (account=%s, id=%s)", label, msgID)
-					}(first.ID, acctLabel)
+					notifyID := mailNotifyIDPrefix + notifyMsg.ID
+					silent := !snap.NotifySound
+					if otpCode != "" {
+						go func(msgID, label, nID, nTitle, nSub, nBody, code string, isSilent bool) {
+							handled, err := sendPlatformOTPNotification(nID, nTitle, nSub, nBody, "plume-new-mail", code, isSilent)
+							if handled {
+								if err != nil {
+									log.Printf("[notify] 发送系统验证码通知失败 (account=%s, id=%s): %v", label, msgID, err)
+									return
+								}
+								log.Printf("[notify] 系统验证码通知已投递 (account=%s, id=%s)", label, msgID)
+								return
+							}
+							n := mygo.NewNotification(mygo.NotificationOptions{
+								ID:       nID,
+								Title:    nTitle,
+								Subtitle: nSub,
+								Body:     nBody,
+								Silent:   isSilent,
+								Group:    "plume-new-mail",
+							})
+							n.OnClick(func() { n.Close() })
+							ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+							defer cancel()
+							if err := n.ShowContext(ctx); err != nil {
+								log.Printf("[notify] 发送系统通知失败 (account=%s, id=%s): %v", label, msgID, err)
+								return
+							}
+							log.Printf("[notify] 系统通知已投递 (account=%s, id=%s)", label, msgID)
+						}(notifyMsg.ID, acctLabel, notifyID, title, sub, body, otpCode, silent)
+					} else {
+						n := mygo.NewNotification(mygo.NotificationOptions{
+							ID:       notifyID,
+							Title:    title,
+							Subtitle: sub,
+							Body:     body,
+							Silent:   silent,
+							Group:    "plume-new-mail",
+						})
+						// 跳转由全局 App.OnNotificationClick 统一承接，此处仅在点击后撤掉通知中心该条目
+						n.OnClick(func() {
+							n.Close()
+						})
+						go func(msgID, label string) {
+							ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+							defer cancel()
+							if err := n.ShowContext(ctx); err != nil {
+								log.Printf("[notify] 发送系统通知失败 (account=%s, id=%s): %v", label, msgID, err)
+								return
+							}
+							log.Printf("[notify] 系统通知已投递 (account=%s, id=%s)", label, msgID)
+						}(notifyMsg.ID, acctLabel)
+					}
 				}
 			})
 			engine.StartRealtimePush(pushCtx)
@@ -1125,6 +1200,7 @@ func Run(opts RunOptions) error {
 
 	mygo.App.OnBeforeQuit(func(_ *mygo.QuitEvent) {
 		quitting.Store(true)
+		closeCopiedHUD()
 		cancelWindowHibernate()
 		model.cancelAutoRestart(false)
 		webMgrMu.Lock()

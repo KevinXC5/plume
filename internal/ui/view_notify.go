@@ -13,12 +13,21 @@ import (
 
 // NewMailPopupItem 描述右上角新邮件实时推送（或稍后提醒到期）悬浮通知卡片的展示数据。
 type NewMailPopupItem struct {
-	Seq          uint64
-	Message      mail.Message
-	Account      mail.AccountConfig
-	ExtraCount   int
-	IsSnoozeWake bool
+	Seq              uint64
+	Message          mail.Message
+	Account          mail.AccountConfig
+	ExtraCount       int
+	IsSnoozeWake     bool
+	VerificationCode string
 }
+
+var (
+	colOTPCardBg       = s.LightDark(s.RGBA(37, 99, 235, 0.065), s.RGBA(96, 165, 250, 0.12))
+	colOTPCardBorder   = s.LightDark(s.RGBA(37, 99, 235, 0.16), s.RGBA(96, 165, 250, 0.24))
+	colOTPCopiedBg     = s.LightDark(s.RGBA(22, 163, 74, 0.12), s.RGBA(74, 222, 128, 0.18))
+	colOTPCopiedBorder = s.LightDark(s.RGBA(22, 163, 74, 0.28), s.RGBA(74, 222, 128, 0.34))
+	colOTPCopiedFg     = s.LightDark(s.Hex("#15803D"), s.Hex("#86EFAC"))
+)
 
 // newMailBannerBottomAnchored 返回应用内新邮件弹窗是否应锚定在窗口右下角。
 // macOS 系统通知横幅固定出现在屏幕右上角，应用内弹窗放在窗口右下角可彻底避免重叠；
@@ -48,9 +57,11 @@ func resolveNewMailNotifyChannels(notifyOn, sysOn, sysSupported, inAppOn, window
 // 采用有限时长的弹簧入场与平滑淡出动效，零无限循环动画，静置保持 0.0% CPU。
 func renderNewMailBanner(
 	item *myui.Signal[*NewMailPopupItem],
+	copiedKey *myui.Signal[string],
 	hasUpdateCard func() bool,
 	onOpen func(mail.Message),
 	onMarkRead func(mail.Message),
+	onCopyCode func(scopeKey, code string),
 	onDismiss func(),
 ) {
 	if item == nil {
@@ -66,17 +77,19 @@ func renderNewMailBanner(
 	}, nil)
 
 	myui.For(items, func(ev NewMailPopupItem) string {
-		return fmt.Sprintf("new-mail-banner:%d:%s", ev.Seq, ev.Message.ID)
+		return fmt.Sprintf("new-mail-banner:%d:%s:%s", ev.Seq, ev.Message.ID, ev.VerificationCode)
 	}, func(ev NewMailPopupItem) {
-		renderNewMailBannerCard(ev, hasUpdateCard, onOpen, onMarkRead, onDismiss)
+		renderNewMailBannerCard(ev, copiedKey, hasUpdateCard, onOpen, onMarkRead, onCopyCode, onDismiss)
 	})
 }
 
 func renderNewMailBannerCard(
 	ev NewMailPopupItem,
+	copiedKey *myui.Signal[string],
 	hasUpdateCard func() bool,
 	onOpen func(mail.Message),
 	onMarkRead func(mail.Message),
+	onCopyCode func(scopeKey, code string),
 	onDismiss func(),
 ) {
 	msg := ev.Message
@@ -328,6 +341,160 @@ func renderNewMailBannerCard(
 				}
 			})
 		})
+
+		// 仅识别到一次性验证码时显示专属快捷复制条（点击仅复制验证码本身并原地反馈「已复制」）
+		if code := strings.TrimSpace(ev.VerificationCode); code != "" {
+			scopeKey := fmt.Sprintf("popup:%d:%s", ev.Seq, msg.ID)
+			isCopied := myui.NewMemo(func() bool {
+				return copiedKey != nil && copiedKey.Get() == scopeKey
+			})
+			accentFg := colAccentBlue
+			if smartisan {
+				accentFg = smAccent
+			}
+			myui.Row().Style(
+				s.Width(s.Fill),
+				s.Padding(0, 14, 10, 14),
+			).Children(func() {
+				myui.Row().Style(
+					s.Width(s.Fill),
+					s.Padding(6, 8, 6, 10),
+					s.Radius(9),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Gap(8),
+					s.Background(func() s.Color {
+						if isCopied.Get() {
+							return colOTPCopiedBg
+						}
+						return colOTPCardBg
+					}),
+					s.BorderWidth(1),
+					s.BorderColor(func() s.Color {
+						if isCopied.Get() {
+							return colOTPCopiedBorder
+						}
+						return colOTPCardBorder
+					}),
+					myui.Animate(trTactile),
+				).Children(func() {
+					myui.Row().Style(s.Align(s.Center), s.Gap(6), s.MinWidth(0), s.Grow(1)).Children(func() {
+						myui.Icon(icoShield).Style(
+							s.Width(13.5),
+							s.Height(13.5),
+							s.NoShrink(true),
+							s.TextColor(func() s.Color {
+								if isCopied.Get() {
+									return colOTPCopiedFg
+								}
+								return accentFg
+							}),
+						)
+						myui.Text("验证码").Style(
+							s.FontSize(11.5),
+							s.FontWeight(s.Medium),
+							s.TextColor(textSecCol),
+							s.NoWrap(true),
+						)
+						myui.Text(code).Style(
+							s.FontSize(13.5),
+							s.FontWeight(s.Bold),
+							s.TextColor(textPriCol),
+							s.SingleLine(true),
+						)
+					})
+
+					if smartisan {
+						myui.Row().Label("复制验证码").Style(
+							s.Height(25),
+							s.Padding(0, 9),
+							s.Gap(4),
+							centerBoth,
+							s.NoShrink(true),
+							s.Cursor(s.CursorPointer),
+							smButtonAttr(true, 6.5, true),
+						).OnClick(func() {
+							if onCopyCode != nil {
+								onCopyCode(scopeKey, code)
+							}
+						}).Children(func() {
+							myui.Icon(func() *myui.SVG {
+								if isCopied.Get() {
+									return icoCheck
+								}
+								return icoCopy
+							}).Style(
+								s.Width(11.5),
+								s.Height(11.5),
+								s.TextColor(func() s.Color {
+									if isCopied.Get() {
+										return colOTPCopiedFg
+									}
+									return smAccent
+								}),
+							)
+							myui.Text(func() string {
+								if isCopied.Get() {
+									return "已复制"
+								}
+								return "复制验证码"
+							}).Style(
+								s.FontSize(11.5),
+								s.FontWeight(s.Semibold),
+								s.TextColor(func() s.Color {
+									if isCopied.Get() {
+										return colOTPCopiedFg
+									}
+									return textPriCol
+								}),
+								s.NoWrap(true),
+							)
+						})
+					} else {
+						myui.Row().Label("复制验证码").Style(
+							s.Height(25),
+							s.Padding(0, 10),
+							s.Radius(999),
+							s.Gap(4),
+							centerBoth,
+							s.NoShrink(true),
+							s.Cursor(s.CursorPointer),
+							s.Background(func() s.Color {
+								if isCopied.Get() {
+									return colOTPCopiedFg
+								}
+								return colArcPrimaryBg
+							}),
+							s.Hover(s.Scale(1.03)),
+							s.Pressed(s.Scale(0.95)),
+							myui.Animate(trTactile),
+						).OnClick(func() {
+							if onCopyCode != nil {
+								onCopyCode(scopeKey, code)
+							}
+						}).Children(func() {
+							myui.Icon(func() *myui.SVG {
+								if isCopied.Get() {
+									return icoCheck
+								}
+								return icoCopy
+							}).Style(s.Width(11.5), s.Height(11.5), s.TextColor(colArcPrimaryFg))
+							myui.Text(func() string {
+								if isCopied.Get() {
+									return "已复制"
+								}
+								return "复制验证码"
+							}).Style(
+								s.FontSize(11.5),
+								s.FontWeight(s.Semibold),
+								s.TextColor(colArcPrimaryFg),
+								s.NoWrap(true),
+							)
+						})
+					}
+				})
+			})
+		}
 
 		// 底部快捷操作条：剩余新邮件计数 + 「标为已读」次按钮 + 「查看」主按钮
 		var footerSurface s.Attr

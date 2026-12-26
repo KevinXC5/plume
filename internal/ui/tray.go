@@ -12,15 +12,18 @@ import (
 
 // trayCallbacks 定义托盘菜单、弹出卡片与点击事件回调，解耦窗口与业务状态操作。
 type trayCallbacks struct {
-	Snapshot      func() trayPopoverSnapshot
-	OnShowWindow  func()
-	OnOpenUnread  func()
-	OnOpenInbox   func()
-	OnOpenMessage func(msgID string)
-	OnMarkRead    func(msgID string)
-	OnOpenCompose func()
-	OnSyncNow     func()
-	OnQuit        func()
+	Snapshot                 func() trayPopoverSnapshot
+	OnShowWindow             func()
+	OnOpenUnread             func()
+	OnOpenInbox              func()
+	OnOpenMessage            func(msgID string)
+	OnMarkRead               func(msgID string)
+	OnCopyCode               func(msgID, code string)
+	OnDeleteMessage          func(msgID string)
+	OnPermanentDeleteMessage func(msgID string)
+	OnOpenCompose            func()
+	OnSyncNow                func()
+	OnQuit                   func()
 }
 
 // trayController 统一管理 macOS 菜单栏与 Windows（及其他桌面平台）系统托盘，
@@ -268,6 +271,21 @@ func (tc *trayController) TogglePopover() {
 		OnMarkRead: func(msgID string) {
 			if tc.cb.OnMarkRead != nil {
 				tc.cb.OnMarkRead(msgID)
+			}
+		},
+		OnCopyCode: func(msgID, code string) {
+			if tc.cb.OnCopyCode != nil {
+				tc.cb.OnCopyCode(msgID, code)
+			}
+		},
+		OnDeleteMessage: func(msgID string) {
+			if tc.cb.OnDeleteMessage != nil {
+				tc.cb.OnDeleteMessage(msgID)
+			}
+		},
+		OnPermanentDeleteMessage: func(msgID string) {
+			if tc.cb.OnPermanentDeleteMessage != nil {
+				tc.cb.OnPermanentDeleteMessage(msgID)
 			}
 		},
 		OnOpenCompose: func() {

@@ -58,9 +58,16 @@ func init() {
 
 // renderPlumeAppLogo 渲染 Plume 真实官方应用图标（随深/浅色主题实时切换，与 macOS Dock 图标 100% 一致）。
 func renderPlumeAppLogo(darkMode *myui.Signal[bool], size float32) {
+	renderPlumeAppLogoFunc(func() bool {
+		return darkMode != nil && darkMode.Get()
+	}, size)
+}
+
+// renderPlumeAppLogoFunc 渲染 Plume 官方应用图标（接受响应式深色判定函数，供主界面与托盘弹窗复用）。
+func renderPlumeAppLogoFunc(isDark func() bool, size float32) {
 	if imgAppIconLight != nil || imgAppIconDark != nil {
 		myui.Image(func() myui.ImageSource {
-			if darkMode != nil && darkMode.Get() && imgAppIconDark != nil {
+			if isDark != nil && isDark() && imgAppIconDark != nil {
 				return imgAppIconDark
 			}
 			if imgAppIconLight != nil {

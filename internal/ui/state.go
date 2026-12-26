@@ -277,6 +277,7 @@ type MailModel struct {
 	listToolbarHoveredID *myui.Signal[string]
 	listToolbarConfirmID *myui.Signal[string]
 	sidebarConfirmID     *myui.Signal[string]
+	otpCopiedKey         *myui.Signal[string]
 
 	// Arc UI 动态过程胶囊按钮状态机（Idle / Pending / Success / Error）
 	composeSendState  *myui.Signal[ActionBtnState]
@@ -438,7 +439,8 @@ type MailModel struct {
 	onUIStyleChange   func(style string)
 	onThemeChange     func(dark bool)
 	onUnreadChange    func(unread int)
-	onTrayStateChange func()
+	onTrayStateChange    func()
+	onClipboardWriteText func(string)
 	onLoadHTML                func(html string, dark bool)
 	onLoadMessageHTML         func(msg mail.Message, dark bool)
 	onReleaseHTMLView         func()
@@ -915,6 +917,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		listToolbarHoveredID:   myui.NewSignal(""),
 		listToolbarConfirmID:   myui.NewSignal(""),
 		sidebarConfirmID:       myui.NewSignal(""),
+		otpCopiedKey:           myui.NewSignal(""),
 		composeSendState:       myui.NewSignal(ActionIdle),
 		composeDraftState:      myui.NewSignal(ActionIdle),
 		aiModelsState:          myui.NewSignal(ActionIdle),
@@ -9070,14 +9073,77 @@ func foldersMapEqual(a, b map[string][]mail.Folder) bool {
 	return true
 }
 
+// writeClipboardText 安全写入系统剪贴板（支持测试注入并避免无头单测在未启动主循环时阻塞）。
+func (m *MailModel) writeClipboardText(text string) {
+	if m != nil && m.onClipboardWriteText != nil {
+		m.onClipboardWriteText(text)
+		return
+	}
+	if m != nil && m.win == nil {
+		return
+	}
+	mygo.Clipboard.WriteText(text)
+}
+
 // CopyToClipboard 将文本复制到系统剪贴板并弹出轻提示。
 func (m *MailModel) CopyToClipboard(text, label string) {
 	txt := strings.TrimSpace(text)
 	if txt == "" {
 		return
 	}
-	mygo.Clipboard.WriteText(txt)
+	m.writeClipboardText(txt)
 	m.Notify("已复制" + label)
+}
+
+// ExtractVerificationCodeFor 本地识别单封邮件中的一次性验证码；若内存中暂无正文则按需读取外置正文兜底。
+func (m *MailModel) ExtractVerificationCodeFor(msg mail.Message) string {
+	if code := mail.ExtractMessageVerificationCode(msg); code != "" {
+		return code
+	}
+	if m == nil {
+		return ""
+	}
+	bodyText := msg.BodyText
+	if bodyText == "" && msg.HasText() {
+		bodyText = m.ResolveMessageText(msg)
+	}
+	bodyHTML := msg.BodyHTML
+	if bodyText == "" && bodyHTML == "" && msg.HasHTML() {
+		bodyHTML = m.ResolveMessageHTMLForRender(msg)
+	}
+	if bodyText == msg.BodyText && bodyHTML == msg.BodyHTML {
+		return ""
+	}
+	return mail.ExtractVerificationCode(msg.Subject, bodyText, bodyHTML, msg.Snippet)
+}
+
+// CopyVerificationCode 仅将识别到的验证码本身写入系统剪贴板；
+// 有原地「已复制」绿态反馈（scopeKey 非空）时不再重复弹右下角 Toast，避免双重提示干扰。
+func (m *MailModel) CopyVerificationCode(scopeKey, code string) {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return
+	}
+	m.writeClipboardText(code)
+	if scopeKey != "" && m.otpCopiedKey != nil {
+		m.otpCopiedKey.Set(scopeKey)
+		if m.win != nil {
+			time.AfterFunc(1800*time.Millisecond, func() {
+				select {
+				case <-m.stopCh:
+					return
+				default:
+				}
+				m.dispatch(func() {
+					if m.otpCopiedKey.Peek() == scopeKey {
+						m.otpCopiedKey.Set("")
+					}
+				})
+			})
+		}
+		return
+	}
+	m.Notify("已复制验证码 " + code)
 }
 
 // ToggleReadByID 切换指定邮件（或多选邮件）的已读/未读状态并双向同步云端。
@@ -9500,6 +9566,20 @@ func (m *MailModel) RestoreMessages(primary mail.Message) {
 // PermanentDeleteMessages 彻底永久删除单封或当前多选的全部邮件（立即从本地移除并同步云端 EXPUNGE）。
 func (m *MailModel) PermanentDeleteMessages(primary mail.Message) {
 	m.permanentDeleteMessageListInternal(m.TargetMessagesFor(primary), true)
+}
+
+// PermanentDeleteMessageByID 仅彻底永久删除指定 ID 的单封邮件，不影响主列表多选状态（供托盘快速删除使用）。
+func (m *MailModel) PermanentDeleteMessageByID(id string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	for _, msg := range m.messages.Peek() {
+		if msg.ID == id {
+			m.permanentDeleteMessageListInternal([]mail.Message{msg}, false)
+			return
+		}
+	}
 }
 
 // permanentDeleteMessageListInternal 彻底永久删除指定邮件集合（支持可选清理主列表多选态，供主列表与往来邮件弹窗共用）。

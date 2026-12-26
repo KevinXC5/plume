@@ -126,9 +126,11 @@ func renderOverlays(m *MailModel) {
 	renderSidebarContextMenuOverlay(m)
 	renderNewMailBanner(
 		m.newMailPopup,
+		m.otpCopiedKey,
 		func() bool { return m.updateFloatingCardMode() != updateBannerNone },
 		m.OpenNewMailFromPopup,
 		m.MarkNewMailReadFromPopup,
+		m.CopyVerificationCode,
 		func() { m.DismissNewMailPopup(0) },
 	)
 	renderMailContextMenuOverlay(m.contextMenu, MailContextMenuActions{

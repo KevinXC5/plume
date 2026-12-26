@@ -30,8 +30,10 @@ var (
 	colTrayPopBadgeBg       = s.Hex("#EF4444")
 	colTrayPopBadgeFg       = s.Hex("#FFFFFF")
 	colTrayPopOkBg          = s.LightDark(s.RGBA(22, 163, 74, 0.11), s.RGBA(74, 222, 128, 0.14))
+	colTrayPopOkHoverBg     = s.LightDark(s.RGBA(22, 163, 74, 0.19), s.RGBA(74, 222, 128, 0.24))
 	colTrayPopOkFg          = s.LightDark(s.Hex("#15803D"), s.Hex("#86EFAC"))
-	colTrayPopQuitHoverBg   = s.LightDark(s.RGBA(220, 38, 38, 0.10), s.RGBA(248, 113, 113, 0.16))
+	colTrayPopDelBg         = s.LightDark(s.RGBA(220, 38, 38, 0.085), s.RGBA(248, 113, 113, 0.13))
+	colTrayPopQuitHoverBg   = s.LightDark(s.RGBA(220, 38, 38, 0.16), s.RGBA(248, 113, 113, 0.22))
 	colTrayPopQuitHoverFg   = s.LightDark(s.Hex("#DC2626"), s.Hex("#FCA5A5"))
 	colTrayPopEmptyCircleBg = s.LightDark(s.RGBA(15, 23, 42, 0.05), s.RGBA(255, 255, 255, 0.07))
 	colTrayPopFallbackBg    = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#1C1D22"))
@@ -40,13 +42,14 @@ var (
 
 // trayUnreadPreview 表示菜单栏弹出卡片中的单条未读邮件摘要。
 type trayUnreadPreview struct {
-	ID         string
-	Sender     string
-	AvatarSeed string
-	AvatarText string
-	Subject    string
-	Snippet    string
-	TimeText   string
+	ID               string
+	Sender           string
+	AvatarSeed       string
+	AvatarText       string
+	Subject          string
+	Snippet          string
+	TimeText         string
+	VerificationCode string
 }
 
 // trayPopoverSnapshot 表示菜单栏弹出卡片的一次不可变状态快照。
@@ -55,11 +58,12 @@ type trayPopoverSnapshot struct {
 	Syncing     bool
 	HasAccounts bool
 	Smartisan   bool
+	DarkMode    bool
 	Previews    []trayUnreadPreview
 }
 
 func trayPopoverSnapshotEqual(a, b trayPopoverSnapshot) bool {
-	if a.UnreadCount != b.UnreadCount || a.Syncing != b.Syncing || a.HasAccounts != b.HasAccounts || a.Smartisan != b.Smartisan || len(a.Previews) != len(b.Previews) {
+	if a.UnreadCount != b.UnreadCount || a.Syncing != b.Syncing || a.HasAccounts != b.HasAccounts || a.Smartisan != b.Smartisan || a.DarkMode != b.DarkMode || len(a.Previews) != len(b.Previews) {
 		return false
 	}
 	for i := range a.Previews {
@@ -76,13 +80,16 @@ func newTrayPopoverSignal(initial trayPopoverSnapshot) *myui.Signal[trayPopoverS
 
 // trayPopoverActions 定义菜单栏弹出卡片内部的全部用户交互回调。
 type trayPopoverActions struct {
-	OnShowWindow  func()
-	OnOpenUnread  func()
-	OnOpenMessage func(msgID string)
-	OnMarkRead    func(msgID string)
-	OnOpenCompose func()
-	OnSyncNow     func()
-	OnQuit        func()
+	OnShowWindow             func()
+	OnOpenUnread             func()
+	OnOpenMessage            func(msgID string)
+	OnMarkRead               func(msgID string)
+	OnCopyCode               func(msgID, code string)
+	OnDeleteMessage          func(msgID string)
+	OnPermanentDeleteMessage func(msgID string)
+	OnOpenCompose            func()
+	OnSyncNow                func()
+	OnQuit                   func()
 }
 
 // buildTrayPopoverSnapshot 从 MailModel 当前状态采集菜单栏弹出卡片的只读快照（最多取最新 4 封未读）。
@@ -141,13 +148,14 @@ func buildTrayPopoverSnapshot(m *MailModel) trayPopoverSnapshot {
 			avatarText = mail.AvatarInitials(sender, msg.FromEmail)
 		}
 		previews = append(previews, trayUnreadPreview{
-			ID:         msg.ID,
-			Sender:     sender,
-			AvatarSeed: avatarSeed,
-			AvatarText: avatarText,
-			Subject:    subject,
-			Snippet:    snippet,
-			TimeText:   formatNotifyTime(msg.Date),
+			ID:               msg.ID,
+			Sender:           sender,
+			AvatarSeed:       avatarSeed,
+			AvatarText:       avatarText,
+			Subject:          subject,
+			Snippet:          snippet,
+			TimeText:         formatNotifyTime(msg.Date),
+			VerificationCode: m.ExtractVerificationCodeFor(msg),
 		})
 	}
 
@@ -161,6 +169,7 @@ func buildTrayPopoverSnapshot(m *MailModel) trayPopoverSnapshot {
 		Syncing:     m.syncing.Peek(),
 		HasAccounts: hasAccounts,
 		Smartisan:   m.IsSmartisanPeek(),
+		DarkMode:    m.darkMode.Peek(),
 		Previews:    previews,
 	}
 }
@@ -179,6 +188,9 @@ func estimateTrayPopoverHeight(snap trayPopoverSnapshot) int {
 				bodyH += 66
 			} else {
 				bodyH += 50
+			}
+			if p.VerificationCode != "" {
+				bodyH += 28
 			}
 		}
 		if snap.UnreadCount > len(snap.Previews) {
@@ -243,6 +255,10 @@ func buildTrayPopoverView(state *myui.Signal[trayPopoverSnapshot], actions trayP
 		smartisanMemo := myui.NewMemo(func() bool {
 			return state.Get().Smartisan
 		})
+		darkModeMemo := myui.NewMemo(func() bool {
+			return state.Get().DarkMode
+		})
+		copiedMsgID := myui.NewSignal("")
 
 		myui.OnCleanup(func() {
 			unbindContextUIStyle(c)
@@ -301,42 +317,8 @@ func buildTrayPopoverView(state *myui.Signal[trayPopoverSnapshot], actions trayP
 					s.Gap(8),
 				).Children(func() {
 					myui.Row().Style(s.Align(s.Center), s.Gap(8), s.MinWidth(0)).Children(func() {
-						// 精致迷你 Plume 品牌羽标
-						if smartisan {
-							myui.Row().Style(
-								s.Width(22),
-								s.Height(22),
-								s.Radius(6),
-								s.NoShrink(true),
-								centerBoth,
-								myui.GradientFill(myui.LinearGradient{From: smAccent, To: smAccentBot, Angle: 180}),
-								s.BorderWidth(0.75),
-								s.BorderColor(s.RGBA(0, 0, 0, 0.16)),
-								s.Shadow(
-									s.BoxShadow{X: 0, Y: 1, Blur: 0, Color: s.RGBA(255, 255, 255, 0.34), Inset: true},
-									s.BoxShadow{X: 0, Y: 1, Blur: 3, Color: smCardShadow},
-								),
-							).Children(func() {
-								myui.Icon(icoFeather).Style(s.Width(12), s.Height(12), s.TextColor(s.Hex("#FFFFFF")))
-							})
-						} else {
-							myui.Row().Style(
-								s.Width(22),
-								s.Height(22),
-								s.Radius(6),
-								s.NoShrink(true),
-								centerBoth,
-								myui.GradientFill(myui.LinearGradient{
-									Angle: 135,
-									Stops: []myui.GradientStop{
-										{Color: colComposeBgStart, At: 0},
-										{Color: colComposeBgEnd, At: 1},
-									},
-								}),
-							).Children(func() {
-								myui.Icon(icoFeather).Style(s.Width(12), s.Height(12), s.TextColor(colComposeFg))
-							})
-						}
+						// 使用 Plume 官方应用 Logo（自动随深/浅色切换，与 Dock 图标一致）
+						renderPlumeAppLogoFunc(darkModeMemo.Get, 22)
 
 						myui.Text("Plume").Style(
 							s.FontSize(13.5),
@@ -610,9 +592,9 @@ func buildTrayPopoverView(state *myui.Signal[trayPopoverSnapshot], actions trayP
 						s.Gap(3),
 					).Children(func() {
 						myui.For(previews, func(item trayUnreadPreview) string {
-							return item.ID + "|" + item.TimeText + "|" + item.Subject
+							return item.ID + "|" + item.TimeText + "|" + item.Subject + "|" + item.VerificationCode
 						}, func(item trayUnreadPreview) {
-							renderTrayPreviewRow(item, actions, smartisan)
+							renderTrayPreviewRow(item, actions, copiedMsgID, smartisan)
 						})
 
 						myui.Show(hasMoreUnread, func() {
@@ -862,138 +844,341 @@ func buildTrayPopoverView(state *myui.Signal[trayPopoverSnapshot], actions trayP
 	}
 }
 
-// renderTrayPreviewRow 渲染单条未读预览卡片：左侧点击直达阅读，右侧独立勾选按钮一键标已读。
-func renderTrayPreviewRow(item trayUnreadPreview, actions trayPopoverActions, smartisan bool) {
+// renderTrayPreviewRow 渲染单条未读预览卡片：左侧点击直达阅读，右侧提供一键标已读与快速删除浮层菜单（移至废纸篓 / 彻底删除），
+// 识别到验证码时在摘要下方显示专属「复制验证码」胶囊。
+func renderTrayPreviewRow(
+	item trayUnreadPreview,
+	actions trayPopoverActions,
+	copiedMsgID *myui.Signal[string],
+	smartisan bool,
+) {
 	avBg, avFg, avBorder := avatarColorsFor(item.AvatarSeed)
 	msgID := item.ID
+	code := strings.TrimSpace(item.VerificationCode)
 	rowHoverBg := colTrayPopRowHover
 	primaryCol := colTextPrimary
 	subjectCol := colTrayPopSubject
 	mutedCol := colTrayPopMuted
+	accentFg := colAccentBlue
 	if smartisan {
 		rowHoverBg = smCardHover
 		primaryCol = smText
+		accentFg = smAccent
 	}
 
-	myui.Row().Style(
+	isCopied := myui.NewMemo(func() bool {
+		return copiedMsgID != nil && copiedMsgID.Get() == msgID
+	})
+	delMenuOpen := myui.NewSignal(false)
+
+	myui.Column().Style(
 		s.Width(s.Fill),
 		s.Padding(8, 8, 8, 9),
 		s.Radius(9),
-		s.Align(s.Center),
 		s.Gap(6),
 		s.Background(s.Transparent),
 		s.Hover(s.Background(rowHoverBg)),
 		myui.Animate(trTactile),
 	).Children(func() {
-		// 主体区：点击直达该封邮件
 		myui.Row().Style(
-			s.Grow(1),
-			s.MinWidth(0),
-			s.Align(s.Start),
-			s.Gap(10),
-			s.Cursor(s.CursorPointer),
-		).OnClick(func() {
-			if actions.OnOpenMessage != nil {
-				actions.OnOpenMessage(msgID)
-			}
-		}).Children(func() {
+			s.Width(s.Fill),
+			s.Align(s.Center),
+			s.Gap(6),
+		).Children(func() {
+			// 主体区：点击直达该封邮件
 			myui.Row().Style(
-				s.Width(30),
-				s.Height(30),
-				s.Radius(15),
-				s.NoShrink(true),
-				s.Margin(1, 0, 0, 0),
-				centerBoth,
-				s.Background(avBg),
-				s.BorderWidth(1),
-				s.BorderColor(avBorder),
-			).Children(func() {
-				myui.Text(item.AvatarText).Style(
-					s.FontSize(12),
-					s.FontWeight(s.Semibold),
-					s.TextColor(avFg),
-				)
+				s.Grow(1),
+				s.MinWidth(0),
+				s.Align(s.Start),
+				s.Gap(10),
+				s.Cursor(s.CursorPointer),
+			).OnClick(func() {
+				if actions.OnOpenMessage != nil {
+					actions.OnOpenMessage(msgID)
+				}
+			}).Children(func() {
+				myui.Row().Style(
+					s.Width(30),
+					s.Height(30),
+					s.Radius(15),
+					s.NoShrink(true),
+					s.Margin(1, 0, 0, 0),
+					centerBoth,
+					s.Background(avBg),
+					s.BorderWidth(1),
+					s.BorderColor(avBorder),
+				).Children(func() {
+					myui.Text(item.AvatarText).Style(
+						s.FontSize(12),
+						s.FontWeight(s.Semibold),
+						s.TextColor(avFg),
+					)
+				})
+
+				myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2.5)).Children(func() {
+					myui.Row().Style(
+						s.Width(s.Fill),
+						s.Align(s.Center),
+						s.Justify(s.SpaceBetween),
+						s.Gap(6),
+					).Children(func() {
+						myui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(5)).Children(func() {
+							if smartisan {
+								renderStatusLed(smAccent, 5, true)
+							}
+							myui.Text(item.Sender).Style(
+								s.Grow(1),
+								s.MinWidth(0),
+								s.FontSize(13),
+								s.FontWeight(s.Semibold),
+								s.TextColor(primaryCol),
+								s.SingleLine(true),
+							)
+						})
+						myui.Text(item.TimeText).Style(
+							s.NoShrink(true),
+							s.FontSize(11),
+							s.FontWeight(s.Medium),
+							s.TextColor(mutedCol),
+							s.SingleLine(true),
+						)
+					})
+
+					myui.Text(item.Subject).Style(
+						s.Width(s.Fill),
+						s.FontSize(12),
+						s.FontWeight(s.Medium),
+						s.TextColor(subjectCol),
+						s.SingleLine(true),
+					)
+
+					if item.Snippet != "" {
+						myui.Text(item.Snippet).Style(
+							s.Width(s.Fill),
+							s.FontSize(11.5),
+							s.TextColor(mutedCol),
+							s.SingleLine(true),
+						)
+					}
+				})
 			})
 
-			myui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2.5)).Children(func() {
-				myui.Row().Style(
-					s.Width(s.Fill),
-					s.Align(s.Center),
-					s.Justify(s.SpaceBetween),
-					s.Gap(6),
-				).Children(func() {
-					myui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(5)).Children(func() {
-						if smartisan {
-							renderStatusLed(smAccent, 5, true)
+			// 右侧独立快捷操作区（已读 + 删除），与主体区互为兄弟节点避免点击冒泡
+			myui.Row().Style(s.Align(s.Center), s.Gap(4), s.NoShrink(true)).Children(func() {
+				var delBtn myui.Element
+				if smartisan {
+					myui.Row().Label("已读").Tooltip("标为已读").Style(
+						s.Width(25),
+						s.Height(24),
+						s.NoShrink(true),
+						centerBoth,
+						s.Cursor(s.CursorPointer),
+						smButtonAttr(true, 6.5, true),
+					).OnClick(func() {
+						delMenuOpen.Set(false)
+						if actions.OnMarkRead != nil {
+							actions.OnMarkRead(msgID)
 						}
-						myui.Text(item.Sender).Style(
-							s.Grow(1),
-							s.MinWidth(0),
-							s.FontSize(13),
-							s.FontWeight(s.Semibold),
+					}).Children(func() {
+						myui.Icon(icoCheck).Style(s.Width(12), s.Height(12), s.TextColor(colTrayPopOkFg))
+					})
+
+					delBtn = myui.Row().Label("删除").Tooltip("删除邮件").Style(
+						s.Width(25),
+						s.Height(24),
+						s.NoShrink(true),
+						centerBoth,
+						s.Cursor(s.CursorPointer),
+						smButtonAttr(true, 6.5, true),
+					).OnClick(func() {
+						delMenuOpen.Set(!delMenuOpen.Peek())
+					}).Children(func() {
+						myui.Icon(icoTrash).Style(
+							s.Width(12),
+							s.Height(12),
+							s.TextColor(colTrayPopQuitHoverFg),
+						)
+					})
+				} else {
+					myui.Row().Label("已读").Tooltip("标为已读").Style(
+						s.Width(25),
+						s.Height(24),
+						s.Radius(7),
+						s.NoShrink(true),
+						centerBoth,
+						s.Cursor(s.CursorPointer),
+						s.Background(colTrayPopOkBg),
+						s.Hover(s.Background(colTrayPopOkHoverBg)),
+						s.Pressed(s.Scale(0.92)),
+						myui.Animate(trTactile),
+					).OnClick(func() {
+						delMenuOpen.Set(false)
+						if actions.OnMarkRead != nil {
+							actions.OnMarkRead(msgID)
+						}
+					}).Children(func() {
+						myui.Icon(icoCheck).Style(s.Width(12.5), s.Height(12.5), s.TextColor(colTrayPopOkFg))
+					})
+
+					delBtn = myui.Row().Label("删除").Tooltip("删除邮件").Style(
+						s.Width(25),
+						s.Height(24),
+						s.Radius(7),
+						s.NoShrink(true),
+						centerBoth,
+						s.Cursor(s.CursorPointer),
+						s.Background(func() s.Color {
+							if delMenuOpen.Get() {
+								return colTrayPopQuitHoverBg
+							}
+							return colTrayPopDelBg
+						}),
+						s.Hover(s.Background(colTrayPopQuitHoverBg)),
+						s.Pressed(s.Scale(0.92)),
+						myui.Animate(trTactile),
+					).OnClick(func() {
+						delMenuOpen.Set(!delMenuOpen.Peek())
+					}).Children(func() {
+						myui.Icon(icoTrash).Style(
+							s.Width(12),
+							s.Height(12),
+							s.TextColor(colTrayPopQuitHoverFg),
+						)
+					})
+				}
+
+				// 锚定在删除按钮旁边的轻量悬浮菜单：仅含「移至废纸篓」与「彻底删除」，点击外部自动关闭
+				myui.Popover(delBtn, delMenuOpen, func(panel myui.Element) {
+					styleArcPopover(panel, 126)
+					myui.Row().Label("移至废纸篓").Style(
+						s.Width(s.Fill),
+						s.Height(30),
+						s.Padding(0, 9),
+						s.Radius(7),
+						s.Align(s.Center),
+						s.Gap(7),
+						s.Cursor(s.CursorPointer),
+						s.Background(s.Transparent),
+						s.Hover(s.Background(rowHoverBg)),
+						s.Pressed(s.Scale(0.97)),
+						myui.Animate(trTactile),
+					).OnClick(func() {
+						delMenuOpen.Set(false)
+						if actions.OnDeleteMessage != nil {
+							actions.OnDeleteMessage(msgID)
+						}
+					}).Children(func() {
+						myui.Icon(icoTrash).Style(s.Width(13), s.Height(13), s.NoShrink(true), s.TextColor(mutedCol))
+						myui.Text("移至废纸篓").Style(
+							s.FontSize(12),
+							s.FontWeight(s.Medium),
 							s.TextColor(primaryCol),
 							s.SingleLine(true),
 						)
 					})
-					myui.Text(item.TimeText).Style(
-						s.NoShrink(true),
-						s.FontSize(11),
-						s.FontWeight(s.Medium),
-						s.TextColor(mutedCol),
-						s.SingleLine(true),
-					)
-				})
 
-				myui.Text(item.Subject).Style(
-					s.Width(s.Fill),
-					s.FontSize(12),
-					s.FontWeight(s.Medium),
-					s.TextColor(subjectCol),
-					s.SingleLine(true),
-				)
-
-				if item.Snippet != "" {
-					myui.Text(item.Snippet).Style(
+					myui.Row().Label("彻底删除").Style(
 						s.Width(s.Fill),
-						s.FontSize(11.5),
-						s.TextColor(mutedCol),
-						s.SingleLine(true),
-					)
-				}
+						s.Height(30),
+						s.Padding(0, 9),
+						s.Radius(7),
+						s.Align(s.Center),
+						s.Gap(7),
+						s.Cursor(s.CursorPointer),
+						s.Background(s.Transparent),
+						s.Hover(s.Background(colTrayPopQuitHoverBg)),
+						s.Pressed(s.Scale(0.97)),
+						myui.Animate(trTactile),
+					).OnClick(func() {
+						delMenuOpen.Set(false)
+						if actions.OnPermanentDeleteMessage != nil {
+							actions.OnPermanentDeleteMessage(msgID)
+						}
+					}).Children(func() {
+						myui.Icon(icoClose).Style(s.Width(13), s.Height(13), s.NoShrink(true), s.TextColor(colTrayPopQuitHoverFg))
+						myui.Text("彻底删除").Style(
+							s.FontSize(12),
+							s.FontWeight(s.Semibold),
+							s.TextColor(colTrayPopQuitHoverFg),
+							s.SingleLine(true),
+						)
+					})
+				})
 			})
 		})
 
-		// 右侧独立一键标已读按钮，与主体互为兄弟节点避免点击冒泡
-		if smartisan {
-			myui.Row().Label("已读").Style(
-				s.Width(26),
-				s.Height(24),
-				s.NoShrink(true),
-				centerBoth,
-				s.Cursor(s.CursorPointer),
-				smButtonAttr(true, 6.5, true),
-			).OnClick(func() {
-				if actions.OnMarkRead != nil {
-					actions.OnMarkRead(msgID)
-				}
-			}).Children(func() {
-				myui.Icon(icoCheck).Style(s.Width(12), s.Height(12), s.TextColor(smTextSec))
+		// 验证码专属一键复制胶囊（独立于主体区之外，点击不打开主窗口）
+		if code != "" {
+			myui.Row().Style(
+				s.Width(s.Fill),
+				s.Padding(0, 0, 0, 40),
+				s.Align(s.Center),
+			).Children(func() {
+				myui.Row().Label("复制验证码").Style(
+					s.Height(24),
+					s.Padding(0, 9, 0, 8),
+					s.Radius(999),
+					s.Gap(5),
+					centerBoth,
+					s.NoShrink(true),
+					s.Cursor(s.CursorPointer),
+					s.Background(func() s.Color {
+						if isCopied.Get() {
+							return colOTPCopiedBg
+						}
+						return colOTPCardBg
+					}),
+					s.BorderWidth(1),
+					s.BorderColor(func() s.Color {
+						if isCopied.Get() {
+							return colOTPCopiedBorder
+						}
+						return colOTPCardBorder
+					}),
+					s.Hover(s.Scale(1.02)),
+					s.Pressed(s.Scale(0.96)),
+					myui.Animate(trTactile),
+				).OnClick(func() {
+					if copiedMsgID != nil {
+						copiedMsgID.Set(msgID)
+					}
+					if actions.OnCopyCode != nil {
+						actions.OnCopyCode(msgID, code)
+					}
+				}).Children(func() {
+					myui.Icon(func() *myui.SVG {
+						if isCopied.Get() {
+							return icoCheck
+						}
+						return icoCopy
+					}).Style(
+						s.Width(11.5),
+						s.Height(11.5),
+						s.TextColor(func() s.Color {
+							if isCopied.Get() {
+								return colOTPCopiedFg
+							}
+							return accentFg
+						}),
+					)
+					myui.Text(func() string {
+						if isCopied.Get() {
+							return "已复制 " + code
+						}
+						return "复制 " + code
+					}).Style(
+						s.FontSize(11.5),
+						s.FontWeight(s.Semibold),
+						s.TextColor(func() s.Color {
+							if isCopied.Get() {
+								return colOTPCopiedFg
+							}
+							return accentFg
+						}),
+						s.SingleLine(true),
+					)
+				})
 			})
-			return
 		}
-
-		renderArcStandaloneExpandingPill(ArcExpandingAction{
-			ID:    "tray-read-" + msgID,
-			Icon:  icoCheck,
-			Label: "已读",
-			IconColorFn: func() s.Color {
-				return mutedCol
-			},
-			OnClick: func() {
-				if actions.OnMarkRead != nil {
-					actions.OnMarkRead(msgID)
-				}
-			},
-		}, 24, false)
 	})
 }

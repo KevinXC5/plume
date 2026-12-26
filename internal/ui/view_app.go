@@ -81,12 +81,14 @@ func BuildAppView(m *MailModel) func() {
 			m.onUnreadChange(unread)
 		})
 
-		// 菜单栏弹出卡片实时同步（仅在未读摘要或同步态变更且 Popover 可见时触发刷新）
+		// 菜单栏弹出卡片实时同步（仅在未读摘要、外观深浅色或同步态变更且 Popover 可见时触发刷新）
 		type trayPopoverSyncKey struct {
 			unread      int
 			syncing     bool
 			msgCount    int
 			topUnreadID string
+			darkMode    bool
+			uiStyle     string
 		}
 		myui.Watch(func() trayPopoverSyncKey {
 			msgs := m.messages.Get()
@@ -102,6 +104,8 @@ func BuildAppView(m *MailModel) func() {
 				syncing:     m.syncing.Get(),
 				msgCount:    len(msgs),
 				topUnreadID: topID,
+				darkMode:    m.darkMode.Get(),
+				uiStyle:     m.uiStyle.Get(),
 			}
 		}, func(cur, prev trayPopoverSyncKey) {
 			if cur == prev || m.onTrayStateChange == nil {

@@ -574,12 +574,24 @@ func (m *MailModel) showMailPopupWithKind(ev mail.NewMailEvent, isSnoozeWake boo
 	m.dispatch(func() {
 		m.newMailSeq++
 		seq := m.newMailSeq
+		first := ev.Messages[0]
+		otpCode := ""
+		if m.notifyPreview.Peek() {
+			for i := range ev.Messages {
+				if c := m.ExtractVerificationCodeFor(ev.Messages[i]); c != "" {
+					first = ev.Messages[i]
+					otpCode = c
+					break
+				}
+			}
+		}
 		m.newMailPopup.Set(&NewMailPopupItem{
-			Seq:          seq,
-			Message:      ev.Messages[0],
-			Account:      ev.Account,
-			ExtraCount:   len(ev.Messages) - 1,
-			IsSnoozeWake: isSnoozeWake,
+			Seq:              seq,
+			Message:          first,
+			Account:          ev.Account,
+			ExtraCount:       len(ev.Messages) - 1,
+			IsSnoozeWake:     isSnoozeWake,
+			VerificationCode: otpCode,
 		})
 		if m.win == nil {
 			return
