@@ -30,9 +30,12 @@ var (
 	colTrayPopBadgeBg       = s.Hex("#EF4444")
 	colTrayPopBadgeFg       = s.Hex("#FFFFFF")
 	colTrayPopOkBg          = s.LightDark(s.RGBA(22, 163, 74, 0.11), s.RGBA(74, 222, 128, 0.14))
-	colTrayPopOkHoverBg     = s.LightDark(s.RGBA(22, 163, 74, 0.19), s.RGBA(74, 222, 128, 0.24))
+	colTrayPopOkHoverBg     = s.LightDark(s.Hex("#16A34A"), s.Hex("#15803D"))
+	colTrayPopOkBorder      = s.LightDark(s.RGBA(22, 163, 74, 0.28), s.RGBA(74, 222, 128, 0.34))
 	colTrayPopOkFg          = s.LightDark(s.Hex("#15803D"), s.Hex("#86EFAC"))
 	colTrayPopDelBg         = s.LightDark(s.RGBA(220, 38, 38, 0.085), s.RGBA(248, 113, 113, 0.13))
+	colTrayPopDelBorder     = s.LightDark(s.RGBA(220, 38, 38, 0.24), s.RGBA(248, 113, 113, 0.32))
+	colTrayPopDelHoverSolid = s.LightDark(s.Hex("#DC2626"), s.Hex("#B91C1C"))
 	colTrayPopQuitHoverBg   = s.LightDark(s.RGBA(220, 38, 38, 0.16), s.RGBA(248, 113, 113, 0.22))
 	colTrayPopQuitHoverFg   = s.LightDark(s.Hex("#DC2626"), s.Hex("#FCA5A5"))
 	colTrayPopEmptyCircleBg = s.LightDark(s.RGBA(15, 23, 42, 0.05), s.RGBA(255, 255, 255, 0.07))
@@ -1136,13 +1139,31 @@ func renderTrayPreviewRow(
 						return
 					}
 
-					// Arc 风格恢复悬停平滑展开文字的胶囊动画（已读绿色，删除红色，点击删除弹出浮层菜单）
+					// Arc 风格带淡绿/淡红底色与细腻边框的圆形胶囊按钮，悬停平滑展开文字（点击删除弹出浮层菜单）
 					renderArcStandaloneExpandingPill(ArcExpandingAction{
 						ID:    "tray-read-" + msgID,
 						Icon:  icoCheck,
 						Label: "已读",
 						IconColorFn: func() s.Color {
 							return colTrayPopOkFg
+						},
+						LabelColorFn: func() s.Color {
+							return colTrayPopOkFg
+						},
+						IdleBgFn: func() s.Color {
+							return colTrayPopOkBg
+						},
+						IdleBorderFn: func() s.Color {
+							return colTrayPopOkBorder
+						},
+						HoverBgFn: func() s.Color {
+							return colTrayPopOkHoverBg
+						},
+						HoverBorderFn: func() s.Color {
+							return colTrayPopOkHoverBg
+						},
+						HoverFgFn: func() s.Color {
+							return s.Hex("#FFFFFF")
 						},
 						OnClick: func() {
 							delMenuOpen.Set(false)
@@ -1161,6 +1182,24 @@ func renderTrayPreviewRow(
 						KeepExpandedOnActive: true,
 						IconColorFn: func() s.Color {
 							return colTrayPopQuitHoverFg
+						},
+						LabelColorFn: func() s.Color {
+							return colTrayPopQuitHoverFg
+						},
+						IdleBgFn: func() s.Color {
+							return colTrayPopDelBg
+						},
+						IdleBorderFn: func() s.Color {
+							return colTrayPopDelBorder
+						},
+						HoverBgFn: func() s.Color {
+							return colTrayPopDelHoverSolid
+						},
+						HoverBorderFn: func() s.Color {
+							return colTrayPopDelHoverSolid
+						},
+						HoverFgFn: func() s.Color {
+							return s.Hex("#FFFFFF")
 						},
 						OnClick: func() {
 							delMenuOpen.Set(!delMenuOpen.Peek())

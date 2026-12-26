@@ -317,6 +317,12 @@ type ArcExpandingAction struct {
 	Icon                 *myui.SVG
 	IconFn               func() *myui.SVG // 可选动态图标（如星标实心/空心）
 	IconColorFn          func() s.Color   // 可选动态图标色
+	LabelColorFn         func() s.Color   // 可选展开文字自定义色
+	IdleBgFn             func() s.Color   // 可选空闲态自定义背景色
+	IdleBorderFn         func() s.Color   // 可选空闲态自定义边框色
+	HoverBgFn            func() s.Color   // 可选悬停/展开态自定义背景色
+	HoverBorderFn        func() s.Color   // 可选悬停/展开态自定义边框色
+	HoverFgFn            func() s.Color   // 可选悬停/展开态图标与文字自定义前景色
 	IconRotateFn         func() float32   // 可选动态旋转角度（如刷新按钮有界 360° 旋转）
 	Label                string
 	LabelFn              func() string // 可选动态文案（如「标星 / 已标星」）
@@ -816,10 +822,16 @@ func renderArcExpandingButtonItem(
 					return colArcSuccessBg
 				}
 				if isHighlighted.Get() {
+					if item.HoverBgFn != nil {
+						return item.HoverBgFn()
+					}
 					if item.Danger {
 						return colDangerSoft
 					}
 					return colExpandPillBg
+				}
+				if item.IdleBgFn != nil {
+					return item.IdleBgFn()
 				}
 				if idleBordered {
 					return colSecBtnBg
@@ -832,10 +844,16 @@ func renderArcExpandingButtonItem(
 					return colArcSuccessBorder
 				}
 				if isHighlighted.Get() {
+					if item.HoverBorderFn != nil {
+						return item.HoverBorderFn()
+					}
 					if item.Danger {
 						return colArcErrorBorder
 					}
 					return colExpandPillBorder
+				}
+				if item.IdleBorderFn != nil {
+					return item.IdleBorderFn()
 				}
 				if idleBordered {
 					return colBorder
@@ -914,6 +932,9 @@ func renderArcExpandingButtonItem(
 						if isConfirm.Get() {
 							return colArcSuccessIcon
 						}
+						if isHighlighted.Get() && item.HoverFgFn != nil {
+							return item.HoverFgFn()
+						}
 						if item.Danger && isHighlighted.Get() {
 							return colAccentRed
 						}
@@ -986,6 +1007,12 @@ func renderArcExpandingButtonItem(
 				s.TextColor(func() s.Color {
 					if isConfirm.Get() {
 						return colArcSuccessFg
+					}
+					if isHighlighted.Get() && item.HoverFgFn != nil {
+						return item.HoverFgFn()
+					}
+					if item.LabelColorFn != nil {
+						return item.LabelColorFn()
 					}
 					if item.Danger {
 						return colAccentRed
