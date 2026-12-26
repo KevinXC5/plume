@@ -231,10 +231,24 @@ func TestTrayPopoverOTPAndQuickDeleteModes(t *testing.T) {
 		t.Fatal("点击托盘复制胶囊后应原地切换为「已复制 453678」")
 	}
 
-	// 2. 定位两条未读行的删除按钮（通过 AccessAll 精确定位各自坐标）
+	// 2. 定位两条未读行的删除按钮（通过 AccessAll 按行 Y 坐标去重定位各自坐标）
 	var delRects []myui.Rect
 	for _, info := range tt.AccessAll() {
-		if info.Name == "删除" {
+		if info.Name != "删除" || info.Bounds.Empty() {
+			continue
+		}
+		dup := false
+		for _, prev := range delRects {
+			dy := info.Bounds.Y - prev.Y
+			if dy < 0 {
+				dy = -dy
+			}
+			if dy < 20 {
+				dup = true
+				break
+			}
+		}
+		if !dup {
 			delRects = append(delRects, info.Bounds)
 		}
 	}

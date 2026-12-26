@@ -192,6 +192,9 @@ func (m *MailDB) initSchema() error {
 			in_reply_to        TEXT NOT NULL DEFAULT '',
 			references_json    TEXT NOT NULL DEFAULT '[]',
 			snoozed_until      INTEGER NOT NULL DEFAULT 0,
+			list_unsubscribe      TEXT NOT NULL DEFAULT '',
+			list_unsubscribe_post TEXT NOT NULL DEFAULT '',
+			unsubscribed          INTEGER NOT NULL DEFAULT 0,
 			account_label      TEXT NOT NULL DEFAULT '',
 			account_color_hex  TEXT NOT NULL DEFAULT '',
 			provider           TEXT NOT NULL DEFAULT '',
@@ -308,6 +311,15 @@ func (m *MailDB) initSchema() error {
 		return err
 	}
 	if err := m.ensureTableColumn("messages", "snoozed_until", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := m.ensureTableColumn("messages", "list_unsubscribe", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := m.ensureTableColumn("messages", "list_unsubscribe_post", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := m.ensureTableColumn("messages", "unsubscribed", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
 	if err := m.ensureTableColumn("message_bodies", "body_text", "BLOB NOT NULL DEFAULT X''"); err != nil {
@@ -877,6 +889,7 @@ func (m *MailDB) LoadAccountCache(accountID string) ([]Folder, []Message, error)
 		SELECT
 			id, account_id, remote_id, thread_id, message_id,
 			in_reply_to, references_json, snoozed_until,
+			list_unsubscribe, list_unsubscribe_post, unsubscribed,
 			account_label, account_color_hex, provider,
 			from_name, from_email, to_json, cc_json,
 			subject, snippet, body_text, has_text, body_text_bytes,
@@ -910,6 +923,7 @@ func (m *MailDB) LoadAccountCache(accountID string) ([]Folder, []Message, error)
 			quickRepliesJSON string
 			inlineText       string
 			snoozedUnixNs    int64
+			unsubscribed     int
 			dateUnixNs       int64
 			hasText          int
 			hasHTML          int
@@ -924,6 +938,7 @@ func (m *MailDB) LoadAccountCache(accountID string) ([]Folder, []Message, error)
 		err := mRows.Scan(
 			&msg.ID, &msg.AccountID, &msg.RemoteID, &msg.ThreadID, &msg.MessageID,
 			&msg.InReplyTo, &referencesJSON, &snoozedUnixNs,
+			&msg.ListUnsubscribe, &msg.ListUnsubscribePost, &unsubscribed,
 			&msg.AccountLabel, &msg.AccountColorHex, &provider,
 			&msg.FromName, &msg.FromEmail, &toJSON, &ccJSON,
 			&msg.Subject, &msg.Snippet, &inlineText, &hasText, &msg.BodyTextBytes,
@@ -941,6 +956,7 @@ func (m *MailDB) LoadAccountCache(accountID string) ([]Folder, []Message, error)
 		if snoozedUnixNs > 0 {
 			msg.SnoozedUntil = time.Unix(0, snoozedUnixNs)
 		}
+		msg.Unsubscribed = unsubscribed != 0
 		if dateUnixNs != 0 {
 			msg.Date = time.Unix(0, dateUnixNs)
 		}
@@ -1262,6 +1278,7 @@ func upsertMessagesTx(tx *sql.Tx, msgs []Message, prepared []preparedHTMLBody, n
 		INSERT INTO messages (
 			id, account_id, remote_id, thread_id, message_id,
 			in_reply_to, references_json, snoozed_until,
+			list_unsubscribe, list_unsubscribe_post, unsubscribed,
 			account_label, account_color_hex, provider,
 			from_name, from_email, to_json, cc_json,
 			subject, snippet, body_text, has_text, body_text_bytes,
@@ -1272,6 +1289,7 @@ func upsertMessagesTx(tx *sql.Tx, msgs []Message, prepared []preparedHTMLBody, n
 			hero_json, ai_summary_json, quick_replies_json, updated_at
 		) VALUES (
 			?, ?, ?, ?, ?,
+			?, ?, ?,
 			?, ?, ?,
 			?, ?, ?,
 			?, ?, ?, ?,
@@ -1290,6 +1308,9 @@ func upsertMessagesTx(tx *sql.Tx, msgs []Message, prepared []preparedHTMLBody, n
 			in_reply_to        = CASE WHEN excluded.in_reply_to != '' THEN excluded.in_reply_to ELSE messages.in_reply_to END,
 			references_json    = CASE WHEN excluded.references_json != '[]' THEN excluded.references_json ELSE messages.references_json END,
 			snoozed_until      = CASE WHEN excluded.snoozed_until > 0 THEN excluded.snoozed_until ELSE messages.snoozed_until END,
+			list_unsubscribe      = CASE WHEN excluded.list_unsubscribe != '' THEN excluded.list_unsubscribe ELSE messages.list_unsubscribe END,
+			list_unsubscribe_post = CASE WHEN excluded.list_unsubscribe_post != '' THEN excluded.list_unsubscribe_post ELSE messages.list_unsubscribe_post END,
+			unsubscribed          = CASE WHEN excluded.unsubscribed != 0 THEN 1 ELSE messages.unsubscribed END,
 			account_label      = excluded.account_label,
 			account_color_hex  = excluded.account_color_hex,
 			provider           = excluded.provider,
@@ -1471,6 +1492,7 @@ func upsertMessagesTx(tx *sql.Tx, msgs []Message, prepared []preparedHTMLBody, n
 		if _, err := msgStmt.Exec(
 			msg.ID, msg.AccountID, msg.RemoteID, msg.ThreadID, msg.MessageID,
 			msg.InReplyTo, marshalJSONString(msg.References, "[]"), snoozedUnixNs,
+			msg.ListUnsubscribe, msg.ListUnsubscribePost, boolToInt(msg.Unsubscribed),
 			msg.AccountLabel, msg.AccountColorHex, string(msg.Provider),
 			msg.FromName, msg.FromEmail, marshalJSONString(msg.To, "[]"), marshalJSONString(msg.Cc, "[]"),
 			msg.Subject, msg.Snippet, boolToInt(prep.hasText), prep.textRawBytes,
@@ -2658,6 +2680,17 @@ func escapeLike(s string) string {
 	s = strings.ReplaceAll(s, `%`, `\%`)
 	s = strings.ReplaceAll(s, `_`, `\_`)
 	return s
+}
+
+// MarkMessageUnsubscribed 持久化记录单封邮件已成功完成退订。
+func (m *MailDB) MarkMessageUnsubscribed(id string) error {
+	if m == nil || m.db == nil || strings.TrimSpace(id) == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, err := m.db.Exec(`UPDATE messages SET unsubscribed = 1, updated_at = ? WHERE id = ?`, time.Now().UnixNano(), id)
+	return err
 }
 
 func boolToInt(b bool) int {

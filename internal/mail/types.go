@@ -120,9 +120,12 @@ type Message struct {
 	RemoteID        string       `json:"remoteId"`  // Gmail Message ID 或 IMAP UID 字符串
 	ThreadID        string       `json:"threadId"`  // 会话 ID
 	MessageID       string       `json:"messageId"` // RFC 2822 Message-ID
-	InReplyTo       string       `json:"inReplyTo,omitempty"`  // RFC 5322 In-Reply-To 父邮件标识
-	References      []string     `json:"references,omitempty"` // RFC 5322 References 祖先引用链
-	SnoozedUntil    time.Time    `json:"snoozedUntil,omitempty"` // 本地「稍后提醒」到期时间（未到期时暂隐于收件箱）
+	InReplyTo           string       `json:"inReplyTo,omitempty"`           // RFC 5322 In-Reply-To 父邮件标识
+	References          []string     `json:"references,omitempty"`          // RFC 5322 References 祖先引用链
+	SnoozedUntil        time.Time    `json:"snoozedUntil,omitempty"`        // 本地「稍后提醒」到期时间（未到期时暂隐于收件箱）
+	ListUnsubscribe     string       `json:"listUnsubscribe,omitempty"`     // RFC 2369 List-Unsubscribe 退订头
+	ListUnsubscribePost string       `json:"listUnsubscribePost,omitempty"` // RFC 8058 List-Unsubscribe-Post 一键退订声明
+	Unsubscribed        bool         `json:"unsubscribed,omitempty"`        // 本地记录该邮件是否已完成一键退订
 	AccountID       string       `json:"accountId"`
 	AccountLabel    string       `json:"accountLabel"`
 	AccountColorHex string       `json:"accountColorHex"`

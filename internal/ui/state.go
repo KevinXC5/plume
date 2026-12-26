@@ -278,6 +278,7 @@ type MailModel struct {
 	listToolbarConfirmID *myui.Signal[string]
 	sidebarConfirmID     *myui.Signal[string]
 	otpCopiedKey         *myui.Signal[string]
+	unsubscribeStates    *myui.Signal[map[string]unsubscribeUIState]
 
 	// Arc UI 动态过程胶囊按钮状态机（Idle / Pending / Success / Error）
 	composeSendState  *myui.Signal[ActionBtnState]
@@ -441,6 +442,8 @@ type MailModel struct {
 	onUnreadChange    func(unread int)
 	onTrayStateChange    func()
 	onClipboardWriteText func(string)
+	onUnsubscribeExec    func(ctx context.Context, msg mail.Message, info mail.UnsubscribeInfo) mail.UnsubscribeResult
+	onOpenExternalURL    func(rawURL string)
 	onLoadHTML                func(html string, dark bool)
 	onLoadMessageHTML         func(msg mail.Message, dark bool)
 	onReleaseHTMLView         func()
@@ -918,6 +921,7 @@ func NewMailModel(engine *mail.Engine, forceDemo bool) *MailModel {
 		listToolbarConfirmID:   myui.NewSignal(""),
 		sidebarConfirmID:       myui.NewSignal(""),
 		otpCopiedKey:           myui.NewSignal(""),
+		unsubscribeStates:      myui.NewSignalFunc(map[string]unsubscribeUIState{}, nil),
 		composeSendState:       myui.NewSignal(ActionIdle),
 		composeDraftState:      myui.NewSignal(ActionIdle),
 		aiModelsState:          myui.NewSignal(ActionIdle),

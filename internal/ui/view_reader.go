@@ -674,6 +674,21 @@ func renderEmailDetailContent(m *MailModel, email mail.Message) {
 			renderVerificationCodeBar(m, "reader:"+detailEmailID, code)
 		})
 
+		// 6.5 订阅邮件一键后台退订条（自动识别 RFC 8058 / mailto / 页脚退订链接）
+		detailUnsub := myui.NewMemo(func() mail.UnsubscribeInfo {
+			if cur := m.selectedMessage.Get(); cur != nil && cur.ID == detailEmailID {
+				return m.DetectUnsubscribeFor(*cur)
+			}
+			return m.DetectUnsubscribeFor(email)
+		})
+		myui.DynamicOn(detailUnsub.Get, func(info mail.UnsubscribeInfo) {
+			curMsg := email
+			if cur := m.selectedMessage.Peek(); cur != nil && cur.ID == detailEmailID {
+				curMsg = *cur
+			}
+			renderUnsubscribeBar(m, curMsg, info)
+		})
+
 		// 7. 附件卡片区（紧邻收件人详情卡片下方，附带常见文件类型图标，点击一键下载并打开）
 		if len(email.Attachments) > 0 {
 			myui.Column().Style(s.Width(s.Fill), s.Gap(7)).Children(func() {
@@ -1157,6 +1172,14 @@ func renderGroupedAccordionItem(m *MailModel, initial mail.Message) {
 				renderVerificationCodeBar(m, "reader-group:"+msgID, code)
 			})
 
+			// 订阅邮件一键后台退订条（随补拉完整正文响应式更新）
+			groupUnsub := myui.NewMemo(func() mail.UnsubscribeInfo {
+				return m.DetectUnsubscribeFor(liveMsg.Get())
+			})
+			myui.DynamicOn(groupUnsub.Get, func(info mail.UnsubscribeInfo) {
+				renderUnsubscribeBar(m, liveMsg.Peek(), info)
+			})
+
 			// 附件卡片区
 			if len(msg.Attachments) > 0 {
 				myui.Column().Style(s.Width(s.Fill), s.Gap(7)).Children(func() {
@@ -1568,6 +1591,343 @@ func renderVerificationCodeBar(m *MailModel, scopeKey, code string) {
 			)
 		})
 	})
+}
+
+var (
+	colUnsubCardBg       = s.LightDark(s.RGBA(15, 23, 42, 0.035), s.RGBA(255, 255, 255, 0.055))
+	colUnsubCardBorder   = s.LightDark(s.RGBA(15, 23, 42, 0.10), s.RGBA(255, 255, 255, 0.12))
+	colUnsubWarnBg       = s.LightDark(s.RGBA(217, 119, 6, 0.08), s.RGBA(251, 191, 36, 0.13))
+	colUnsubWarnBorder   = s.LightDark(s.RGBA(217, 119, 6, 0.22), s.RGBA(251, 191, 36, 0.28))
+	colUnsubWarnFg       = s.LightDark(s.Hex("#B45309"), s.Hex("#FCD34D"))
+	colUnsubErrBg        = s.LightDark(s.RGBA(220, 38, 38, 0.075), s.RGBA(248, 113, 113, 0.14))
+	colUnsubErrBorder    = s.LightDark(s.RGBA(220, 38, 38, 0.22), s.RGBA(248, 113, 113, 0.30))
+	colUnsubErrFg        = s.LightDark(s.Hex("#DC2626"), s.Hex("#FCA5A5"))
+)
+
+// renderUnsubscribeBar 在订阅邮件正文顶部渲染一键后台退订快捷条，点击后展示有限时长等待旋转动效（仅在请求在途挂载 Spinner，静置 0.0% CPU）。
+func renderUnsubscribeBar(m *MailModel, msg mail.Message, info mail.UnsubscribeInfo) {
+	if !info.Available() && !msg.Unsubscribed {
+		return
+	}
+	smartisan := isSmartisanUI()
+	textPriCol := uiTextPrimaryCol()
+	textSecCol := uiTextSecondaryCol()
+
+	uiState := myui.NewMemo(func() unsubscribeUIState {
+		return m.UnsubscribeStateFor(msg)
+	})
+	isPending := myui.NewMemo(func() bool { return uiState.Get().Status == unsubUIPending })
+	isDone := myui.NewMemo(func() bool { return uiState.Get().Status == unsubUIDone })
+	needsBrowser := myui.NewMemo(func() bool { return uiState.Get().Status == unsubUINeedsBrowser })
+	isError := myui.NewMemo(func() bool { return uiState.Get().Status == unsubUIError })
+	showBrowserBtn := myui.NewMemo(func() bool {
+		st := uiState.Get()
+		return (st.Status == unsubUINeedsBrowser || st.Status == unsubUIError) && strings.TrimSpace(st.BrowserURL) != ""
+	})
+	showMainUnsubBtn := myui.NewMemo(func() bool {
+		return uiState.Get().Status != unsubUINeedsBrowser
+	})
+
+	defaultHint := "发现退订入口，支持后台一键退订"
+	if info.Method == mail.UnsubscribeMailto {
+		defaultHint = "支持后台自动发送退订请求"
+	} else if info.Method == mail.UnsubscribeHTTP && info.Source == "body" {
+		defaultHint = "识别到正文退订链接，支持后台尝试退订"
+	}
+
+	myui.Row().Style(
+		s.Width(s.Fill),
+		s.Padding(9, 12, 9, 14),
+		s.Radius(11),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+		s.Gap(12),
+		s.Background(func() s.Color {
+			switch uiState.Get().Status {
+			case unsubUIDone:
+				return colOTPCopiedBg
+			case unsubUINeedsBrowser:
+				return colUnsubWarnBg
+			case unsubUIError:
+				return colUnsubErrBg
+			default:
+				return colUnsubCardBg
+			}
+		}),
+		s.BorderWidth(1),
+		s.BorderColor(func() s.Color {
+			switch uiState.Get().Status {
+			case unsubUIDone:
+				return colOTPCopiedBorder
+			case unsubUINeedsBrowser:
+				return colUnsubWarnBorder
+			case unsubUIError:
+				return colUnsubErrBorder
+			default:
+				return colUnsubCardBorder
+			}
+		}),
+		s.Enter(s.Opacity(0), s.Y(-3)),
+		myui.Animate(trTactile),
+	).Children(func() {
+		myui.Row().Style(s.Align(s.Center), s.Gap(8), s.MinWidth(0), s.Grow(1)).Children(func() {
+			myui.Icon(func() *myui.SVG {
+				if isDone.Get() {
+					return icoCheck
+				}
+				return icoBellOff
+			}).Style(
+				s.Width(15),
+				s.Height(15),
+				s.NoShrink(true),
+				s.TextColor(func() s.Color {
+					switch uiState.Get().Status {
+					case unsubUIDone:
+						return colOTPCopiedFg
+					case unsubUINeedsBrowser:
+						return colUnsubWarnFg
+					case unsubUIError:
+						return colUnsubErrFg
+					default:
+						return textSecCol
+					}
+				}),
+			)
+			myui.Text(func() string {
+				switch uiState.Get().Status {
+				case unsubUIPending:
+					return "正在后台退订…"
+				case unsubUIDone:
+					return "已退订"
+				case unsubUINeedsBrowser:
+					return "需网页确认"
+				case unsubUIError:
+					return "退订失败"
+				default:
+					return "订阅邮件"
+				}
+			}).Style(
+				s.FontSize(12.5),
+				s.FontWeight(s.Semibold),
+				s.TextColor(func() s.Color {
+					switch uiState.Get().Status {
+					case unsubUIDone:
+						return colOTPCopiedFg
+					case unsubUINeedsBrowser:
+						return colUnsubWarnFg
+					case unsubUIError:
+						return colUnsubErrFg
+					default:
+						return textPriCol
+					}
+				}),
+				s.NoWrap(true),
+			)
+			myui.Text(func() string {
+				st := uiState.Get()
+				if strings.TrimSpace(st.Message) != "" {
+					return st.Message
+				}
+				return defaultHint
+			}).Style(
+				s.Grow(1),
+				s.MinWidth(0),
+				s.FontSize(12),
+				s.TextColor(textSecCol),
+				s.SingleLine(true),
+			)
+		})
+
+		myui.Row().Style(s.Align(s.Center), s.Gap(7), s.NoShrink(true)).Children(func() {
+			// 需要人工在浏览器确认（或失败提供安全兜底链接）时显示「浏览器打开」按钮
+			myui.Show(showBrowserBtn, func() {
+				btnSt := s.Of(
+					s.Height(28),
+					s.Padding(0, 11),
+					s.Radius(999),
+					s.Gap(5),
+					centerBoth,
+					s.NoShrink(true),
+					s.Cursor(s.CursorPointer),
+					s.Background(colArcPrimaryBg),
+					s.Hover(s.Scale(1.03)),
+					s.Pressed(s.Scale(0.95)),
+					myui.Animate(trTactile),
+				)
+				btnFg := colArcPrimaryFg
+				if smartisan {
+					btnSt = s.Of(
+						s.Height(28),
+						s.Padding(0, 11),
+						s.Gap(5),
+						centerBoth,
+						s.NoShrink(true),
+						s.Cursor(s.CursorPointer),
+						smButtonAttr(true, 7, true),
+					)
+					btnFg = textPriCol
+				}
+				myui.Row().Label("在浏览器打开退订").Style(btnSt).OnClick(func() {
+					if m != nil {
+						m.OpenUnsubscribeInBrowser(uiState.Peek().BrowserURL)
+					}
+				}).Children(func() {
+					myui.Icon(icoExternalLink).Style(s.Width(12), s.Height(12), s.TextColor(btnFg))
+					myui.Text("浏览器打开").Style(
+						s.FontSize(12),
+						s.FontWeight(s.Semibold),
+						s.TextColor(btnFg),
+						s.NoWrap(true),
+					)
+				})
+			})
+
+			// 主退订按钮：空闲 -> 退订中（挂载 Spinner 等待动画） -> 已退订（绿色） / 重试
+			myui.Show(showMainUnsubBtn, func() {
+				renderBtnContent := func(fgFn func() s.Color) {
+					myui.Show(isPending, func() {
+						myui.Spinner().Style(
+							s.FontSize(11),
+							s.TextColor(fgFn),
+						)
+					}, func() {
+						myui.Icon(func() *myui.SVG {
+							if isDone.Get() {
+								return icoCheck
+							}
+							if isError.Get() {
+								return icoRefresh
+							}
+							return icoBellOff
+						}).Style(s.Width(12.5), s.Height(12.5), s.TextColor(fgFn))
+					})
+					myui.Text(func() string {
+						switch uiState.Get().Status {
+						case unsubUIPending:
+							return "退订中…"
+						case unsubUIDone:
+							return "已退订"
+						case unsubUIError:
+							return "重试退订"
+						default:
+							return "一键退订"
+						}
+					}).Style(
+						s.FontSize(12),
+						s.FontWeight(s.Semibold),
+						s.TextColor(fgFn),
+						s.NoWrap(true),
+					)
+				}
+
+				if smartisan {
+					fgFn := func() s.Color {
+						switch uiState.Get().Status {
+						case unsubUIDone:
+							return colOTPCopiedFg
+						case unsubUIError:
+							return colUnsubErrFg
+						default:
+							return textPriCol
+						}
+					}
+					myui.Row().Label("一键退订").Style(
+						s.Height(28),
+						s.Padding(0, 12),
+						s.Gap(5),
+						centerBoth,
+						s.NoShrink(true),
+						s.Cursor(func() s.CursorShape {
+							if isPending.Get() || isDone.Get() {
+								return s.CursorDefault
+							}
+							return s.CursorPointer
+						}),
+						s.Opacity(func() float32 {
+							if isPending.Get() {
+								return 0.82
+							}
+							return 1
+						}),
+						smButtonAttr(true, 7, true),
+						myui.Animate(trTactile),
+					).OnClick(func() {
+						if m != nil && !isPending.Peek() && !isDone.Peek() {
+							m.TriggerUnsubscribe(msg, info)
+						}
+					}).Children(func() {
+						renderBtnContent(fgFn)
+					})
+					return
+				}
+
+				fgFn := func() s.Color {
+					switch uiState.Get().Status {
+					case unsubUIDone:
+						return colOTPCopiedFg
+					case unsubUIPending:
+						return textPriCol
+					case unsubUIError:
+						return colUnsubErrFg
+					default:
+						return colArcPrimaryFg
+					}
+				}
+				myui.Row().Label("一键退订").Style(
+					s.Height(28),
+					s.Padding(0, 12),
+					s.Radius(999),
+					s.Gap(5),
+					centerBoth,
+					s.NoShrink(true),
+					s.Cursor(func() s.CursorShape {
+						if isPending.Get() || isDone.Get() {
+							return s.CursorDefault
+						}
+						return s.CursorPointer
+					}),
+					s.Background(func() s.Color {
+						switch uiState.Get().Status {
+						case unsubUIDone:
+							return colOTPCopiedBg
+						case unsubUIPending:
+							return uiSubtleBg()
+						case unsubUIError:
+							return colUnsubErrBg
+						default:
+							return colArcPrimaryBg
+						}
+					}),
+					s.BorderWidth(func() float32 {
+						if isDone.Get() || isPending.Get() || isError.Get() {
+							return 1
+						}
+						return 0
+					}),
+					s.BorderColor(func() s.Color {
+						switch uiState.Get().Status {
+						case unsubUIDone:
+							return colOTPCopiedBorder
+						case unsubUIError:
+							return colUnsubErrBorder
+						default:
+							return colUnsubCardBorder
+						}
+					}),
+					s.Hover(s.Scale(1.03)),
+					s.Pressed(s.Scale(0.95)),
+					myui.Animate(trTactile),
+				).OnClick(func() {
+					if m != nil && !isPending.Peek() && !isDone.Peek() {
+						m.TriggerUnsubscribe(msg, info)
+					}
+				}).Children(func() {
+					renderBtnContent(fgFn)
+				})
+			})
+		})
+	})
+	_ = needsBrowser
 }
 
 func renderEmailBodyContent(m *MailModel, email mail.Message) {

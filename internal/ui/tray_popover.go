@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	trayPopoverWidth       = 356
+	trayPopoverWidth       = 404
 	trayPopoverMaxPreviews = 4
 	trayPopoverMinHeight   = 176
 	trayPopoverMaxHeight   = 496
@@ -966,89 +966,7 @@ func renderTrayPreviewRow(
 			// 右侧独立快捷操作区（已读 + 删除），与主体区互为兄弟节点避免点击冒泡
 			myui.Row().Style(s.Align(s.Center), s.Gap(4), s.NoShrink(true)).Children(func() {
 				var delBtn myui.Element
-				if smartisan {
-					myui.Row().Label("已读").Tooltip("标为已读").Style(
-						s.Width(25),
-						s.Height(24),
-						s.NoShrink(true),
-						centerBoth,
-						s.Cursor(s.CursorPointer),
-						smButtonAttr(true, 6.5, true),
-					).OnClick(func() {
-						delMenuOpen.Set(false)
-						if actions.OnMarkRead != nil {
-							actions.OnMarkRead(msgID)
-						}
-					}).Children(func() {
-						myui.Icon(icoCheck).Style(s.Width(12), s.Height(12), s.TextColor(colTrayPopOkFg))
-					})
-
-					delBtn = myui.Row().Label("删除").Tooltip("删除邮件").Style(
-						s.Width(25),
-						s.Height(24),
-						s.NoShrink(true),
-						centerBoth,
-						s.Cursor(s.CursorPointer),
-						smButtonAttr(true, 6.5, true),
-					).OnClick(func() {
-						delMenuOpen.Set(!delMenuOpen.Peek())
-					}).Children(func() {
-						myui.Icon(icoTrash).Style(
-							s.Width(12),
-							s.Height(12),
-							s.TextColor(colTrayPopQuitHoverFg),
-						)
-					})
-				} else {
-					myui.Row().Label("已读").Tooltip("标为已读").Style(
-						s.Width(25),
-						s.Height(24),
-						s.Radius(7),
-						s.NoShrink(true),
-						centerBoth,
-						s.Cursor(s.CursorPointer),
-						s.Background(colTrayPopOkBg),
-						s.Hover(s.Background(colTrayPopOkHoverBg)),
-						s.Pressed(s.Scale(0.92)),
-						myui.Animate(trTactile),
-					).OnClick(func() {
-						delMenuOpen.Set(false)
-						if actions.OnMarkRead != nil {
-							actions.OnMarkRead(msgID)
-						}
-					}).Children(func() {
-						myui.Icon(icoCheck).Style(s.Width(12.5), s.Height(12.5), s.TextColor(colTrayPopOkFg))
-					})
-
-					delBtn = myui.Row().Label("删除").Tooltip("删除邮件").Style(
-						s.Width(25),
-						s.Height(24),
-						s.Radius(7),
-						s.NoShrink(true),
-						centerBoth,
-						s.Cursor(s.CursorPointer),
-						s.Background(func() s.Color {
-							if delMenuOpen.Get() {
-								return colTrayPopQuitHoverBg
-							}
-							return colTrayPopDelBg
-						}),
-						s.Hover(s.Background(colTrayPopQuitHoverBg)),
-						s.Pressed(s.Scale(0.92)),
-						myui.Animate(trTactile),
-					).OnClick(func() {
-						delMenuOpen.Set(!delMenuOpen.Peek())
-					}).Children(func() {
-						myui.Icon(icoTrash).Style(
-							s.Width(12),
-							s.Height(12),
-							s.TextColor(colTrayPopQuitHoverFg),
-						)
-					})
-				}
-
-				// 锚定在删除按钮旁边的轻量悬浮菜单：仅含「移至废纸篓」与「彻底删除」，点击外部自动关闭
-				myui.Popover(delBtn, delMenuOpen, func(panel myui.Element) {
+				renderDeleteMenu := func(panel myui.Element) {
 					styleArcPopover(panel, 126)
 					myui.Row().Label("移至废纸篓").Style(
 						s.Width(s.Fill),
@@ -1103,7 +1021,77 @@ func renderTrayPreviewRow(
 							s.SingleLine(true),
 						)
 					})
-				})
+				}
+
+				if smartisan {
+					myui.Row().Label("已读").Tooltip("标为已读").Style(
+						s.Width(25),
+						s.Height(24),
+						s.NoShrink(true),
+						centerBoth,
+						s.Cursor(s.CursorPointer),
+						smButtonAttr(true, 6.5, true),
+					).OnClick(func() {
+						delMenuOpen.Set(false)
+						if actions.OnMarkRead != nil {
+							actions.OnMarkRead(msgID)
+						}
+					}).Children(func() {
+						myui.Icon(icoCheck).Style(s.Width(12), s.Height(12), s.TextColor(colTrayPopOkFg))
+					})
+
+					delBtn = myui.Row().Label("删除").Tooltip("删除邮件").Style(
+						s.Width(25),
+						s.Height(24),
+						s.NoShrink(true),
+						centerBoth,
+						s.Cursor(s.CursorPointer),
+						smButtonAttr(true, 6.5, true),
+					).OnClick(func() {
+						delMenuOpen.Set(!delMenuOpen.Peek())
+					}).Children(func() {
+						myui.Icon(icoTrash).Style(
+							s.Width(12),
+							s.Height(12),
+							s.TextColor(colTrayPopQuitHoverFg),
+						)
+					})
+					myui.Popover(delBtn, delMenuOpen, renderDeleteMenu)
+					return
+				}
+
+				// Arc 风格恢复悬停平滑展开文字的胶囊动画（已读绿色，删除红色，点击删除弹出浮层菜单）
+				renderArcStandaloneExpandingPill(ArcExpandingAction{
+					ID:    "tray-read-" + msgID,
+					Icon:  icoCheck,
+					Label: "已读",
+					IconColorFn: func() s.Color {
+						return colTrayPopOkFg
+					},
+					OnClick: func() {
+						delMenuOpen.Set(false)
+						if actions.OnMarkRead != nil {
+							actions.OnMarkRead(msgID)
+						}
+					},
+				}, 24, false)
+
+				renderArcStandaloneExpandingPill(ArcExpandingAction{
+					ID:                   "tray-delete-" + msgID,
+					Icon:                 icoTrash,
+					Label:                "删除",
+					Danger:               true,
+					ActiveFn:             delMenuOpen.Get,
+					KeepExpandedOnActive: true,
+					IconColorFn: func() s.Color {
+						return colTrayPopQuitHoverFg
+					},
+					OnClick: func() {
+						delMenuOpen.Set(!delMenuOpen.Peek())
+					},
+					PopoverOpen: delMenuOpen,
+					PopoverFn:   renderDeleteMenu,
+				}, 24, false)
 			})
 		})
 

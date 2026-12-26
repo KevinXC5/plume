@@ -2610,6 +2610,15 @@ func preserveFullBody(prev, next Message) Message {
 	if !prev.SnoozedUntil.IsZero() && next.SnoozedUntil.IsZero() {
 		next.SnoozedUntil = prev.SnoozedUntil
 	}
+	if prev.Unsubscribed {
+		next.Unsubscribed = true
+	}
+	if next.ListUnsubscribe == "" && prev.ListUnsubscribe != "" {
+		next.ListUnsubscribe = prev.ListUnsubscribe
+	}
+	if next.ListUnsubscribePost == "" && prev.ListUnsubscribePost != "" {
+		next.ListUnsubscribePost = prev.ListUnsubscribePost
+	}
 	if next.InReplyTo == "" && prev.InReplyTo != "" {
 		next.InReplyTo = prev.InReplyTo
 	}
@@ -2636,7 +2645,7 @@ func replaceFolderMessages(existing []Message, folderID string, incoming []Messa
 	richByID := make(map[string]Message)
 	out := make([]Message, 0, len(existing)+len(incoming))
 	for _, m := range existing {
-		if m.BodyFullLoaded || !m.SnoozedUntil.IsZero() || m.InReplyTo != "" || len(m.References) > 0 {
+		if m.BodyFullLoaded || !m.SnoozedUntil.IsZero() || m.InReplyTo != "" || len(m.References) > 0 || m.ListUnsubscribe != "" || m.Unsubscribed {
 			richByID[m.ID] = m
 		}
 		if !m.IsLocalDraft() && slices.Contains(m.FolderIDs, folderID) {
@@ -2738,7 +2747,7 @@ func replaceLatestFolderWindow(existing []Message, folderID string, incoming []M
 	fullByID := make(map[string]Message)
 	kept := make([]Message, 0, len(existing))
 	for _, m := range existing {
-		if m.BodyFullLoaded || !m.SnoozedUntil.IsZero() || m.InReplyTo != "" || len(m.References) > 0 {
+		if m.BodyFullLoaded || !m.SnoozedUntil.IsZero() || m.InReplyTo != "" || len(m.References) > 0 || m.ListUnsubscribe != "" || m.Unsubscribed {
 			fullByID[m.ID] = m
 		}
 		if m.IsLocalDraft() || !slices.Contains(m.FolderIDs, folderID) {
@@ -3102,6 +3111,9 @@ func diffChangedMessageIndices(existing []Message, incoming []Message) []int {
 			inc.InReplyTo != prev.InReplyTo ||
 			!slices.Equal(inc.References, prev.References) ||
 			!inc.SnoozedUntil.Equal(prev.SnoozedUntil) ||
+			inc.ListUnsubscribe != prev.ListUnsubscribe ||
+			inc.ListUnsubscribePost != prev.ListUnsubscribePost ||
+			inc.Unsubscribed != prev.Unsubscribed ||
 			inc.HasAttach != prev.HasAttach ||
 			!inc.Date.Equal(prev.Date) ||
 			!slices.Equal(inc.FolderIDs, prev.FolderIDs) {
@@ -4547,6 +4559,12 @@ func (e *Engine) EnsureFullMessage(ctx context.Context, accountID, messageID str
 	if len(updatedMsg.References) == 0 && len(parsed.References) > 0 {
 		updatedMsg.References = parsed.References
 	}
+	if updatedMsg.ListUnsubscribe == "" && parsed.ListUnsubscribe != "" {
+		updatedMsg.ListUnsubscribe = parsed.ListUnsubscribe
+	}
+	if updatedMsg.ListUnsubscribePost == "" && parsed.ListUnsubscribePost != "" {
+		updatedMsg.ListUnsubscribePost = parsed.ListUnsubscribePost
+	}
 	if parsed.Text != "" {
 		updatedMsg.BodyText = parsed.Text
 		updatedMsg.BodyTextRef = ""
@@ -4598,6 +4616,12 @@ func (e *Engine) EnsureFullMessage(ctx context.Context, accountID, messageID str
 				cur.MessageID = updatedMsg.MessageID
 				cur.InReplyTo = updatedMsg.InReplyTo
 				cur.References = updatedMsg.References
+				if cur.ListUnsubscribe == "" && updatedMsg.ListUnsubscribe != "" {
+					cur.ListUnsubscribe = updatedMsg.ListUnsubscribe
+				}
+				if cur.ListUnsubscribePost == "" && updatedMsg.ListUnsubscribePost != "" {
+					cur.ListUnsubscribePost = updatedMsg.ListUnsubscribePost
+				}
 				cur.AvatarText = updatedMsg.AvatarText
 				cur.AvatarColorHex = updatedMsg.AvatarColorHex
 				cur.BodyText = updatedMsg.BodyText

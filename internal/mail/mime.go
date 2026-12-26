@@ -225,6 +225,8 @@ type ParsedBody struct {
 	MessageID            string
 	InReplyTo            string
 	References           []string
+	ListUnsubscribe      string
+	ListUnsubscribePost  string
 }
 
 // NormalizeMessageIDToken 剥离 RFC 5322 Message-ID 外层尖括号与空白并统一小写，用于跨端稳定比对引用链。
@@ -349,6 +351,8 @@ func ParseMIMEBody(raw []byte) ParsedBody {
 	if res.InReplyTo != "" && !slices.Contains(res.References, res.InReplyTo) {
 		res.References = append(res.References, res.InReplyTo)
 	}
+	res.ListUnsubscribe = strings.TrimSpace(entity.Header.Get("List-Unsubscribe"))
+	res.ListUnsubscribePost = strings.TrimSpace(entity.Header.Get("List-Unsubscribe-Post"))
 	var candidates []mimePartCandidate
 	walkMIMEEntity(entity, &res, &candidates, 0, nil, false)
 
