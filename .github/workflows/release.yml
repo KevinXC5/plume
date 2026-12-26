@@ -149,7 +149,7 @@ jobs:
           notes=$(curl -fsS --max-time 300 https://api.deepseek.com/chat/completions \
             -H "Content-Type: application/json" \
             -H "Authorization: Bearer $DEEPSEEK_API_KEY" \
-            -d "$(jq -n --arg prompt "$prompt" '{model: "deepseek-v4-flash", messages: [{role: "user", content: $prompt}]}')" |
+            -d "$(jq -n --arg prompt "$prompt" '{model: "deepseek-flash", messages: [{role: "user", content: $prompt}]}')" |
             jq -er '.choices[0].message.content | select(type == "string")')
           test -n "${notes//[[:space:]]/}" || { echo "::error::DeepSeek 没有返回更新说明"; exit 1; }
           printf '%s\n\n[完整变更记录](%s)\n' "$notes" "$url" > "$RUNNER_TEMP/release-notes.md"

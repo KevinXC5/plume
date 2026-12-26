@@ -24,7 +24,7 @@ func TestPresets(t *testing.T) {
 	}
 
 	ds := PresetByID("deepseek")
-	if ds.BaseURL != "https://api.deepseek.com/v1" || ds.DefaultModel != "deepseek-chat" || !ds.RequiresKey || ds.KeyHelpURL == "" || len(ds.SuggestedModels) == 0 {
+	if ds.BaseURL != "https://api.deepseek.com/v1" || ds.DefaultModel != "deepseek-flash" || !ds.RequiresKey || ds.KeyHelpURL == "" || len(ds.SuggestedModels) == 0 {
 		t.Fatalf("DeepSeek 预设不符合预期: %+v", ds)
 	}
 	qwen := PresetByID("QWEN")

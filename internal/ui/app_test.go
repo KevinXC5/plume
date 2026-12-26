@@ -1859,7 +1859,7 @@ func TestAISettingsModelPickerAndKeyToggle(t *testing.T) {
 	if err := tt.Click("显示密钥"); err == nil {
 		t.Fatal("API Key 密钥切换已改为文本框内嵌眼睛图标，不应再存在外置「显示密钥」按钮")
 	}
-	if err := tt.Click("deepseek-reasoner"); err == nil {
+	if err := tt.Click("deepseek-v4-pro"); err == nil {
 		t.Fatal("未点击获取模型前列表应初始为空，不应预先展示预设模型胶囊")
 	}
 
@@ -1868,18 +1868,18 @@ func TestAISettingsModelPickerAndKeyToggle(t *testing.T) {
 	for i := 1; i <= 47; i++ {
 		models = append(models, fmt.Sprintf("vendor/model-%02d", i))
 	}
-	models = append(models, "deepseek-v4-flash")
+	models = append(models, "deepseek-v4-pro")
 	m.aiAvailableModels.Set(models)
 	tt.Advance(200 * time.Millisecond)
 
 	// 3. 搜索过滤第 48 个模型并单选
-	m.aiModelFilter.Set("v4-flash")
+	m.aiModelFilter.Set("v4-pro")
 	tt.Advance(150 * time.Millisecond)
-	if err := tt.Click("deepseek-v4-flash"); err != nil {
+	if err := tt.Click("deepseek-v4-pro"); err != nil {
 		t.Fatalf("搜索后应展示并可单选拉取到的第 48 个模型: %v", err)
 	}
 	tt.Advance(120 * time.Millisecond)
-	if m.aiModel.Peek() != "deepseek-v4-flash" {
+	if m.aiModel.Peek() != "deepseek-v4-pro" {
 		t.Fatalf("单选模型后应同步回填 aiModel，实际=%q", m.aiModel.Peek())
 	}
 

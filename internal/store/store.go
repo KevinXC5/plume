@@ -395,7 +395,7 @@ func (s *Store) LoadPrefs() Prefs {
 		SignatureEnabled:    false,
 		AIProvider:          "deepseek",
 		AIBaseURL:           "https://api.deepseek.com/v1",
-		AIModel:             "deepseek-chat",
+		AIModel:             "deepseek-flash",
 		SyncLimit:           50,
 		AILanguage:          "auto",
 		AIStyle:             "concise",
@@ -439,7 +439,7 @@ func (s *Store) LoadPrefs() Prefs {
 			p.AIBaseURL = "https://api.deepseek.com/v1"
 		}
 		if strings.TrimSpace(p.AIModel) == "" {
-			p.AIModel = "deepseek-chat"
+			p.AIModel = "deepseek-flash"
 		}
 	}
 	if p.SyncLimit <= 0 {

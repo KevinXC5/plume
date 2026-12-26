@@ -253,13 +253,11 @@ func TestGenerateDemoScreenshots(t *testing.T) {
 	mAISet, ttAISet := newShowcaseModel(false)
 	mAISet.aiProvider.Set("deepseek")
 	mAISet.aiBaseURL.Set("https://api.deepseek.com/v1")
-	mAISet.aiModel.Set("deepseek-chat")
+	mAISet.aiModel.Set("deepseek-flash")
 	mAISet.aiKeyConfigured.Set(true)
 	mAISet.aiAvailableModels.Set([]string{
-		"deepseek-chat",
-		"deepseek-reasoner",
-		"deepseek-v3.2",
-		"deepseek-r1-0528",
+		"deepseek-flash",
+		"deepseek-v4-pro",
 	})
 	mAISet.settingsTab.Set("ai")
 	mAISet.settingsOpen.Set(true)
