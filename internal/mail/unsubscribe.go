@@ -2,17 +2,23 @@ package mail
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"html"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/egoist/mygo/netproxy"
+
+	"github.com/KevinXC5/plume/internal/applog"
 	"github.com/KevinXC5/plume/internal/netcfg"
 )
 
@@ -61,6 +67,17 @@ type UnsubscribeResult struct {
 
 // allowLoopbackUnsubscribeForTest 仅用于单元测试本地 httptest 服务，生产构建始终为 false。
 var allowLoopbackUnsubscribeForTest bool
+
+// unsubscribeTestTLSConfig 仅用于单元测试自定义 HTTPS 证书校验，生产始终为 nil。
+var unsubscribeTestTLSConfig *tls.Config
+
+// unsubscribeLookupIP 封装直连域名解析函数，便于单元测试模拟 DNS Rebinding 场景。
+var unsubscribeLookupIP = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
+// unsubscribeSystemProxyFunc 仅用于单元测试注入系统代理决策，生产始终为 nil（走 netproxy.Transport().Proxy）。
+var unsubscribeSystemProxyFunc func(*http.Request) (*url.URL, error)
 
 const (
 	unsubscribeMaxHTMLScanBytes = 256 * 1024
@@ -378,11 +395,15 @@ func ValidateUnsubscribeURL(raw string) (string, error) {
 }
 
 func isDisallowedUnsubscribeHost(host string) bool {
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
-		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+	h := strings.ToLower(strings.TrimSpace(host))
+	h = strings.TrimPrefix(h, "[")
+	h = strings.TrimSuffix(h, "]")
+	h = strings.TrimSuffix(h, ".")
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") ||
+		strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
 		return true
 	}
-	if ip := net.ParseIP(host); ip != nil {
+	if ip := net.ParseIP(h); ip != nil {
 		return isDisallowedUnsubscribeIP(ip)
 	}
 	return false
@@ -400,44 +421,266 @@ func isDisallowedUnsubscribeIP(ip net.IP) bool {
 		ip.IsMulticast()
 }
 
-func newUnsubscribeHTTPClient() *http.Client {
-	tr := netcfg.HTTPTransport(unsubscribeHTTPTimeout)
+// unsubscribeRoundTripper 将退订请求的“代理路由”与“直连路由”彻底隔离：
+//   - 无论直连还是代理，所有目标 URL 均先通过 ValidateUnsubscribeURL 阻断非 HTTPS 与本机/内网字面量地址；
+//   - 命中系统代理或自定义代理时，走独立代理 Transport 连接代理服务器，避免误把 127.0.0.1 / 局域网代理当成 SSRF 拦截；
+//   - 直连时走带 DNS 解析校验与 IP 直拨的防 SSRF DialContext，防止 DNS Rebinding 指向内网。
+type unsubscribeRoundTripper struct {
+	cfg           netcfg.ProxyConfig
+	allowLoopback bool
+	tlsConfig     *tls.Config
+	systemProxyFn func(*http.Request) (*url.URL, error)
+
+	mu             sync.Mutex
+	directTr       *http.Transport
+	customProxyTr  *http.Transport
+	systemProxyTrs map[string]*http.Transport
+}
+
+func newUnsubscribeRoundTripper(cfg netcfg.ProxyConfig) *unsubscribeRoundTripper {
+	sysProxy := unsubscribeSystemProxyFunc
+	if sysProxy == nil {
+		if sysTr := netproxy.Transport(); sysTr != nil && sysTr.Proxy != nil {
+			sysProxy = sysTr.Proxy
+		} else {
+			sysProxy = http.ProxyFromEnvironment
+		}
+	}
+	return &unsubscribeRoundTripper{
+		cfg:           cfg.Normalize(),
+		allowLoopback: allowLoopbackUnsubscribeForTest,
+		tlsConfig:     unsubscribeTestTLSConfig,
+		systemProxyFn: sysProxy,
+	}
+}
+
+func (rt *unsubscribeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return nil, errors.New("无效的退订请求")
+	}
+	if !rt.allowLoopback {
+		if _, err := ValidateUnsubscribeURL(req.URL.String()); err != nil {
+			return nil, err
+		}
+	}
+
+	switch rt.cfg.Mode {
+	case netcfg.ModeDirect:
+		return rt.getDirectTransport().RoundTrip(req)
+
+	case netcfg.ModeCustom:
+		proxyURL, err := rt.cfg.CustomProxyURL()
+		if err != nil || proxyURL == nil {
+			return rt.getDirectTransport().RoundTrip(req)
+		}
+		if rt.allowLoopback && netcfg.IsLoopbackHost(req.URL.Hostname()) {
+			return rt.getDirectTransport().RoundTrip(req)
+		}
+		return rt.getCustomProxyTransport().RoundTrip(req)
+
+	default:
+		proxyURL, err := rt.resolveSystemProxy(req)
+		if err != nil {
+			return nil, err
+		}
+		if proxyURL == nil {
+			return rt.getDirectTransport().RoundTrip(req)
+		}
+		return rt.getSystemProxyTransport(proxyURL).RoundTrip(req)
+	}
+}
+
+func (rt *unsubscribeRoundTripper) resolveSystemProxy(req *http.Request) (*url.URL, error) {
+	if req == nil || req.URL == nil || netcfg.IsLoopbackHost(req.URL.Hostname()) {
+		return nil, nil
+	}
+	if rt.systemProxyFn == nil {
+		return nil, nil
+	}
+	u, err := rt.systemProxyFn(req)
+	if err != nil {
+		return nil, err
+	}
+	if u == nil || strings.TrimSpace(u.Host) == "" {
+		return nil, nil
+	}
+	return u, nil
+}
+
+func (rt *unsubscribeRoundTripper) applyTestTLS(tr *http.Transport) {
+	if tr != nil && rt.tlsConfig != nil {
+		tr.TLSClientConfig = rt.tlsConfig.Clone()
+	}
+}
+
+func (rt *unsubscribeRoundTripper) getDirectTransport() *http.Transport {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.directTr != nil {
+		return rt.directTr
+	}
+	tr := netcfg.HTTPTransportFor(netcfg.ProxyConfig{Mode: netcfg.ModeDirect}, unsubscribeHTTPTimeout)
 	if tr == nil {
 		tr = &http.Transport{}
 	}
-
-	if !allowLoopbackUnsubscribeForTest {
-		origDial := tr.DialContext
-		if origDial == nil {
+	tr.Proxy = nil
+	if !rt.allowLoopback {
+		baseDial := tr.DialContext
+		if baseDial == nil {
 			d := &net.Dialer{Timeout: 8 * time.Second}
-			origDial = d.DialContext
+			baseDial = d.DialContext
 		}
+		tr.DialContext = safeUnsubscribeDirectDial(baseDial)
+	}
+	rt.applyTestTLS(tr)
+	rt.directTr = tr
+	return tr
+}
+
+func (rt *unsubscribeRoundTripper) getCustomProxyTransport() *http.Transport {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.customProxyTr != nil {
+		return rt.customProxyTr
+	}
+	tr := netcfg.HTTPTransportFor(rt.cfg, unsubscribeHTTPTimeout)
+	if tr == nil {
+		tr = &http.Transport{}
+	}
+	rt.applyTestTLS(tr)
+	rt.customProxyTr = tr
+	return tr
+}
+
+func (rt *unsubscribeRoundTripper) getSystemProxyTransport(proxyURL *url.URL) *http.Transport {
+	key := proxyURL.String()
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.systemProxyTrs == nil {
+		rt.systemProxyTrs = make(map[string]*http.Transport, 2)
+	}
+	if tr, ok := rt.systemProxyTrs[key]; ok {
+		return tr
+	}
+	tr := netcfg.HTTPTransportFor(netcfg.ProxyConfig{Mode: netcfg.ModeDirect}, unsubscribeHTTPTimeout)
+	if tr == nil {
+		tr = &http.Transport{}
+	}
+	scheme := strings.ToLower(strings.TrimSpace(proxyURL.Scheme))
+	switch scheme {
+	case netcfg.SchemeSOCKS5, netcfg.SchemeSOCKS5H:
+		cloned := cloneUnsubscribeURL(proxyURL)
+		tr.Proxy = nil
 		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, _, err := net.SplitHostPort(addr)
-			if err != nil {
-				host = addr
-			}
-			hostLower := strings.ToLower(strings.TrimSpace(host))
-			if isDisallowedUnsubscribeHost(hostLower) {
-				return nil, errors.New("已拦截内网或本机退订连接")
-			}
-			// 若未配置代理，直接校验解析出的 IP，防止 DNS Rebinding 指向内网
-			if netcfg.ResolveProxyURL(hostLower, 443) == nil {
-				if ips, err := net.DefaultResolver.LookupIPAddr(ctx, hostLower); err == nil {
-					for _, ip := range ips {
-						if isDisallowedUnsubscribeIP(ip.IP) {
-							return nil, errors.New("已拦截解析到内网地址的退订目标")
-						}
-					}
-				}
-			}
-			return origDial(ctx, network, addr)
+			return netcfg.DialSOCKS5(ctx, cloned, addr)
+		}
+	default:
+		cloned := cloneUnsubscribeURL(proxyURL)
+		tr.Proxy = http.ProxyURL(cloned)
+	}
+	rt.applyTestTLS(tr)
+	rt.systemProxyTrs[key] = tr
+	return tr
+}
+
+func (rt *unsubscribeRoundTripper) CloseIdleConnections() {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.directTr != nil {
+		rt.directTr.CloseIdleConnections()
+	}
+	if rt.customProxyTr != nil {
+		rt.customProxyTr.CloseIdleConnections()
+	}
+	for _, tr := range rt.systemProxyTrs {
+		if tr != nil {
+			tr.CloseIdleConnections()
 		}
 	}
+}
 
+func cloneUnsubscribeURL(u *url.URL) *url.URL {
+	if u == nil {
+		return nil
+	}
+	cp := *u
+	if u.User != nil {
+		user := *u.User
+		cp.User = &user
+	}
+	return &cp
+}
+
+func safeUnsubscribeDirectDial(baseDial func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, errors.New("无效的退订目标地址")
+		}
+		hostLower := strings.ToLower(strings.TrimSpace(host))
+		if isDisallowedUnsubscribeHost(hostLower) {
+			return nil, errors.New("已拦截内网或本机退订连接")
+		}
+		if ip := net.ParseIP(strings.Trim(hostLower, "[]")); ip != nil {
+			if isDisallowedUnsubscribeIP(ip) {
+				return nil, errors.New("已拦截内网或本机退订连接")
+			}
+			return baseDial(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+
+		// 直连模式下先解析并全量校验目标 IP，再直接按已校验的公网 IP 拨号，消除 DNS Rebinding TOCTOU 窗口
+		ips, err := unsubscribeLookupIP(ctx, hostLower)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, errors.New("无法解析退订目标主机地址")
+		}
+		ordered := make([]net.IP, 0, len(ips))
+		var v6s []net.IP
+		for _, ipAddr := range ips {
+			if isDisallowedUnsubscribeIP(ipAddr.IP) {
+				return nil, errors.New("已拦截解析到内网地址的退订目标")
+			}
+			if ipAddr.IP.To4() != nil {
+				ordered = append(ordered, ipAddr.IP)
+			} else {
+				v6s = append(v6s, ipAddr.IP)
+			}
+		}
+		ordered = append(ordered, v6s...)
+
+		var lastErr error
+		for i, ip := range ordered {
+			dialCtx := ctx
+			var cancel context.CancelFunc
+			// 多 IP（如 IPv4 + IPv6 双栈）时限制单次尝试时长，避免某个不可达地址耗尽整体超时
+			if len(ordered) > 1 && i < len(ordered)-1 {
+				dialCtx, cancel = context.WithTimeout(ctx, 4*time.Second)
+			}
+			conn, derr := baseDial(dialCtx, network, net.JoinHostPort(ip.String(), port))
+			if cancel != nil {
+				cancel()
+			}
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+			if ctx.Err() != nil {
+				break
+			}
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, errors.New("连接退订服务器失败")
+	}
+}
+
+func newUnsubscribeHTTPClient() *http.Client {
 	return &http.Client{
 		Timeout:   unsubscribeHTTPTimeout,
-		Transport: tr,
+		Transport: newUnsubscribeRoundTripper(netcfg.Get()),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("退订跳转次数过多")
@@ -448,6 +691,43 @@ func newUnsubscribeHTTPClient() *http.Client {
 			return nil
 		},
 	}
+}
+
+func unsubscribeLogHost(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || strings.TrimSpace(u.Host) == "" {
+		return "<invalid>"
+	}
+	return u.Hostname()
+}
+
+// unwrapUnsubscribeErr 剥离 *url.Error 携带的完整退订 URL（含个人退订 token），仅保留底层网络错误用于脱敏日志。
+func unwrapUnsubscribeErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		return applog.Sanitize(ue.Err.Error())
+	}
+	return applog.Sanitize(err.Error())
+}
+
+func formatUnsubscribeRequestErr(method UnsubscribeMethod, err error) string {
+	if err != nil {
+		msg := err.Error()
+		if strings.Contains(msg, "已拦截") {
+			return "已拦截不安全的退订连接"
+		}
+		var netErr net.Error
+		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+			return "退订请求超时，请重试或改用浏览器打开"
+		}
+	}
+	if method == UnsubscribeOneClick {
+		return "退订请求连接失败，请检查网络或代理"
+	}
+	return "后台访问退订链接失败，可重试或改用浏览器打开"
 }
 
 // MarkMessageUnsubscribed 持久化记录单封邮件已完成退订（同步更新内存缓存与 SQLite）。
@@ -569,12 +849,15 @@ func executeOneClickUnsubscribe(ctx context.Context, info UnsubscribeInfo) Unsub
 	req.Header.Set("User-Agent", "Plume-Mail/1.0")
 
 	client := newUnsubscribeHTTPClient()
+	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
+		log.Printf("[unsubscribe] one-click 请求失败 (host=%s mode=%s): %s",
+			unsubscribeLogHost(cleanURL), netcfg.Get().Mode, unwrapUnsubscribeErr(err))
 		return UnsubscribeResult{
 			Status:     UnsubscribeStatusFailed,
 			Method:     UnsubscribeOneClick,
-			Message:    "退订请求连接失败，请检查网络或代理",
+			Message:    formatUnsubscribeRequestErr(UnsubscribeOneClick, err),
 			BrowserURL: cleanURL,
 		}
 	}
@@ -591,6 +874,8 @@ func executeOneClickUnsubscribe(ctx context.Context, info UnsubscribeInfo) Unsub
 	if resp.StatusCode == http.StatusMethodNotAllowed {
 		return executeHTTPGetUnsubscribe(ctx, cleanURL)
 	}
+	log.Printf("[unsubscribe] one-click 返回 HTTP %d (host=%s)，需网页确认",
+		resp.StatusCode, unsubscribeLogHost(cleanURL))
 	return UnsubscribeResult{
 		Status:     UnsubscribeStatusNeedsBrowser,
 		Method:     UnsubscribeOneClick,
@@ -622,12 +907,15 @@ func executeHTTPGetUnsubscribe(ctx context.Context, rawURL string) UnsubscribeRe
 	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 
 	client := newUnsubscribeHTTPClient()
+	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
+		log.Printf("[unsubscribe] http GET 请求失败 (host=%s mode=%s): %s",
+			unsubscribeLogHost(cleanURL), netcfg.Get().Mode, unwrapUnsubscribeErr(err))
 		return UnsubscribeResult{
 			Status:     UnsubscribeStatusFailed,
 			Method:     UnsubscribeHTTP,
-			Message:    "后台访问退订链接失败，可重试或改用浏览器打开",
+			Message:    formatUnsubscribeRequestErr(UnsubscribeHTTP, err),
 			BrowserURL: cleanURL,
 		}
 	}
