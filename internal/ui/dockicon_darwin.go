@@ -3,6 +3,8 @@
 package ui
 
 import (
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -14,6 +16,8 @@ import (
 var (
 	dockIconOnce        sync.Once
 	dockIconHidden      atomic.Bool
+	bundleIconOnce      sync.Once
+	bundleHasNativeIcon bool
 	selSharedApp        objc.SEL
 	selDataBytes        objc.SEL
 	selAlloc            objc.SEL
@@ -162,9 +166,45 @@ func applyPlatformDockHidden(hidden, dark bool) {
 	applyPlatformAppIcon(dark)
 }
 
-// applyPlatformAppIcon 在 macOS 运行时根据当前深浅色动态切换 Dock 应用图标（纯 Go 零 CGO）。
+// appBundleHasNativeIcon 判断当前进程是否运行在自带图标资源的 macOS .app 包内。
+// 正式 .app 包交由系统直接渲染原生 Assets.car（macOS 26+ Liquid Glass 自动深浅色与着色）
+// 或 AppIcon.icns，不再用静态 PNG 覆写；仅裸二进制开发态回退使用内置 PNG。
+func appBundleHasNativeIcon() bool {
+	bundleIconOnce.Do(func() {
+		exe, err := os.Executable()
+		if err != nil {
+			return
+		}
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
+		bundleHasNativeIcon = hasBundleIconForExecutable(exe)
+	})
+	return bundleHasNativeIcon
+}
+
+func hasBundleIconForExecutable(exePath string) bool {
+	macosDir := filepath.Dir(exePath)
+	if filepath.Base(macosDir) != "MacOS" {
+		return false
+	}
+	contentsDir := filepath.Dir(macosDir)
+	if filepath.Base(contentsDir) != "Contents" {
+		return false
+	}
+	resDir := filepath.Join(contentsDir, "Resources")
+	for _, name := range []string{"Assets.car", "AppIcon.icns"} {
+		if info, err := os.Stat(filepath.Join(resDir, name)); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+// applyPlatformAppIcon 在无 .app 包图标的开发态下为 macOS Dock 设置内置 PNG 兜底图标（纯 Go 零 CGO）。
+// 正式 .app 包始终交由系统渲染原生 Assets.car / AppIcon.icns，保留 macOS 26+ Liquid Glass 质感。
 func applyPlatformAppIcon(dark bool) {
-	if dockIconHidden.Load() {
+	if dockIconHidden.Load() || appBundleHasNativeIcon() {
 		return
 	}
 	data := embeddedIconLight

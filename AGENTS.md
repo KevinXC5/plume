@@ -12,7 +12,7 @@
 - **切勿覆盖 `mygo.App.Version()`**：正式版本号由 `mygo build` 注入供 `mygo.Updater` 匹配 `.delta` 增量补丁，仅在为空或 `"0.0.0"` 时回退设置 `version.Version`。
 - **双形态图标体系**：
   - `mygo.json` 通过 `macos.icon`（`resources/AppIcon.icon`）与 `icon`（`resources/icon.png`）配置应用图标，CI 默认在 `macos-26-intel` 上构建 macOS 产物以避开 ARM64 公共池排队并编译含浅/深/Liquid Glass 变体的 `Assets.car`（可通过 `workflow_dispatch` 切换 `macos-26` / `macos-15`）；
-  - 运行时通过 `internal/ui/dockicon_darwin.go`（`purego/objc`）随深浅主题实时同步 Dock 图标。
+  - 正式 `.app` 包运行态直接由 macOS 原生渲染 `Assets.car`（macOS 26+ 保持 Liquid Glass 质感与自动浅/深/着色变体）或 `AppIcon.icns`，[dockicon_darwin.go](internal/ui/dockicon_darwin.go) 仅在无包图标的裸二进制开发态回退使用内置 PNG。
 - **顶栏安全区与截图一致性**：macOS `TitleBarHiddenInset` 顶栏中线统一为 `25.5pt`（Windows/Linux 为 `29pt`），红绿灯水平安全区统一通过 `myui.Current().TitleBar()` 动态读取，严禁硬编码旧版红绿灯宽度；`internal/ui/screenshots_test.go` 中的红绿灯为无头离屏手绘，改动顶栏左上角布局须以真机窗口核验为准，并同步保持测试 `SetTitleBar` 与绘制坐标一致。
 - **本地草稿保护**：目录同步、UIDVALIDITY 重置与缓存清理必须保留本地草稿、外置正文、内嵌图和关联附件。附件未就绪时拦截发送和另存，允许重试或逐个移除失效附件。另存至本机时保留云端原稿。
 - **单二进制本地 CLI 安全边界**：GUI 与 CLI 共用同一 `./cmd/plume` 二进制（Windows CLI 经 `AttachConsole` 附着父控制台）；本地控制服务（`internal/control`，`127.0.0.1:0` + 随机 Bearer Token + `0600` 权限 `plume.run.json`）与命令行软链/`plume.cmd`（`internal/cliinstall`）须保持**默认彻底关闭**，仅由用户在「设置 → AI 助手 → 本地 CLI」显式开启时建链启动，切回关闭时立即停服、删发现文件并验身后安全移除软链；CLI 仅面向 AI 整理邮件（`readonly` / `organize` 分级），严禁暴露发信、草稿、永久删除、改账号或凭据导出接口。

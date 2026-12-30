@@ -1,142 +1,91 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
   <defs>
-    <!-- 深色太空黑曜石玻璃底板 -->
-    <linearGradient id="bgDark" x1="160" y1="100" x2="864" y2="924" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#222633"/>
-      <stop offset="48%" stop-color="#131620"/>
-      <stop offset="100%" stop-color="#090B10"/>
-    </linearGradient>
-
-    <radialGradient id="topGlowDark" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(750 220) rotate(135) scale(560)">
-      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.38"/>
-      <stop offset="48%" stop-color="#3B82F6" stop-opacity="0.14"/>
-      <stop offset="100%" stop-color="#090B10" stop-opacity="0"/>
-    </radialGradient>
-
-    <linearGradient id="rimDark" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.30"/>
-      <stop offset="30%" stop-color="#94A3B8" stop-opacity="0.14"/>
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06"/>
-    </linearGradient>
-
     <!-- 深色液态玻璃钛灰信封 -->
-    <linearGradient id="envBodyDark" x1="210" y1="360" x2="814" y2="790" gradientUnits="userSpaceOnUse">
+    <linearGradient id="envBodyDark" x1="136.7" y1="323.11" x2="887.3" y2="857.48" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#2D3346"/>
       <stop offset="55%" stop-color="#222736"/>
       <stop offset="100%" stop-color="#191D29"/>
     </linearGradient>
 
-    <linearGradient id="envInnerDark" x1="512" y1="330" x2="512" y2="590" gradientUnits="userSpaceOnUse">
+    <linearGradient id="envInnerDark" x1="512" y1="285.83" x2="512" y2="608.93" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#0E111A"/>
       <stop offset="100%" stop-color="#1F2435"/>
     </linearGradient>
 
-    <linearGradient id="envBottomDark" x1="512" y1="530" x2="512" y2="790" gradientUnits="userSpaceOnUse">
+    <linearGradient id="envBottomDark" x1="512" y1="534.37" x2="512" y2="857.48" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#394159"/>
       <stop offset="100%" stop-color="#212636"/>
     </linearGradient>
 
     <!-- 深色模式微霜白玻璃信笺 -->
-    <linearGradient id="letterDark" x1="512" y1="226" x2="512" y2="610" gradientUnits="userSpaceOnUse">
+    <linearGradient id="letterDark" x1="512" y1="156.58" x2="512" y2="633.79" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#F8FAFC"/>
       <stop offset="78%" stop-color="#E2E8F0"/>
       <stop offset="100%" stop-color="#CBD5E1"/>
     </linearGradient>
 
     <!-- 霜银铂金 × 冰蓝极光羽毛 -->
-    <linearGradient id="featherLeftDark" x1="470" y1="590" x2="810" y2="200" gradientUnits="userSpaceOnUse">
+    <linearGradient id="featherLeftDark" x1="459.81" y1="608.93" x2="882.33" y2="124.27" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#818CF8"/>
       <stop offset="48%" stop-color="#C7D2FE"/>
       <stop offset="100%" stop-color="#FFFFFF"/>
     </linearGradient>
-    <linearGradient id="featherRightDark" x1="500" y1="600" x2="825" y2="230" gradientUnits="userSpaceOnUse">
+    <linearGradient id="featherRightDark" x1="497.09" y1="621.36" x2="900.97" y2="161.55" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#4F46E5"/>
       <stop offset="55%" stop-color="#818CF8"/>
       <stop offset="100%" stop-color="#38BDF8"/>
     </linearGradient>
-    <linearGradient id="quillDark" x1="435" y1="620" x2="795" y2="225" gradientUnits="userSpaceOnUse">
+    <linearGradient id="quillDark" x1="416.31" y1="646.21" x2="863.69" y2="155.34" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#A5B4FC"/>
       <stop offset="50%" stop-color="#FFFFFF"/>
       <stop offset="100%" stop-color="#E0F2FE"/>
     </linearGradient>
 
-    <filter id="cardShadowDark" x="30" y="50" width="964" height="964" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
-      <feDropShadow dx="0" dy="24" stdDeviation="30" flood-color="#000000" flood-opacity="0.52"/>
+    <filter id="envShadowDark" x="62.14" y="136.7" width="907.18" height="795.34" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="27.34" stdDeviation="32.31" flood-color="#000000" flood-opacity="0.55"/>
     </filter>
 
-    <filter id="envShadowDark" x="150" y="210" width="730" height="640" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
-      <feDropShadow dx="0" dy="22" stdDeviation="26" flood-color="#000000" flood-opacity="0.55"/>
+    <filter id="featherGlowDark" x="347.96" y="62.14" width="633.79" height="671.07" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="14.91" stdDeviation="24.85" flood-color="#6366F1" flood-opacity="0.45"/>
     </filter>
-
-    <filter id="featherGlowDark" x="380" y="150" width="510" height="540" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
-      <feDropShadow dx="0" dy="12" stdDeviation="20" flood-color="#6366F1" flood-opacity="0.45"/>
-    </filter>
-
-    <clipPath id="squircleDark">
-      <rect x="100" y="100" width="824" height="824" rx="186"/>
-    </clipPath>
 
     <clipPath id="envClipDark">
-      <rect x="212" y="384" width="600" height="398" rx="54"/>
+      <rect x="139.18" y="352.93" width="745.63" height="494.6" rx="67.11"/>
     </clipPath>
   </defs>
 
   <!-- 1. 暗钛玻璃立体信封 + 洁白微光信笺 -->
   <g filter="url(#envShadowDark)">
-    <rect x="212" y="384" width="600" height="398" rx="54" fill="url(#envInnerDark)"/>
+    <rect x="139.18" y="352.93" width="745.63" height="494.6" rx="67.11" fill="url(#envInnerDark)"/>
 
-    <rect x="268" y="256" width="488" height="360" rx="34" fill="url(#letterDark)" stroke="#FFFFFF" stroke-opacity="0.6" stroke-width="2.5"/>
-    <rect x="322" y="314" width="168" height="18" rx="9" fill="#94A3B8"/>
-    <rect x="322" y="354" width="246" height="14" rx="7" fill="#CBD5E1"/>
-    <rect x="322" y="386" width="196" height="14" rx="7" fill="#CBD5E1"/>
+    <rect x="208.78" y="193.86" width="606.45" height="447.38" rx="42.25" fill="url(#letterDark)" stroke="#FFFFFF" stroke-opacity="0.6" stroke-width="3.11"/>
+    <rect x="275.88" y="265.94" width="208.78" height="22.37" rx="11.18" fill="#94A3B8"/>
+    <rect x="275.88" y="315.65" width="305.71" height="17.4" rx="8.7" fill="#CBD5E1"/>
+    <rect x="275.88" y="355.42" width="243.57" height="17.4" rx="8.7" fill="#CBD5E1"/>
 
     <g clip-path="url(#envClipDark)">
-      <path d="M 212 392 L 512 608 L 212 782 Z" fill="url(#envBodyDark)"/>
-      <path d="M 812 392 L 512 608 L 812 782 Z" fill="#292F42"/>
-      <path d="M 212 782 L 478 574 C 498 558 526 558 546 574 L 812 782 Z" fill="url(#envBottomDark)"/>
-      <path d="M 218 400 L 494 596 C 505 604 519 604 530 596 L 806 400" stroke="#E2E8F0" stroke-opacity="0.34" stroke-width="3.5" stroke-linecap="round"/>
-      <path d="M 224 776 L 484 576 C 500 564 524 564 540 576 L 800 776" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="2.5" stroke-linecap="round"/>
+      <path d="M 139.18 362.87 L 512 631.3 L 139.18 847.53 Z" fill="url(#envBodyDark)"/>
+      <path d="M 884.82 362.87 L 512 631.3 L 884.82 847.53 Z" fill="#292F42"/>
+      <path d="M 139.18 847.53 L 469.75 589.05 C 494.6 569.17 529.4 569.17 554.25 589.05 L 884.82 847.53 Z" fill="url(#envBottomDark)"/>
+      <path d="M 146.64 372.82 L 489.63 616.39 C 503.3 626.33 520.7 626.33 534.37 616.39 L 877.36 372.82" stroke="#E2E8F0" stroke-opacity="0.34" stroke-width="4.35" stroke-linecap="round"/>
+      <path d="M 154.1 840.08 L 477.2 591.53 C 497.09 576.62 526.91 576.62 546.8 591.53 L 869.9 840.08" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="3.11" stroke-linecap="round"/>
     </g>
 
-    <rect x="213.5" y="385.5" width="597" height="395" rx="52.5" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="3"/>
+    <rect x="141.05" y="354.8" width="741.9" height="490.87" rx="65.24" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="3.73"/>
   </g>
 
   <!-- 2. 霜银极光 Plume 羽毛笔锋 -->
   <g filter="url(#featherGlowDark)">
-    <path d="M 806 206
-             C 798 302 764 392 700 458
-             C 654 506 594 538 526 552
-             L 482 554
-             C 566 470 680 356 806 206 Z"
+    <path d="M 877.36 131.73 C 867.42 251.03 825.17 362.87 745.63 444.89 C 688.47 504.54 613.9 544.31 529.4 561.71 L 474.72 564.19 C 579.11 459.81 720.78 318.14 877.36 131.73 Z"
           fill="url(#featherRightDark)"/>
 
-    <path d="M 806 206
-             C 706 212 612 250 546 316
-             C 528 334 512 356 500 378
-             L 556 368
-             L 488 404
-             C 472 438 464 476 462 514
-             L 510 498
-             L 464 534
-             L 470 550
-             C 554 466 672 350 806 206 Z"
+    <path d="M 877.36 131.73 C 753.09 139.18 636.27 186.41 554.25 268.43 C 531.88 290.8 512 318.14 497.09 345.48 L 566.68 333.05 L 482.17 377.79 C 462.29 420.04 452.35 467.26 449.86 514.49 L 509.51 494.6 L 452.35 539.34 L 459.81 559.22 C 564.19 454.83 710.83 310.68 877.36 131.73 Z"
           fill="url(#featherLeftDark)"/>
 
-    <path d="M 792 222
-             C 766 296 728 366 676 420
-             C 642 454 600 482 554 500
-             C 626 428 708 334 792 222 Z"
+    <path d="M 859.96 151.61 C 827.65 243.57 780.43 330.56 715.81 397.67 C 673.55 439.92 621.36 474.72 564.19 497.09 C 653.67 407.61 755.57 290.8 859.96 151.61 Z"
           fill="#FFFFFF" fill-opacity="0.30"/>
 
-    <path d="M 432 588
-             C 427 593 427 601 432 606
-             C 437 611 445 611 450 606
-             L 518 538
-             C 596 458 690 358 786 244
-             C 791 238 790 230 784 226
-             C 778 222 770 223 766 229
-             C 672 342 580 440 502 518
-             L 432 588 Z"
+    <path d="M 412.58 606.45 C 406.37 612.66 406.37 622.6 412.58 628.82 C 418.8 635.03 428.74 635.03 434.95 628.82 L 519.46 544.31 C 616.39 444.89 733.2 320.62 852.5 178.95 C 858.72 171.5 857.48 161.55 850.02 156.58 C 842.56 151.61 832.62 152.85 827.65 160.31 C 710.83 300.74 596.5 422.52 499.57 519.46 L 412.58 606.45 Z"
           fill="url(#quillDark)"/>
   </g>
 </svg>
