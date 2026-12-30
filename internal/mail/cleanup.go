@@ -318,6 +318,11 @@ func FilterCleanupCandidates(messages []Message, f CleanupFilter) CleanupSummary
 
 		totalBytes, attachBytes := EstimateMessageBytes(msg)
 
+		// 本地草稿仅存于本机，严禁纳入空间清理候选项以防未发草稿被误删
+		if msg.IsLocalDraft() {
+			continue
+		}
+
 		// 按清理模式筛选。
 		switch f.Mode {
 		case CleanupModeLarge:

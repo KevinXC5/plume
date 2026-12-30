@@ -389,27 +389,32 @@ func ensureSymlinkInDir(dir, targetExe string, createDir bool) (string, bool, er
 			return "", false, fmt.Errorf("%s 已存在且不是软链，已跳过以防覆盖其他工具", linkPath)
 		}
 		existing, rerr := os.Readlink(linkPath)
-		if rerr == nil {
-			resolved := existing
-			if !filepath.IsAbs(resolved) {
-				resolved = filepath.Clean(filepath.Join(dir, resolved))
-			}
-			if filepath.Clean(resolved) == filepath.Clean(targetExe) {
-				return linkPath, false, nil
-			}
-			if !isOwnTargetPath(resolved) {
-				return "", false, fmt.Errorf("%s 当前指向其他程序 (%s)，已跳过覆盖", linkPath, resolved)
-			}
+		if rerr != nil {
+			return "", false, fmt.Errorf("无法读取已有软链 %s 的目标，已跳过覆盖: %w", linkPath, rerr)
 		}
-		if err := os.Remove(linkPath); err != nil {
-			return "", false, fmt.Errorf("移除旧软链 %s 失败: %w", linkPath, err)
+		resolved := existing
+		if !filepath.IsAbs(resolved) {
+			resolved = filepath.Clean(filepath.Join(dir, resolved))
+		}
+		if filepath.Clean(resolved) == filepath.Clean(targetExe) {
+			return linkPath, false, nil
+		}
+		if !isOwnTargetPath(resolved) {
+			return "", false, fmt.Errorf("%s 当前指向其他程序 (%s)，已跳过覆盖", linkPath, resolved)
 		}
 	} else if !os.IsNotExist(err) {
 		return "", false, err
 	}
 
-	if err := os.Symlink(targetExe, linkPath); err != nil {
-		return "", false, fmt.Errorf("创建软链 %s -> %s 失败: %w", linkPath, targetExe, err)
+	// 同目录创建临时软链后原子 rename，避免 Remove + Symlink 之间的竞态与中间断裂
+	tmpLink := filepath.Join(dir, fmt.Sprintf(".%s.tmp-%d", CommandName, os.Getpid()))
+	_ = os.Remove(tmpLink)
+	if err := os.Symlink(targetExe, tmpLink); err != nil {
+		return "", false, fmt.Errorf("创建临时软链 %s -> %s 失败: %w", tmpLink, targetExe, err)
+	}
+	if err := os.Rename(tmpLink, linkPath); err != nil {
+		_ = os.Remove(tmpLink)
+		return "", false, fmt.Errorf("原子更新软链 %s -> %s 失败: %w", linkPath, targetExe, err)
 	}
 	return linkPath, true, nil
 }

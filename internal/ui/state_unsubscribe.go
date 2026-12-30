@@ -14,6 +14,7 @@ type unsubscribeUIStatus int
 
 const (
 	unsubUIIdle unsubscribeUIStatus = iota
+	unsubUIConfirmMailto
 	unsubUIPending
 	unsubUIDone
 	unsubUINeedsBrowser
@@ -113,6 +114,23 @@ func (m *MailModel) TriggerUnsubscribe(msg mail.Message, info mail.UnsubscribeIn
 	}
 	if msg.Unsubscribed {
 		return
+	}
+	// mailto: 退订需要真实发信，首次点击先明示目标邮箱与主题并等待用户二次确认，防误点静默发信
+	if info.Method == mail.UnsubscribeMailto {
+		confirmed := false
+		if m.unsubscribeStates != nil {
+			if cur, ok := m.unsubscribeStates.Peek()[msg.ID]; ok && cur.Status == unsubUIConfirmMailto {
+				confirmed = true
+			}
+		}
+		if !confirmed {
+			m.setUnsubscribeUIState(msg.ID, unsubscribeUIState{
+				Status:     unsubUIConfirmMailto,
+				Message:    "将发送退订邮件至 " + info.Mailto + "（再次点击确认）",
+				BrowserURL: info.FallbackURL,
+			})
+			return
+		}
 	}
 
 	m.setUnsubscribeUIState(msg.ID, unsubscribeUIState{

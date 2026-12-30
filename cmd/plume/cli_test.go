@@ -34,6 +34,12 @@ func TestIsGUILaunch(t *testing.T) {
 			t.Fatalf("isGUILaunch(%v) = %v, want %v", tc.args, got, tc.want)
 		}
 	}
+	if hasHelpFlag([]string{"help"}) || hasHelpFlag([]string{"--", "--help"}) {
+		t.Fatal("普通位置参数 help 或 -- 之后的 --help 不应被误判为帮助请求")
+	}
+	if !hasHelpFlag([]string{"--help"}) || !hasHelpFlag([]string{"-h"}) {
+		t.Fatal("标准 -h / --help 应被识别为帮助请求")
+	}
 }
 
 type cliFakeProvider struct {

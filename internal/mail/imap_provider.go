@@ -391,6 +391,11 @@ func (p *IMAPProvider) hasRefreshToken() bool {
 
 // ensureOAuthToken 返回当前可用的 OAuth2 AccessToken；临期或强制刷新时串行化自动换新并持久化回保险箱。
 func (p *IMAPProvider) ensureOAuthToken(ctx context.Context, forceRefresh bool) (string, error) {
+	return p.ensureOAuthTokenWithFailed(ctx, forceRefresh, "")
+}
+
+// ensureOAuthTokenWithFailed 支持传入刚才认证失败的旧令牌做 CAS 比对，避免并发连接重复轮换刷新令牌。
+func (p *IMAPProvider) ensureOAuthTokenWithFailed(ctx context.Context, forceRefresh bool, failedToken string) (string, error) {
 	now := time.Now()
 	cur := p.secretsSnapshot()
 	if !forceRefresh && strings.TrimSpace(cur.AccessToken) != "" &&
@@ -407,8 +412,12 @@ func (p *IMAPProvider) ensureOAuthToken(ctx context.Context, forceRefresh bool) 
 		return strings.TrimSpace(latest.AccessToken), nil
 	}
 	// 并发场景下若其他 goroutine 已经完成了刷新并更换了新令牌，直接复用新令牌避免重复请求微软端点
+	cmpToken := strings.TrimSpace(failedToken)
+	if cmpToken == "" {
+		cmpToken = strings.TrimSpace(cur.AccessToken)
+	}
 	if forceRefresh && strings.TrimSpace(latest.AccessToken) != "" &&
-		strings.TrimSpace(latest.AccessToken) != strings.TrimSpace(cur.AccessToken) &&
+		strings.TrimSpace(latest.AccessToken) != cmpToken &&
 		(latest.TokenExpiry.IsZero() || time.Now().Add(oauthRefreshSkew).Before(latest.TokenExpiry)) {
 		return strings.TrimSpace(latest.AccessToken), nil
 	}
@@ -542,7 +551,7 @@ func (p *IMAPProvider) dialFreshWithOptionsAttempt(ctx context.Context, baseOpts
 		if err := c.Authenticate(newXOAuth2SASLClient(user, oauthToken)); err != nil {
 			closeIMAPClientSafe(c, deadlineFn)
 			if allowOAuthRetry && ctx.Err() == nil && p.hasRefreshToken() {
-				if _, rerr := p.ensureOAuthToken(ctx, true); rerr != nil {
+				if _, rerr := p.ensureOAuthTokenWithFailed(ctx, true, oauthToken); rerr != nil {
 					if errors.Is(rerr, ErrOAuthReauthRequired) {
 						return nil, nil, rerr
 					}
@@ -805,7 +814,10 @@ func (p *IMAPProvider) runInPoolLocked(ctx context.Context, allowRetry bool, fn 
 		err := fn(c, conn)
 		stopAbort()
 		if conn != nil && !p.isClosed() {
-			_ = conn.SetDeadline(time.Time{})
+			if serr := conn.SetDeadline(time.Time{}); serr != nil {
+				// 内部容错路径若因 FETCH 异常主动关闭了脏连接，须立刻从连接池摘除，避免死锁连接被放回复用
+				p.resetConnLocked()
+			}
 		}
 		return err
 	}
@@ -1063,12 +1075,13 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 					return nil
 				}
 
+				acctSnap := p.accountConfig()
 				nonASCII := !isASCIIString(q)
-				reliableUTF8 := supportsReliableUTF8Search(p.account.Provider, c.Caps())
+				reliableUTF8 := supportsReliableUTF8Search(acctSnap.Provider, c.Caps())
 				serverBroken := false
 
 				// 1. 优先执行轻量、单键的邮件头/条件 SEARCH
-				headerNums, headerBroken := searchMailboxByFieldLocked(ctx, c, conn, p.account.Email, targetBox, sel.NumMessages, q, searchField, opts.AltQueries)
+				headerNums, headerBroken := searchMailboxByFieldLocked(ctx, c, conn, acctSnap.Email, targetBox, sel.NumMessages, q, searchField, opts.AltQueries)
 				if headerBroken {
 					serverBroken = true
 				}
@@ -1114,7 +1127,7 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 				// 4. 正文/全字段补齐：仅在 All / Body 模式且仍有配额时调用单键 BODY/TEXT 搜索
 				if (searchField == SearchFieldAll || searchField == SearchFieldBody) &&
 					!serverBroken && len(messages) < maxResults && ctx.Err() == nil {
-					fullNums, fullBogus := searchMailboxBodyLocked(ctx, c, conn, p.account.Email, targetBox, sel.NumMessages, q, searchField)
+					fullNums, fullBogus := searchMailboxBodyLocked(ctx, c, conn, acctSnap.Email, targetBox, sel.NumMessages, q, searchField)
 					if len(fullNums) > 0 && !fullBogus {
 						if ferr := fetchSearchSeqs(fullNums, maxResults-len(messages), true); ferr != nil {
 							return ferr
@@ -1191,10 +1204,10 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 								UID:   true,
 								Flags: true,
 							}))
-							var refreshed map[uint32]Message
-							if ferr == nil {
-								refreshed = applyFetchedFlagsToCached(flagMetas, opts.CachedUIDs, targetBox, folderRole)
+							if ferr != nil {
+								return ferr
 							}
+							refreshed := applyFetchedFlagsToCached(flagMetas, opts.CachedUIDs, targetBox, folderRole)
 							for _, u := range cachedHitUIDs {
 								if upd, ok := refreshed[uint32(u)]; ok {
 									messages = append(messages, upd)
@@ -1371,6 +1384,10 @@ func (p *IMAPProvider) Sync(ctx context.Context, opts SyncOptions) (*SyncResult,
 					}))
 					if ferr != nil {
 						log.Printf("[mail] 校验窗口外历史未读标志失败 (folder=%q): %v", targetBox, ferr)
+						// collectFetchSafe 异常退出可能残留未排空的 FETCH 响应，必须立即关闭底层连接防止连接池死锁
+						if conn != nil {
+							_ = conn.Close()
+						}
 						break
 					}
 					refreshed := applyFetchedFlagsToCached(flagMetas, opts.CachedUIDs, targetBox, folderRole)
@@ -1706,7 +1723,14 @@ func fetchAndVerifyTruncatedBodyLocked(
 	items, err := collectFetchSafe(ctx, c.Fetch(seqSet, &imap.FetchOptions{
 		BodySection: sections,
 	}))
-	if err != nil || len(items) == 0 {
+	if err != nil {
+		// FETCH literal 读错/超时后必须关闭底层连接，避免 go-imap 后台读循环卡死在 <-done 污染连接池
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return false
+	}
+	if len(items) == 0 {
 		return false
 	}
 
@@ -1839,7 +1863,13 @@ func runSingleIMAPSearchLocked(
 				UID:      true,
 				Envelope: true,
 			}))
-			if ferr == nil && len(items) > 0 {
+			if ferr != nil {
+				if conn != nil {
+					_ = conn.Close()
+				}
+				return nil, false, true
+			}
+			if len(items) > 0 {
 				matched := 0
 				for _, item := range items {
 					if envelopeMatchesSearch(item.Envelope, q, verifyField, altQueries) {
@@ -1877,7 +1907,13 @@ func runSingleIMAPSearchLocked(
 				BodyStructure: &imap.FetchItemBodyStructure{Extended: true},
 				BodySection:   []*imap.FetchItemBodySection{sampleSec},
 			}))
-			if ferr == nil && len(items) > 0 {
+			if ferr != nil {
+				if conn != nil {
+					_ = conn.Close()
+				}
+				return nil, false, true
+			}
+			if len(items) > 0 {
 				matched := 0
 				for _, item := range items {
 					if sampleItemMatchesBodySearchLocked(ctx, c, conn, item, sampleSec, q, verifyField, altQueries) {
@@ -2774,23 +2810,73 @@ func (p *IMAPProvider) expungeUIDIsolatedLocked(c *imapclient.Client, uidSet ima
 // 优先在服务器声明支持 MOVE / IMAP4rev2 时调用 UID MOVE；
 // 若不支持或 MOVE 失败，自动回退为标准 UID COPY + 安全定向清除（UID EXPUNGE 或隔离保护后的 EXPUNGE）。
 func (p *IMAPProvider) moveUIDLocked(c *imapclient.Client, uidSet imap.UIDSet, destBox string) error {
+	_, err := p.moveUIDWithDestLocked(c, uidSet, destBox)
+	return err
+}
+
+func uidSetFromNumSet(ns imap.NumSet) (imap.UIDSet, bool) {
+	switch v := ns.(type) {
+	case imap.UIDSet:
+		return v, true
+	case *imap.UIDSet:
+		if v != nil {
+			return *v, true
+		}
+	}
+	return nil, false
+}
+
+func mapUIDPairNumSets(srcNS, dstNS imap.NumSet) map[imap.UID]imap.UID {
+	srcSet, ok1 := uidSetFromNumSet(srcNS)
+	dstSet, ok2 := uidSetFromNumSet(dstNS)
+	if !ok1 || !ok2 {
+		return nil
+	}
+	return mapUIDPairSets(srcSet, dstSet)
+}
+
+func mapUIDPairSets(srcSet, dstSet imap.UIDSet) map[imap.UID]imap.UID {
+	srcNums, sok := srcSet.Nums()
+	dstNums, dok := dstSet.Nums()
+	if !sok || !dok || len(srcNums) == 0 || len(srcNums) != len(dstNums) {
+		return nil
+	}
+	out := make(map[imap.UID]imap.UID, len(srcNums))
+	for i := range srcNums {
+		if srcNums[i] > 0 && dstNums[i] > 0 {
+			out[srcNums[i]] = dstNums[i]
+		}
+	}
+	return out
+}
+
+func mapCopyDataUIDs(cd *imap.CopyData) map[imap.UID]imap.UID {
+	if cd == nil {
+		return nil
+	}
+	return mapUIDPairSets(cd.SourceUIDs, cd.DestUIDs)
+}
+
+func (p *IMAPProvider) moveUIDWithDestLocked(c *imapclient.Client, uidSet imap.UIDSet, destBox string) (map[imap.UID]imap.UID, error) {
 	caps := c.Caps()
 	hasMove := caps != nil && (caps.Has(imap.CapIMAP4rev2) || caps.Has(imap.CapMove))
 	if hasMove {
 		md, err := c.Move(uidSet, destBox).Wait()
 		if err == nil {
 			var dstUIDs any
+			var mapped map[imap.UID]imap.UID
 			if md != nil {
 				dstUIDs = md.DestUIDs
+				mapped = mapUIDPairNumSets(md.SourceUIDs, md.DestUIDs)
 			}
 			log.Printf("[mail] IMAP UID MOVE 完成: dest=%q uid=%s dstUID=%v", destBox, uidSet.String(), dstUIDs)
-			return nil
+			return mapped, nil
 		}
 		log.Printf("[mail] IMAP UID MOVE 失败回退 COPY: dest=%q uid=%s err=%v", destBox, uidSet.String(), err)
 	}
 	cd, err := c.Copy(uidSet, destBox).Wait()
 	if err != nil {
-		return fmt.Errorf("复制邮件到 %s 失败: %w", destBox, err)
+		return nil, fmt.Errorf("复制邮件到 %s 失败: %w", destBox, err)
 	}
 	var dstUIDs any
 	if cd != nil {
@@ -2798,9 +2884,35 @@ func (p *IMAPProvider) moveUIDLocked(c *imapclient.Client, uidSet imap.UIDSet, d
 	}
 	log.Printf("[mail] IMAP UID COPY 完成: dest=%q uid=%s dstUID=%v", destBox, uidSet.String(), dstUIDs)
 	if err := p.markAndExpungeUIDLocked(c, uidSet); err != nil {
-		return fmt.Errorf("清除源目录邮件失败: %w", err)
+		return nil, fmt.Errorf("清除源目录邮件失败: %w", err)
 	}
-	return nil
+	return mapCopyDataUIDs(cd), nil
+}
+
+// findUIDByMessageIDLocked 在指定云端目录中按 RFC 2822 Message-ID 定位目标邮件的最新 UID，
+// 用于在服务器未返回 COPYUID 或旧 RemoteID 尚未同步对齐时精确恢复被归档/删入废纸篓的邮件。
+func (p *IMAPProvider) findUIDByMessageIDLocked(c *imapclient.Client, box, messageID string) (imap.UID, bool) {
+	tok := NormalizeMessageIDToken(messageID)
+	if strings.TrimSpace(box) == "" || tok == "" {
+		return 0, false
+	}
+	if _, err := c.Select(box, nil).Wait(); err != nil {
+		return 0, false
+	}
+	for _, candidate := range []string{"<" + tok + ">", tok} {
+		crit := &imap.SearchCriteria{
+			Header: []imap.SearchCriteriaHeaderField{{Key: "Message-ID", Value: candidate}},
+		}
+		sr, err := c.UIDSearch(crit, nil).Wait()
+		if err != nil {
+			continue
+		}
+		uids := sr.AllUIDs()
+		if len(uids) > 0 {
+			return uids[len(uids)-1], true
+		}
+	}
+	return 0, false
 }
 
 // resolveRoleBoxLocked 查找指定角色（如 RoleTrash / RoleArchive）对应的真实云端文件夹名称；
@@ -3081,10 +3193,16 @@ func (p *IMAPProvider) ArchiveBatch(ctx context.Context, remoteIDs []string) ([]
 }
 
 func (p *IMAPProvider) Archive(ctx context.Context, remoteID string) error {
+	_, err := p.ArchiveWithResult(ctx, remoteID)
+	return err
+}
+
+func (p *IMAPProvider) ArchiveWithResult(ctx context.Context, remoteID string) (string, error) {
 	box, uid, err := splitRemoteID(remoteID)
 	if err != nil {
-		return err
+		return "", err
 	}
+	var newRemoteID string
 	err = p.withPriorityClient(ctx, func(c *imapclient.Client) error {
 		acct := p.accountConfig()
 		var archiveBox string
@@ -3105,7 +3223,14 @@ func (p *IMAPProvider) Archive(ctx context.Context, remoteID string) error {
 		}
 		// 非 Gmail（iCloud / QQ / 163 / 自定义 IMAP）：若有独立归档目录则移入归档，否则标为已读以免丢信。
 		if archiveBox != "" && !strings.EqualFold(archiveBox, box) {
-			return p.moveUIDLocked(c, uidSet, archiveBox)
+			dstMap, merr := p.moveUIDWithDestLocked(c, uidSet, archiveBox)
+			if merr != nil {
+				return merr
+			}
+			if dstUID, ok := dstMap[uid]; ok && dstUID > 0 {
+				newRemoteID = archiveBox + "\x00" + strconv.FormatUint(uint64(dstUID), 10)
+			}
+			return nil
 		}
 		return c.Store(uidSet, &imap.StoreFlags{
 			Op:     imap.StoreFlagsAdd,
@@ -3116,36 +3241,87 @@ func (p *IMAPProvider) Archive(ctx context.Context, remoteID string) error {
 	if err == nil {
 		p.invalidateFolderCache()
 	}
-	return err
+	return newRemoteID, err
 }
 
 func (p *IMAPProvider) Unarchive(ctx context.Context, remoteID string) error {
+	_, err := p.UnarchiveWithHint(ctx, remoteID, "")
+	return err
+}
+
+// UnarchiveWithHint 将已归档邮件移回 INBOX；若传入的是归档前旧 RemoteID（位于 INBOX）或 Gmail 归档，
+// 自动前往归档目录（或 [Gmail]/All Mail）按 Message-ID 定位云端真实 UID 后还原。
+func (p *IMAPProvider) UnarchiveWithHint(ctx context.Context, remoteID, messageID string) (string, error) {
 	box, uid, err := splitRemoteID(remoteID)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if strings.EqualFold(box, "INBOX") {
-		return nil
-	}
+	var newRemoteID string
 	err = p.withPriorityClient(ctx, func(c *imapclient.Client) error {
-		if _, err := c.Select(box, nil).Wait(); err != nil {
-			return err
+		acct := p.accountConfig()
+		srcBox := box
+		srcUID := uid
+		if strings.EqualFold(srcBox, "INBOX") {
+			if NormalizeMessageIDToken(messageID) == "" {
+				return nil
+			}
+			archiveBox, _, _ := p.resolveRoleBoxLocked(c, RoleArchive)
+			if archiveBox == "" && acct.Provider == ProviderGmail {
+				archiveBox = "[Gmail]/All Mail"
+			}
+			if archiveBox == "" || strings.EqualFold(archiveBox, "INBOX") {
+				return nil
+			}
+			foundUID, ok := p.findUIDByMessageIDLocked(c, archiveBox, messageID)
+			if !ok {
+				return nil
+			}
+			srcBox = archiveBox
+			srcUID = foundUID
+		} else {
+			if _, err := c.Select(srcBox, nil).Wait(); err != nil {
+				return err
+			}
 		}
 		var uidSet imap.UIDSet
-		uidSet.AddNum(uid)
-		return p.moveUIDLocked(c, uidSet, "INBOX")
+		uidSet.AddNum(srcUID)
+		if acct.Provider == ProviderGmail {
+			// Gmail 从 [Gmail]/All Mail 还原至 INBOX 须 COPY（不能 MOVE/EXPUNGE，否则会移出全部邮件）
+			cd, cerr := c.Copy(uidSet, "INBOX").Wait()
+			if cerr != nil {
+				return cerr
+			}
+			if dstUID, ok := mapCopyDataUIDs(cd)[srcUID]; ok && dstUID > 0 {
+				newRemoteID = "INBOX\x00" + strconv.FormatUint(uint64(dstUID), 10)
+			}
+			return nil
+		}
+		dstMap, merr := p.moveUIDWithDestLocked(c, uidSet, "INBOX")
+		if merr != nil {
+			return merr
+		}
+		if dstUID, ok := dstMap[srcUID]; ok && dstUID > 0 {
+			newRemoteID = "INBOX\x00" + strconv.FormatUint(uint64(dstUID), 10)
+		}
+		return nil
 	})
 	if err == nil {
 		p.invalidateFolderCache()
 	}
-	return err
+	return newRemoteID, err
 }
 
 func (p *IMAPProvider) Trash(ctx context.Context, remoteID string) error {
+	_, err := p.TrashWithResult(ctx, remoteID)
+	return err
+}
+
+func (p *IMAPProvider) TrashWithResult(ctx context.Context, remoteID string) (string, error) {
 	box, uid, err := splitRemoteID(remoteID)
 	if err != nil {
-		return err
+		return "", err
 	}
+	var newRemoteID string
 	err = p.withPriorityClient(ctx, func(c *imapclient.Client) error {
 		trashBox, folders, err := p.resolveRoleBoxLocked(c, RoleTrash)
 		if err != nil {
@@ -3167,7 +3343,14 @@ func (p *IMAPProvider) Trash(ctx context.Context, remoteID string) error {
 		// 找到真实云端废纸篓名称时，优先 UID MOVE（不支持或失败则自动回退 UID COPY + STORE(\Deleted) + UID EXPUNGE）。
 		if trashBox != "" {
 			log.Printf("[mail] IMAP Trash 移动开始: src=%q uid=%d trashBox=%q", box, uid, trashBox)
-			return p.moveUIDLocked(c, uidSet, trashBox)
+			dstMap, merr := p.moveUIDWithDestLocked(c, uidSet, trashBox)
+			if merr != nil {
+				return merr
+			}
+			if dstUID, ok := dstMap[uid]; ok && dstUID > 0 {
+				newRemoteID = trashBox + "\x00" + strconv.FormatUint(uint64(dstUID), 10)
+			}
+			return nil
 		}
 		log.Printf("[mail] IMAP Trash 未匹配废纸篓目录，拒绝静默永久删除: src=%q uid=%d", box, uid)
 		return ErrNoTrashFolder
@@ -3175,7 +3358,7 @@ func (p *IMAPProvider) Trash(ctx context.Context, remoteID string) error {
 	if err == nil {
 		p.invalidateFolderCache()
 	}
-	return err
+	return newRemoteID, err
 }
 
 // PermanentDelete 直接在云端对邮件标记 \Deleted 并执行 EXPUNGE，立即永久删除以释放邮箱服务器配额。
@@ -3522,25 +3705,49 @@ func (p *IMAPProvider) Untrash(ctx context.Context, remoteID string) error {
 
 // UntrashTo 将废纸篓中的邮件移回指定目标文件夹（destBox 为空时默认移回 INBOX）。
 func (p *IMAPProvider) UntrashTo(ctx context.Context, remoteID, destBox string) error {
+	_, err := p.UntrashToWithHint(ctx, remoteID, "", destBox)
+	return err
+}
+
+// UntrashToWithHint 将废纸篓中的邮件移回指定目标文件夹；当服务器未返回 COPYUID 导致调用方持有旧 RemoteID 时，
+// 自动到云端废纸篓按 Message-ID 定位真实 UID 并移回 targetBox，彻底避免撤回删除静默失效。
+func (p *IMAPProvider) UntrashToWithHint(ctx context.Context, remoteID, messageID, destBox string) (string, error) {
 	box, uid, err := splitRemoteID(remoteID)
 	if err != nil {
-		return err
+		return "", err
 	}
 	targetBox := strings.TrimSpace(destBox)
 	if targetBox == "" {
 		targetBox = "INBOX"
 	}
+	var newRemoteID string
 	err = p.withPriorityClient(ctx, func(c *imapclient.Client) error {
 		trashBox, folders, _ := p.resolveRoleBoxLocked(c, RoleTrash)
 		inTrash := (trashBox != "" && strings.EqualFold(box, trashBox)) || roleForIMAPMailbox(box, folders) == RoleTrash
-		if _, err := c.Select(box, nil).Wait(); err != nil {
+		srcBox := box
+		srcUID := uid
+		if !inTrash && trashBox != "" && NormalizeMessageIDToken(messageID) != "" {
+			if foundUID, ok := p.findUIDByMessageIDLocked(c, trashBox, messageID); ok {
+				srcBox = trashBox
+				srcUID = foundUID
+				inTrash = true
+			}
+		}
+		if _, err := c.Select(srcBox, nil).Wait(); err != nil {
 			return err
 		}
 		var uidSet imap.UIDSet
-		uidSet.AddNum(uid)
-		if inTrash && !strings.EqualFold(box, targetBox) {
-			log.Printf("[mail] IMAP Untrash 还原开始: src=%q uid=%d dest=%q", box, uid, targetBox)
-			return p.moveUIDLocked(c, uidSet, targetBox)
+		uidSet.AddNum(srcUID)
+		if inTrash && !strings.EqualFold(srcBox, targetBox) {
+			log.Printf("[mail] IMAP Untrash 还原开始: src=%q uid=%d dest=%q", srcBox, srcUID, targetBox)
+			dstMap, merr := p.moveUIDWithDestLocked(c, uidSet, targetBox)
+			if merr != nil {
+				return merr
+			}
+			if dstUID, ok := dstMap[srcUID]; ok && dstUID > 0 {
+				newRemoteID = targetBox + "\x00" + strconv.FormatUint(uint64(dstUID), 10)
+			}
+			return nil
 		}
 		return c.Store(uidSet, &imap.StoreFlags{
 			Op:     imap.StoreFlagsDel,
@@ -3551,7 +3758,7 @@ func (p *IMAPProvider) UntrashTo(ctx context.Context, remoteID, destBox string) 
 	if err == nil {
 		p.invalidateFolderCache()
 	}
-	return err
+	return newRemoteID, err
 }
 
 const (
@@ -3898,7 +4105,7 @@ func (p *IMAPProvider) findMatchingUIDsLocked(c *imapclient.Client, total uint32
 		headerKey = "Subject"
 	}
 
-	// 1. ASCII 条件（绝大多数邮箱地址与英文关键词）直接用服务端 UID SEARCH，毫秒级完成
+	// 1. ASCII 条件（绝大多数邮箱地址与英文关键词）先走服务端 UID SEARCH，再强制做轻量 ENVELOPE 核验防子串误杀或服务端异常吐全箱
 	if isASCIIString(val) {
 		crit := &imap.SearchCriteria{
 			Header: []imap.SearchCriteriaHeaderField{{Key: headerKey, Value: val}},
@@ -3908,20 +4115,16 @@ func (p *IMAPProvider) findMatchingUIDsLocked(c *imapclient.Client, total uint32
 			if len(uids) == 0 {
 				return nil, nil
 			}
-			// 对发件人匹配做一次极轻量的 ENVELOPE 核验，避免子串误杀（例如 a@x.com 误匹配 ba@x.com）
-			if rule.MatchType == RuleMatchSender {
-				return verifyUIDsByEnvelopeLocked(c, uids, rule), nil
-			}
-			return uids, nil
+			return verifyUIDsByEnvelopeLocked(c, uids, rule)
 		}
 	} else {
-		// 2. 非 ASCII（如中文主题关键词）：先尝试标准 UID SEARCH；部分邮局支持 UTF-8 直接命中
+		// 2. 非 ASCII（如中文主题关键词）：先尝试标准 UID SEARCH；部分邮局支持 UTF-8 直接命中，随后同样严格做 ENVELOPE 核验
 		crit := &imap.SearchCriteria{
 			Header: []imap.SearchCriteriaHeaderField{{Key: headerKey, Value: val}},
 		}
 		if sr, err := c.UIDSearch(crit, nil).Wait(); err == nil {
 			if uids := sr.AllUIDs(); len(uids) > 0 {
-				return verifyUIDsByEnvelopeLocked(c, uids, rule), nil
+				return verifyUIDsByEnvelopeLocked(c, uids, rule)
 			}
 		}
 	}
@@ -3962,9 +4165,9 @@ func (p *IMAPProvider) findMatchingUIDsLocked(c *imapclient.Client, total uint32
 	return matched, nil
 }
 
-func verifyUIDsByEnvelopeLocked(c *imapclient.Client, uids []imap.UID, rule AutoMoveRule) []imap.UID {
+func verifyUIDsByEnvelopeLocked(c *imapclient.Client, uids []imap.UID, rule AutoMoveRule) ([]imap.UID, error) {
 	if len(uids) == 0 {
-		return nil
+		return nil, nil
 	}
 	var verified []imap.UID
 	for start := 0; start < len(uids); start += imapEnvelopeScanChunkSize {
@@ -3981,8 +4184,8 @@ func verifyUIDsByEnvelopeLocked(c *imapclient.Client, uids []imap.UID, rule Auto
 			Envelope: true,
 		}).Collect()
 		if err != nil {
-			// 校验拉取失败时保守退回原 SEARCH 结果，避免丢漏
-			return uids
+			// 核验失败时严禁把未经核验的全量 SEARCH 结果交出去批量移动，避免非标准邮局吐全箱导致误移整个收件箱
+			return nil, fmt.Errorf("核验规则匹配信封失败，已中止批量移动以防误移: %w", err)
 		}
 		for _, item := range items {
 			if item.UID != 0 && item.Envelope != nil && envelopeMatchesRule(item.Envelope, rule) {
@@ -3990,7 +4193,7 @@ func verifyUIDsByEnvelopeLocked(c *imapclient.Client, uids []imap.UID, rule Auto
 			}
 		}
 	}
-	return verified
+	return verified, nil
 }
 
 func envelopeMatchesRule(env *imap.Envelope, rule AutoMoveRule) bool {
@@ -4095,7 +4298,7 @@ func (p *IMAPProvider) withSMTPAttempt(ctx context.Context, acct AccountConfig, 
 		if useOAuth && allowOAuthRetry && ctx.Err() == nil && p.hasRefreshToken() {
 			stopCancel()
 			closeConn()
-			if _, rerr := p.ensureOAuthToken(ctx, true); rerr != nil {
+			if _, rerr := p.ensureOAuthTokenWithFailed(ctx, true, oauthToken); rerr != nil {
 				if errors.Is(rerr, ErrOAuthReauthRequired) {
 					return rerr
 				}
@@ -4326,7 +4529,11 @@ func (p *IMAPProvider) DownloadAttachment(ctx context.Context, remoteID, attachm
 		bsItems, bsErr := collectFetchSafe(ctx, c.Fetch(uidSet, &imap.FetchOptions{
 			BodyStructure: &imap.FetchItemBodyStructure{Extended: true},
 		}))
-		if bsErr == nil && len(bsItems) > 0 && bsItems[0].BodyStructure != nil {
+		if bsErr != nil {
+			// BODYSTRUCTURE FETCH 异常后不得在同一脏连接上继续发整封邮件 FETCH，直接报错让外层重置连接池
+			return bsErr
+		}
+		if len(bsItems) > 0 && bsItems[0].BodyStructure != nil {
 			if partPath, sp, ok := resolveAttachmentPartFromBodyStructure(bsItems[0].BodyStructure, attachmentID); ok && len(partPath) > 0 {
 				// 编码体积明显超过 25 MiB 原始上限（留 1 MiB 容差）时直接零流量拦截
 				if est := estimateDecodedPartSize(int64(sp.Size), sp.Encoding); est > maxAttachmentDownloadBytes+(1<<20) {
@@ -4697,10 +4904,13 @@ func extractMIMEAttachment(raw []byte, targetID string) ([]byte, bool, error) {
 	if entity == nil {
 		return nil, false, nil
 	}
-	return findAttachmentPart(entity, targetID, 0, nil)
+	return findAttachmentPart(entity, targetID, 0, false, nil, 0)
 }
 
-func findAttachmentPart(e *message.Entity, targetID string, partIdx int, partPath []int) ([]byte, bool, error) {
+func findAttachmentPart(e *message.Entity, targetID string, partIdx int, partOverflow bool, partPath []int, depth int) ([]byte, bool, error) {
+	if depth > maxMIMEDepth {
+		return nil, false, nil
+	}
 	if mr := e.MultipartReader(); mr != nil {
 		idx := 0
 		for {
@@ -4714,7 +4924,12 @@ func findAttachmentPart(e *message.Entity, targetID string, partIdx int, partPat
 			if p != nil {
 				idx++
 				childPath := append(slices.Clone(partPath), idx)
-				data, ok, ferr := findAttachmentPart(p, targetID, partIdx*100+idx, childPath)
+				nextOverflow := partOverflow || len(childPath) > 8 || partIdx > (1<<50)/100
+				nextIdx := 0
+				if !nextOverflow {
+					nextIdx = partIdx*100 + idx
+				}
+				data, ok, ferr := findAttachmentPart(p, targetID, nextIdx, nextOverflow, childPath, depth+1)
 				if ferr != nil || ok {
 					return data, ok, ferr
 				}
@@ -4727,7 +4942,8 @@ func findAttachmentPart(e *message.Entity, targetID string, partIdx int, partPat
 		secPath = []int{1}
 	}
 	secStr := formatIMAPPartPath(secPath)
-	if fmt.Sprintf("part-%d", partIdx) == targetID || "sec-"+secStr == targetID || secStr == targetID {
+	matchLegacy := !partOverflow && fmt.Sprintf("part-%d", partIdx) == targetID
+	if matchLegacy || "sec-"+secStr == targetID || secStr == targetID {
 		data, err := io.ReadAll(io.LimitReader(e.Body, maxAttachmentDownloadBytes+1))
 		if err != nil {
 			return nil, false, fmt.Errorf("读取附件数据失败: %w", err)

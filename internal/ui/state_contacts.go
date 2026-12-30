@@ -313,7 +313,11 @@ func (m *MailModel) buildKnownContacts() []ContactEntry {
 }
 
 func (m *MailModel) contactsUseEngine() bool {
-	return m.engine != nil && !m.demoLocked && !m.isDemoMode.Peek()
+	if m == nil || m.engine == nil || m.demoLocked {
+		return false
+	}
+	// 通过原子不可变快照读取演示模式标记，确保后台 reloadFromEngine 调用时不与主线程 Signal.Set 发生竞争
+	return !m.BackgroundSnapshot().IsDemoMode
 }
 
 func (m *MailModel) loadContactsSnapshotFromEngine() ([]mail.Contact, map[string]bool) {

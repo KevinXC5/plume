@@ -5,6 +5,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"runtime"
 	"strconv"
@@ -60,7 +61,7 @@ func newInlineImageHandlerWithCounter(engine *mail.Engine, servedBytes *atomic.I
 			hash = hash[:idx]
 		}
 		filePath, contentType, ok := engine.ResolveInlineImage(hash)
-		if !ok {
+		if !ok || !mail.IsSafeInlineImageContentType(contentType) {
 			http.NotFound(w, r)
 			return
 		}
@@ -79,11 +80,42 @@ func newInlineImageHandlerWithCounter(engine *mail.Engine, servedBytes *atomic.I
 			servedBytes.Add(fi.Size())
 		}
 		w.Header().Set("Content-Type", contentType)
-		// 图片已持久化于本地 256 桶 SSD，禁止 WebKit 重复写入磁盘/内存强缓存以防 WebContent 进程内存滚雪球。
+		// 强制沙箱 CSP，杜绝任何情况下的脚本执行；同时禁用缓存以防 WebContent 进程内存滚雪球。
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		http.ServeContent(w, r, hash, fi.ModTime(), f)
 	})
+}
+
+// isAllowedMailWebViewDocumentURL 严格校验邮件阅读器/写信编辑器允许停留的主框架文档地址，
+// 仅放行 LoadHTML 根文档（精确根路径）与空白文档，禁止导航至 /inline-img/ 子路径或外部/自定义协议。
+func isAllowedMailWebViewDocumentURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	if lower == "about:blank" || lower == "about:srcdoc" {
+		return true
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Host)
+	pathOK := u.Path == "" || u.Path == "/"
+	if !pathOK {
+		return false
+	}
+	if scheme == mailWebViewScheme && host == "localhost" {
+		return true
+	}
+	if (scheme == "http" || scheme == "https") && host == mailWebViewScheme+".localhost" {
+		return true
+	}
+	return false
 }
 
 // managedAutoHeightWebView 管理原生 WebView 的按需创建、自动高度适配、大图累计轮换回收与空闲/隐藏自动销毁。
@@ -272,18 +304,19 @@ func (mw *managedAutoHeightWebView) createWebViewOnMain() (*mygo.WebView, error)
 	}
 	pg := wv.Page()
 	pg.SetWindowOpenHandler(func(req mygo.WindowOpenRequest) *mygo.WindowOptions {
-		if isExternalHTTP(req.URL) {
+		if req.UserInitiated && isExternalHTTP(req.URL) {
 			target := req.URL
 			go func() { _ = mygo.Shell.OpenExternal(target) }()
 		}
 		return nil
 	})
 	pg.OnWillNavigate(func(e *mygo.NavigateEvent) {
-		lowerURL := strings.ToLower(strings.TrimSpace(e.URL))
-		if isExternalHTTP(e.URL) &&
-			!strings.HasPrefix(lowerURL, "https://plume.local/") &&
-			!strings.HasPrefix(lowerURL, "http://"+mailWebViewScheme+".localhost/") {
-			e.PreventDefault()
+		if isAllowedMailWebViewDocumentURL(e.URL) {
+			return
+		}
+		// 默认拒绝一切非预期主框架导航（包括 /inline-img/、file://、data: 与系统自定义协议），仅允许安全外部链接交由系统浏览器打开
+		e.PreventDefault()
+		if isExternalHTTP(e.URL) {
 			target := e.URL
 			go func() { _ = mygo.Shell.OpenExternal(target) }()
 		}

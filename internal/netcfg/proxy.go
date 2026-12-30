@@ -3,6 +3,7 @@ package netcfg
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -163,6 +164,10 @@ func StripAddressCredentials(raw string) string {
 			u.User = nil
 			return u.String()
 		}
+	}
+	// 无协议头但内嵌 user:pass@host 的畸形地址同样必须剥离凭据，防止明文密码落盘
+	if at := strings.LastIndexByte(s, '@'); at >= 0 {
+		return strings.TrimSpace(s[at+1:])
 	}
 	return s
 }
@@ -372,9 +377,57 @@ func IsLoopbackURL(rawURL string) bool {
 	return IsLoopbackHost(u.Hostname())
 }
 
+// matchesNoProxyEnv 检查目标主机是否命中 NO_PROXY / no_proxy 环境变量绕过规则。
+func matchesNoProxyEnv(targetHost string, targetPort int) bool {
+	noProxy := strings.TrimSpace(os.Getenv("NO_PROXY"))
+	if noProxy == "" {
+		noProxy = strings.TrimSpace(os.Getenv("no_proxy"))
+	}
+	if noProxy == "" {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(targetHost))
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	ip := net.ParseIP(host)
+	portStr := strconv.Itoa(targetPort)
+	for _, entry := range strings.Split(noProxy, ",") {
+		rule := strings.ToLower(strings.TrimSpace(entry))
+		if rule == "" {
+			continue
+		}
+		if rule == "*" {
+			return true
+		}
+		if ip != nil {
+			if _, cidr, err := net.ParseCIDR(rule); err == nil && cidr.Contains(ip) {
+				return true
+			}
+		}
+		ruleHost := rule
+		rulePort := ""
+		if h, p, err := net.SplitHostPort(rule); err == nil {
+			ruleHost = h
+			rulePort = p
+		}
+		if rulePort != "" && rulePort != portStr {
+			continue
+		}
+		if strings.HasPrefix(ruleHost, "[") && strings.HasSuffix(ruleHost, "]") {
+			ruleHost = ruleHost[1 : len(ruleHost)-1]
+		}
+		trimmedRule := strings.TrimPrefix(ruleHost, ".")
+		if host == trimmedRule || strings.HasSuffix(host, "."+trimmedRule) {
+			return true
+		}
+	}
+	return false
+}
+
 // ResolveSystemProxyURL 从系统代理配置（mygo/netproxy）与环境变量解析代理地址。
 func ResolveSystemProxyURL(targetHost string, targetPort int) *url.URL {
-	if IsLoopbackHost(targetHost) {
+	if IsLoopbackHost(targetHost) || matchesNoProxyEnv(targetHost, targetPort) {
 		return nil
 	}
 	probeURL := &url.URL{
@@ -384,6 +437,11 @@ func ResolveSystemProxyURL(targetHost string, targetPort int) *url.URL {
 	if tr := netproxy.Transport(); tr != nil && tr.Proxy != nil {
 		if u, err := tr.Proxy(&http.Request{URL: probeURL}); err == nil && u != nil && u.Host != "" {
 			return u
+		}
+		// 若系统代理对通用公网地址有配置但对当前目标返回 nil，说明当前目标命中了系统绕过列表，直接直连
+		genericProbe := &url.URL{Scheme: "https", Host: "plume-proxy-probe.invalid:443"}
+		if gu, gerr := tr.Proxy(&http.Request{URL: genericProbe}); gerr == nil && gu != nil && gu.Host != "" {
+			return nil
 		}
 	}
 	for _, envKey := range []string{"ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
@@ -524,13 +582,14 @@ func bindProxyHandshakeCtx(ctx context.Context, conn net.Conn) func() bool {
 	})
 }
 
-// DialHTTPConnect 通过 HTTP/HTTPS 代理执行 CONNECT 隧道握手（支持 Basic 认证）。
+// DialHTTPConnect 通过 HTTP/HTTPS 代理执行 CONNECT 隧道握手（支持 TLS 加密代理与 Basic 认证）。
 func DialHTTPConnect(ctx context.Context, proxyURL *url.URL, targetAddr string) (net.Conn, error) {
 	d := &net.Dialer{Timeout: 6 * time.Second, KeepAlive: 30 * time.Second}
-	conn, err := d.DialContext(ctx, "tcp", proxyURL.Host)
+	rawConn, err := d.DialContext(ctx, "tcp", proxyURL.Host)
 	if err != nil {
 		return nil, err
 	}
+	conn := rawConn
 	stopWatch := bindProxyHandshakeCtx(ctx, conn)
 	finishErr := func(e error) error {
 		stopWatch()
@@ -539,6 +598,18 @@ func DialHTTPConnect(ctx context.Context, proxyURL *url.URL, targetAddr string) 
 			return ctxErr
 		}
 		return e
+	}
+
+	if strings.EqualFold(proxyURL.Scheme, SchemeHTTPS) {
+		proxyHost := proxyURL.Hostname()
+		tlsConn := tls.Client(conn, &tls.Config{
+			ServerName: proxyHost,
+			MinVersion: tls.VersionTLS12,
+		})
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			return nil, finishErr(fmt.Errorf("与 HTTPS 代理建立 TLS 连接失败: %w", err))
+		}
+		conn = tlsConn
 	}
 
 	var b strings.Builder

@@ -176,7 +176,9 @@ type Store struct {
 	cacheDir        string
 	logsDir         string
 	memSecrets      map[string][]byte
+	secretRev       map[string]uint64
 	keychainChecked map[string]bool
+	keychainFlight  map[string]chan struct{}
 }
 
 // DefaultDir 返回默认配置与凭据目录（优先 PLUME_DATA_DIR，其次平台标准配置目录）。
@@ -283,6 +285,30 @@ func (s *Store) ClearAttachmentsExcept(keep map[string]bool) error {
 	if len(keep) == 0 {
 		return os.RemoveAll(s.AttachmentsDir())
 	}
+	normKeep := make(map[string]bool, len(keep)*2)
+	addNorm := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if runtime.GOOS == "windows" {
+			clean = strings.ToLower(clean)
+		}
+		normKeep[clean] = true
+		if resolved, err := filepath.EvalSymlinks(p); err == nil && resolved != "" {
+			rc := filepath.Clean(resolved)
+			if runtime.GOOS == "windows" {
+				rc = strings.ToLower(rc)
+			}
+			normKeep[rc] = true
+		}
+	}
+	for p, ok := range keep {
+		if ok {
+			addNorm(p)
+		}
+	}
 	return filepath.WalkDir(s.AttachmentsDir(), func(path string, d os.DirEntry, err error) error {
 		if os.IsNotExist(err) {
 			return nil
@@ -290,8 +316,24 @@ func (s *Store) ClearAttachmentsExcept(keep map[string]bool) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() || keep[path] {
+		if d.IsDir() {
 			return nil
+		}
+		key := filepath.Clean(path)
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(key)
+		}
+		if normKeep[key] {
+			return nil
+		}
+		if resolved, rerr := filepath.EvalSymlinks(path); rerr == nil && resolved != "" {
+			rk := filepath.Clean(resolved)
+			if runtime.GOOS == "windows" {
+				rk = strings.ToLower(rk)
+			}
+			if normKeep[rk] {
+				return nil
+			}
 		}
 		return os.Remove(path)
 	})
@@ -570,6 +612,14 @@ func (s *Store) SetSecret(key string, val []byte) error {
 		return err
 	}
 	s.memSecrets[key] = cp
+	if s.secretRev == nil {
+		s.secretRev = map[string]uint64{}
+	}
+	s.secretRev[key]++
+	if s.keychainChecked == nil {
+		s.keychainChecked = map[string]bool{}
+	}
+	s.keychainChecked[key] = true
 	return nil
 }
 
@@ -579,75 +629,113 @@ func (s *Store) SetSecret(key string, val []byte) error {
 // 3. 旧版明文回退文件 secrets.json（命中后自动迁移至 vault.enc）；
 // 4. 系统钥匙串一次性兼容迁移（成功后立刻写入 vault.enc，之后不再访问钥匙串）。
 func (s *Store) GetSecret(key string) ([]byte, error) {
-	s.mu.Lock()
-	if s.memSecrets == nil {
-		s.memSecrets = map[string][]byte{}
-	}
-	if v, ok := s.memSecrets[key]; ok {
-		out := append([]byte(nil), v...)
-		s.mu.Unlock()
-		return out, nil
-	}
-
-	if m, err := s.loadVaultMapLocked(); err == nil {
-		for k, v := range m {
-			if _, exists := s.memSecrets[k]; !exists {
-				s.memSecrets[k] = append([]byte(nil), v...)
-			}
-		}
-		if v, ok := m[key]; ok {
-			s.mu.Unlock()
-			return append([]byte(nil), v...), nil
-		}
-	}
-
-	// 兼容旧版明文 secrets.json，命中后迁移写入加密保险箱（若保险箱损坏绝不覆写原文件）
-	fallback := s.loadFallbackMapLocked()
-	if raw, ok := fallback[key]; ok {
-		cp := []byte(raw)
-		if m, err := s.loadVaultMapLocked(); err == nil {
-			m[key] = cp
-			if err := s.saveVaultMapLocked(m); err == nil {
-				delete(fallback, key)
-				if len(fallback) == 0 {
-					_ = os.Remove(filepath.Join(s.rootDir, "secrets.json"))
-				} else {
-					_ = s.saveJSONLocked("secrets.json", fallback)
-				}
-			}
-		}
-		s.memSecrets[key] = cp
-		s.mu.Unlock()
-		return append([]byte(nil), cp...), nil
-	}
-
-	if s.keychainChecked == nil {
-		s.keychainChecked = map[string]bool{}
-	}
-	if s.keychainChecked[key] {
-		s.mu.Unlock()
-		return nil, os.ErrNotExist
-	}
-	s.keychainChecked[key] = true
-	s.mu.Unlock()
-
-	// 仅在本地均无该条目时尝试从系统钥匙串读取一次，用于平滑迁移历史账号
-	if v, err := mygo.Secrets.Service(secretServiceName).Get(key); err == nil && len(v) > 0 {
-		cp := append([]byte(nil), v...)
+	for {
 		s.mu.Lock()
 		if s.memSecrets == nil {
 			s.memSecrets = map[string][]byte{}
 		}
-		if m, loadErr := s.loadVaultMapLocked(); loadErr == nil {
-			m[key] = cp
-			_ = s.saveVaultMapLocked(m)
+		if v, ok := s.memSecrets[key]; ok {
+			out := append([]byte(nil), v...)
+			s.mu.Unlock()
+			return out, nil
 		}
-		s.memSecrets[key] = cp
-		s.mu.Unlock()
-		return append([]byte(nil), cp...), nil
-	}
 
-	return nil, os.ErrNotExist
+		if m, err := s.loadVaultMapLocked(); err == nil {
+			for k, v := range m {
+				if _, exists := s.memSecrets[k]; !exists {
+					s.memSecrets[k] = append([]byte(nil), v...)
+				}
+			}
+			if v, ok := m[key]; ok {
+				s.mu.Unlock()
+				return append([]byte(nil), v...), nil
+			}
+		}
+
+		// 兼容旧版明文 secrets.json，命中后迁移写入加密保险箱（若保险箱损坏绝不覆写原文件）
+		fallback := s.loadFallbackMapLocked()
+		if raw, ok := fallback[key]; ok {
+			cp := []byte(raw)
+			if m, err := s.loadVaultMapLocked(); err == nil {
+				m[key] = cp
+				if err := s.saveVaultMapLocked(m); err == nil {
+					delete(fallback, key)
+					if len(fallback) == 0 {
+						_ = os.Remove(filepath.Join(s.rootDir, "secrets.json"))
+					} else {
+						_ = s.saveJSONLocked("secrets.json", fallback)
+					}
+				}
+			}
+			s.memSecrets[key] = cp
+			s.mu.Unlock()
+			return append([]byte(nil), cp...), nil
+		}
+
+		// 若另一协程正在执行同一 key 的系统钥匙串首次迁移，等待其完成后重新查本地缓存，避免误报 ErrNotExist
+		if s.keychainFlight != nil {
+			if waitCh, inflight := s.keychainFlight[key]; inflight {
+				s.mu.Unlock()
+				<-waitCh
+				continue
+			}
+		}
+		if s.keychainChecked == nil {
+			s.keychainChecked = map[string]bool{}
+		}
+		if s.keychainChecked[key] {
+			s.mu.Unlock()
+			return nil, os.ErrNotExist
+		}
+		if s.keychainFlight == nil {
+			s.keychainFlight = map[string]chan struct{}{}
+		}
+		flightCh := make(chan struct{})
+		s.keychainFlight[key] = flightCh
+		startRev := uint64(0)
+		if s.secretRev != nil {
+			startRev = s.secretRev[key]
+		}
+		s.mu.Unlock()
+
+		// 仅在本地均无该条目时尝试从系统钥匙串读取一次，用于平滑迁移历史账号
+		v, kerr := mygo.Secrets.Service(secretServiceName).Get(key)
+
+		s.mu.Lock()
+		delete(s.keychainFlight, key)
+		s.keychainChecked[key] = true
+		close(flightCh)
+
+		curRev := uint64(0)
+		if s.secretRev != nil {
+			curRev = s.secretRev[key]
+		}
+		// 迁移期间若发生过并发 SetSecret / DeleteSecret，严禁用钥匙串旧值覆写，改为按最新状态返回
+		if curRev != startRev {
+			if cur, ok := s.memSecrets[key]; ok {
+				out := append([]byte(nil), cur...)
+				s.mu.Unlock()
+				return out, nil
+			}
+			s.mu.Unlock()
+			return nil, os.ErrNotExist
+		}
+		if kerr == nil && len(v) > 0 {
+			cp := append([]byte(nil), v...)
+			if s.memSecrets == nil {
+				s.memSecrets = map[string][]byte{}
+			}
+			if m, loadErr := s.loadVaultMapLocked(); loadErr == nil {
+				m[key] = cp
+				_ = s.saveVaultMapLocked(m)
+			}
+			s.memSecrets[key] = cp
+			s.mu.Unlock()
+			return append([]byte(nil), cp...), nil
+		}
+		s.mu.Unlock()
+		return nil, os.ErrNotExist
+	}
 }
 
 // DeleteSecret 从内存缓存、加密保险箱 vault.enc 与旧 secrets.json 中删除指定凭据（不主动触发钥匙串弹窗）。
@@ -658,6 +746,10 @@ func (s *Store) DeleteSecret(key string) error {
 	if s.memSecrets != nil {
 		delete(s.memSecrets, key)
 	}
+	if s.secretRev == nil {
+		s.secretRev = map[string]uint64{}
+	}
+	s.secretRev[key]++
 	if s.keychainChecked == nil {
 		s.keychainChecked = map[string]bool{}
 	}

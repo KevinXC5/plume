@@ -33,12 +33,28 @@ const (
 	inlineImageRefPrefix       = InlineImageRefPrefix
 	inlineImageMinExtractBytes = 128
 	htmlCompressMinBytes       = 512
+	maxDecompressBodyBytes     = 64 << 20
 
 	bodyCompressNone = 0
 	bodyCompressZlib = 1
 )
 
 var dataURIImagePattern = regexp.MustCompile(`(?i)data:(image/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\r\n\t ]+)`)
+
+// IsSafeInlineImageContentType 仅允许非脚本化的静态/动图位图 MIME 类型，严禁 image/svg+xml 或 text/html 等活跃文档。
+func IsSafeInlineImageContentType(ct string) bool {
+	ct = strings.ToLower(strings.TrimSpace(ct))
+	if idx := strings.IndexByte(ct, ';'); idx >= 0 {
+		ct = strings.TrimSpace(ct[:idx])
+	}
+	switch ct {
+	case "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp",
+		"image/bmp", "image/avif", "image/x-icon", "image/vnd.microsoft.icon", "image/tiff":
+		return true
+	default:
+		return false
+	}
+}
 
 type inlineImageBlob struct {
 	hash        string
@@ -53,6 +69,7 @@ type preparedHTMLBody struct {
 	payload          []byte
 	compressType     int
 	images           []inlineImageBlob
+	refHashes        []string
 	hasNewText       bool
 	hasText          bool
 	textRawBytes     int
@@ -666,6 +683,9 @@ func extractInlineImages(rawHTML string) (string, []inlineImageBlob) {
 			return match
 		}
 		ct := strings.ToLower(strings.TrimSpace(sub[1]))
+		if !IsSafeInlineImageContentType(ct) {
+			return match
+		}
 		b64Clean := strings.Map(func(r rune) rune {
 			if r == '\r' || r == '\n' || r == '\t' || r == ' ' {
 				return -1
@@ -737,9 +757,12 @@ func decompressHTMLPayload(payload []byte, compressType int) (string, error) {
 		return "", err
 	}
 	defer zr.Close()
-	out, err := io.ReadAll(zr)
+	out, err := io.ReadAll(io.LimitReader(zr, maxDecompressBodyBytes+1))
 	if err != nil {
 		return "", err
+	}
+	if len(out) > maxDecompressBodyBytes {
+		return "", fmt.Errorf("解压正文体积超过安全上限 (%d MiB)", maxDecompressBodyBytes>>20)
 	}
 	return string(out), nil
 }
@@ -811,6 +834,8 @@ func (m *MailDB) prepareHTMLBodies(msgs []Message) ([]preparedHTMLBody, []string
 				}
 			}
 			payload, cType := compressHTMLPayload(stripped)
+			// 同时收集正文里已存在的 plume-img://<hash> 占位符，避免回写消息时清空其 message_images 引用被误删
+			refHashes := extractInlineImageHashes(stripped)
 			prepared[i] = preparedHTMLBody{
 				hasNewHTML:   true,
 				hasHTML:      true,
@@ -818,6 +843,7 @@ func (m *MailDB) prepareHTMLBodies(msgs []Message) ([]preparedHTMLBody, []string
 				payload:      payload,
 				compressType: cType,
 				images:       blobs,
+				refHashes:    refHashes,
 			}
 		} else if msg.BodyHTMLRef != "" {
 			prepared[i].hasHTML = true
@@ -1243,7 +1269,14 @@ func (m *MailDB) ApplySyncBatch(accountID string, folders []Folder, updateFolder
 		m.pruneOrphanPartsLocked(pinned)
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+			release()
+			m.pruneOrphanPartsLocked(pinned)
+		}
+	}()
 
 	now := time.Now().UnixNano()
 	var orphanCandidates []string
@@ -1269,6 +1302,8 @@ func (m *MailDB) ApplySyncBatch(accountID string, folders []Folder, updateFolder
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	committed = true
+	release()
 	m.pruneOrphanPartsLocked(orphanCandidates)
 	return nil
 }
@@ -1522,6 +1557,21 @@ func upsertMessagesTx(tx *sql.Tx, msgs []Message, prepared []preparedHTMLBody, n
 		} else {
 			// HTML 正文分离存储：有新 HTML 时写入压缩正文与去重图片索引；仅有 BodyHTMLRef 时保留已有完整正文；无 HTML 则清理该列。
 			if prep.hasNewHTML {
+				type imgMeta struct {
+					ct   string
+					size int
+				}
+				existingMeta := map[string]imgMeta{}
+				if rows, qErr := tx.Query(`SELECT content_hash, content_type, byte_size FROM message_images WHERE message_id = ?`, msg.ID); qErr == nil {
+					for rows.Next() {
+						var h, ct string
+						var sz int
+						if rows.Scan(&h, &ct, &sz) == nil {
+							existingMeta[h] = imgMeta{ct: ct, size: sz}
+						}
+					}
+					_ = rows.Close()
+				}
 				collectOldImageHashes(msg.ID)
 				if _, err := bodyHTMLUpsertStmt.Exec(msg.ID, prep.payload, prep.compressType, prep.rawBytes, now); err != nil {
 					return nil, err
@@ -1529,10 +1579,33 @@ func upsertMessagesTx(tx *sql.Tx, msgs []Message, prepared []preparedHTMLBody, n
 				if _, err := imgDeleteStmt.Exec(msg.ID); err != nil {
 					return nil, err
 				}
+				insertedHashes := make(map[string]struct{}, len(prep.images)+len(prep.refHashes))
 				for _, img := range prep.images {
 					if _, err := imgInsertStmt.Exec(msg.ID, img.hash, img.contentType, len(img.data)); err != nil {
 						return nil, err
 					}
+					insertedHashes[img.hash] = struct{}{}
+				}
+				// 保留 HTML 中已引用的 plume-img://<hash> 关联记录，防止引用计数归零误删磁盘图片
+				for _, h := range prep.refHashes {
+					if _, done := insertedHashes[h]; done {
+						continue
+					}
+					meta, ok := existingMeta[h]
+					if !ok {
+						var ct string
+						var sz int
+						if tx.QueryRow(`SELECT content_type, byte_size FROM message_images WHERE content_hash = ? LIMIT 1`, h).Scan(&ct, &sz) == nil {
+							meta = imgMeta{ct: ct, size: sz}
+						}
+					}
+					if meta.ct == "" {
+						meta.ct = "image/png"
+					}
+					if _, err := imgInsertStmt.Exec(msg.ID, h, meta.ct, meta.size); err != nil {
+						return nil, err
+					}
+					insertedHashes[h] = struct{}{}
 				}
 				msg.BodyHTMLBytes = prep.rawBytes
 				msg.BodyHTMLRef = formatSQLiteBodyRef(msg.ID, prep.rawBytes)
@@ -1573,6 +1646,12 @@ func upsertMessagesTx(tx *sql.Tx, msgs []Message, prepared []preparedHTMLBody, n
 				if rErr := bodyTextReadStmt.QueryRow(msg.ID).Scan(&extPayload, &extComp); rErr == nil && len(extPayload) > 0 {
 					if dec, dErr := decompressHTMLPayload(extPayload, extComp); dErr == nil {
 						ftsBodyText = dec
+					} else {
+						// 解压异常时保留已有 FTS 文本，避免静默把全文检索索引清空
+						var existingFTS string
+						if tx.QueryRow(`SELECT body_text FROM messages_fts WHERE rowid = (SELECT rowid FROM messages WHERE id = ?)`, msg.ID).Scan(&existingFTS) == nil {
+							ftsBodyText = existingFTS
+						}
 					}
 				}
 			}
@@ -1697,18 +1776,23 @@ func (m *MailDB) ResolveInlineImage(hash string) (filePath, contentType string, 
 	m.mu.RUnlock()
 
 	contentType = strings.TrimSpace(contentType)
-	if contentType == "" {
+	if !IsSafeInlineImageContentType(contentType) {
+		contentType = ""
 		if f, oErr := os.Open(partPath); oErr == nil {
 			var sniff [512]byte
 			n, _ := f.Read(sniff[:])
 			_ = f.Close()
 			if n > 0 {
-				contentType = http.DetectContentType(sniff[:n])
+				detected := http.DetectContentType(sniff[:n])
+				if IsSafeInlineImageContentType(detected) {
+					contentType = detected
+				}
 			}
 		}
 	}
-	if contentType == "" {
-		contentType = "application/octet-stream"
+	if !IsSafeInlineImageContentType(contentType) {
+		// 拒绝通过 /inline-img/ 下发 SVG、HTML 或未知活跃类型，防止旧缓存数据引发同源脚本执行
+		return "", "", false
 	}
 	return partPath, contentType, true
 }
@@ -2210,6 +2294,11 @@ func (m *MailDB) ClearAll() error {
 		return err
 	}
 	_, _ = m.db.Exec(`VACUUM;`)
+	// VACUUM 会对无 INTEGER PRIMARY KEY 的 messages 表重排 rowid，必须同步重建残余草稿的 messages_fts，
+	// 防止保留草稿的 rowid 与 FTS5 永久错位（导致搜索不到草稿或删除草稿后私密正文永久残留）。
+	if rErr := m.rebuildFTSLocked(); rErr != nil {
+		return rErr
+	}
 	_, _ = m.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
 	_, _ = m.db.Exec(`PRAGMA shrink_memory;`)
 	// 同一张内嵌图可能同时被草稿和普通邮件引用。
@@ -2648,6 +2737,7 @@ func splitTrigramAndShortTokens(raw string) (ftsQuery string, shortTokens []stri
 }
 
 func splitTrigramAndShortTokensByField(raw string, field SearchField) (ftsQuery string, shortTokens []string) {
+	raw = strings.ReplaceAll(raw, "\x00", "")
 	fields := strings.Fields(raw)
 	if len(fields) == 0 {
 		return "", nil
@@ -2682,13 +2772,146 @@ func escapeLike(s string) string {
 	return s
 }
 
-// MarkMessageUnsubscribed 持久化记录单封邮件已成功完成退订。
-func (m *MailDB) MarkMessageUnsubscribed(id string) error {
-	if m == nil || m.db == nil || strings.TrimSpace(id) == "" {
+// rebuildFTSLocked 清空并按当前 messages.rowid 重建全量 messages_fts 索引（须在持有 m.mu 写锁时调用）。
+func (m *MailDB) rebuildFTSLocked() error {
+	tx, err := m.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`DELETE FROM messages_fts;`); err != nil {
+		return err
+	}
+	rows, err := tx.Query(`
+		SELECT m.rowid, m.subject, m.from_name, m.from_email, m.snippet, m.body_text,
+		       b.body_text, b.text_compress_type
+		FROM messages m
+		LEFT JOIN message_bodies b ON b.message_id = m.id
+	`)
+	if err != nil {
+		return err
+	}
+	type ftsRow struct {
+		rowID    int64
+		subject  string
+		fromName string
+		fromAddr string
+		snippet  string
+		bodyText string
+	}
+	var pending []ftsRow
+	for rows.Next() {
+		var (
+			r          ftsRow
+			inlineBody string
+			extPayload []byte
+			extComp    sql.NullInt64
+		)
+		if err := rows.Scan(&r.rowID, &r.subject, &r.fromName, &r.fromAddr, &r.snippet, &inlineBody, &extPayload, &extComp); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if len(extPayload) > 0 {
+			if dec, dErr := decompressHTMLPayload(extPayload, int(extComp.Int64)); dErr == nil {
+				r.bodyText = dec
+			} else {
+				r.bodyText = inlineBody
+			}
+		} else {
+			r.bodyText = inlineBody
+		}
+		pending = append(pending, r)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if len(pending) > 0 {
+		stmt, err := tx.Prepare(`INSERT INTO messages_fts (rowid, subject, from_name, from_email, snippet, body_text) VALUES (?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for _, r := range pending {
+			if _, err := stmt.Exec(r.rowID, r.subject, r.fromName, r.fromAddr, r.snippet, r.bodyText); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+type messageIDRename struct {
+	OldID     string
+	NewID     string
+	RemoteID  string
+	FolderIDs []string
+}
+
+// RenameMessageIDs 在重命名文件夹时于单个事务内原子迁移消息主键、外置正文与内嵌图关联，避免外键级联丢失正文或产生重复记录。
+func (m *MailDB) RenameMessageIDs(renames []messageIDRename) error {
+	if m == nil || len(renames) == 0 {
 		return nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed || m.db == nil {
+		return sql.ErrConnDone
+	}
+	// 临时关闭外键约束以便直接更新被外键引用的主表 id，同时严格在同事务内同步更新子表，事务结束后立即恢复。
+	if _, err := m.db.Exec(`PRAGMA foreign_keys = OFF;`); err != nil {
+		return err
+	}
+	defer func() { _, _ = m.db.Exec(`PRAGMA foreign_keys = ON;`) }()
+
+	tx, err := m.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().UnixNano()
+	for _, r := range renames {
+		if r.OldID == "" || r.NewID == "" || r.OldID == r.NewID {
+			continue
+		}
+		// 若目标新 ID 已意外存在，先删掉可能残留的冲突行再迁移
+		if _, err := tx.Exec(`DELETE FROM message_images WHERE message_id = ?`, r.NewID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM message_bodies WHERE message_id = ?`, r.NewID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM messages WHERE id = ?`, r.NewID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(
+			`UPDATE messages SET id = ?, remote_id = ?, folder_ids_json = ?, updated_at = ? WHERE id = ?`,
+			r.NewID, r.RemoteID, marshalJSONString(r.FolderIDs, "[]"), now, r.OldID,
+		); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE message_bodies SET message_id = ?, updated_at = ? WHERE message_id = ?`, r.NewID, now, r.OldID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE message_images SET message_id = ? WHERE message_id = ?`, r.NewID, r.OldID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// MarkMessageUnsubscribed 持久化记录单封邮件已成功完成退订。
+func (m *MailDB) MarkMessageUnsubscribed(id string) error {
+	if m == nil || strings.TrimSpace(id) == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.db == nil {
+		return sql.ErrConnDone
+	}
 	_, err := m.db.Exec(`UPDATE messages SET unsubscribed = 1, updated_at = ? WHERE id = ?`, time.Now().UnixNano(), id)
 	return err
 }

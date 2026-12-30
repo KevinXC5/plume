@@ -244,6 +244,7 @@ func BuildAppView(m *MailModel) func() {
 				return
 			}
 			if !next.open {
+				m.onComposeClosed()
 				if m.onReleaseComposeEditor != nil {
 					m.onReleaseComposeEditor()
 				}

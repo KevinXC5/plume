@@ -15,7 +15,7 @@ import (
 
 var (
 	reComposeInlineURL = regexp.MustCompile(`(?i)^(?:plume-mail://localhost)?/inline-img/([0-9a-f]{64})(?:[?#].*)?$`)
-	reUnsafeCSSExpr    = regexp.MustCompile(`(?i)(?:expression\s*\(|javascript\s*:|vbscript\s*:|behavior\s*:|-moz-binding\s*:|@import)`)
+	reUnsafeCSSExpr    = regexp.MustCompile(`(?i)(?:expression\s*\(|javascript\s*:|vbscript\s*:|behavior\s*:|-moz-binding\s*:|@import|url\s*\()`)
 	reCSSPosFixed      = regexp.MustCompile(`(?i)\bposition\s*:\s*(?:fixed|sticky)\b`)
 	reMdInlineCode     = regexp.MustCompile("`([^`\n]+)`")
 	reMdLink           = regexp.MustCompile(`\[([^\]\n]+)\]\(([^)\s]+)\)`)
@@ -35,9 +35,9 @@ func NormalizeComposeInlineImageSrc(src string) string {
 	return trimmed
 }
 
-// sanitizeComposeInlineStyle 过滤危险 CSS 表达与破坏邮件布局的 fixed/sticky 定位，保留表格与排版样式。
+// sanitizeComposeInlineStyle 过滤危险 CSS 表达（含注释/转义绕过）、url() 与破坏邮件布局的 fixed/sticky 定位，保留表格与排版样式。
 func sanitizeComposeInlineStyle(raw string) string {
-	s := strings.TrimSpace(raw)
+	s := strings.TrimSpace(stripCSSCommentsAndEscapes(raw))
 	if s == "" {
 		return ""
 	}
@@ -69,7 +69,7 @@ func sanitizeComposeInlineStyle(raw string) string {
 	return strings.Join(kept, "; ")
 }
 
-// isSafeComposeURL 校验撰写正文中的链接与图片地址（额外放行内部 plume-img:// 与 /inline-img/ 占位符）。
+// isSafeComposeURL 校验撰写正文中的图片地址（额外放行内部 plume-img:// 与 /inline-img/ 占位符）。
 func isSafeComposeURL(raw string) bool {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -82,6 +82,11 @@ func isSafeComposeURL(raw string) bool {
 		return true
 	}
 	return isSafeEmailURL(trimmed)
+}
+
+// isSafeComposeLinkURL 校验撰写正文中的超链接属性，禁止指向内部 /inline-img/ 或 plume-img:// 路径。
+func isSafeComposeLinkURL(raw string) bool {
+	return isSafeEmailLinkURL(raw)
 }
 
 func sanitizeComposeNode(n *html.Node) {
@@ -154,8 +159,12 @@ func sanitizeComposeNode(n *html.Node) {
 							a.Val = norm
 							hasSrc = true
 						}
-					case "href", "action", "background", "poster", "cite", "codebase", "data", "xlink:href":
+					case "background", "poster":
 						if !isSafeComposeURL(a.Val) {
+							continue
+						}
+					case "href", "action", "cite", "codebase", "data", "xlink:href":
+						if !isSafeComposeLinkURL(a.Val) {
 							continue
 						}
 					case "srcset":
@@ -535,7 +544,7 @@ func inlineExtForImageMIME(mimeType string) string {
 // extractDataURIImagesToCID 将发信 HTML 中的 data:image/...;base64,... 内联图片提取为标准 RFC 2387 cid: 部件，
 // 兼容 Outlook / Gmail / 企业邮箱对 data: URI 图片的严格拦截策略，同时按内容哈希自动去重。
 func extractDataURIImagesToCID(rawHTML string) (string, []cidInlinePart) {
-	if !strings.Contains(strings.ToLower(rawHTML), "data:image/") {
+	if indexDataImagePrefix(rawHTML) < 0 {
 		return rawHTML, nil
 	}
 	var out strings.Builder
@@ -550,9 +559,20 @@ func extractDataURIImagesToCID(rawHTML string) (string, []cidInlinePart) {
 			out.WriteString(rest)
 			break
 		}
+		var quote byte
+		for p := idx - 1; p >= 0; p-- {
+			c := rest[p]
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+				continue
+			}
+			if c == '"' || c == '\'' {
+				quote = c
+			}
+			break
+		}
 		out.WriteString(rest[:idx])
 		sub := rest[idx:]
-		end := scanDataURIAttrEnd(sub)
+		end := scanDataURIAttrEnd(sub, quote)
 		uri := sub[:end]
 		rest = sub[end:]
 
@@ -562,6 +582,9 @@ func extractDataURIImagesToCID(rawHTML string) (string, []cidInlinePart) {
 			continue
 		}
 		decoded, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			decoded, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(b64, "="))
+		}
 		if err != nil || len(decoded) == 0 {
 			out.WriteString(uri)
 			continue
@@ -588,15 +611,44 @@ func extractDataURIImagesToCID(rawHTML string) (string, []cidInlinePart) {
 	return out.String(), parts
 }
 
+// indexDataImagePrefix 在原串字节坐标系下执行纯 ASCII 大小写不敏感查找，避免变长 Unicode（如 İ）导致切片越界 panic。
 func indexDataImagePrefix(s string) int {
-	lower := strings.ToLower(s)
-	return strings.Index(lower, "data:image/")
+	const needle = "data:image/"
+	nLen := len(needle)
+	if len(s) < nLen {
+		return -1
+	}
+	for i := 0; i <= len(s)-nLen; i++ {
+		matched := true
+		for j := 0; j < nLen; j++ {
+			c := s[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != needle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
 }
 
-func scanDataURIAttrEnd(s string) int {
+// scanDataURIAttrEnd 按 HTML 属性定界提取完整 data:image/ URI，保留 Base64 内部 76 列折行空白以便解码器完整还原。
+func scanDataURIAttrEnd(s string, quote byte) int {
 	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '"', '\'', ')', ' ', '\t', '\r', '\n', '>', '<':
+		c := s[i]
+		if quote != 0 {
+			if c == quote || c == '<' || c == '>' {
+				return i
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'', ')', '>', '<':
 			return i
 		}
 	}

@@ -360,10 +360,7 @@ func renderComposeDialog(m *MailModel) {
 				})
 
 				renderDialogCloseBtn(func() {
-					m.confirmSendPending.Set(false)
-					m.composeFromMenuOpen.Set(false)
-					m.CloseComposeContactPicker()
-					m.composeOpen.Set(false)
+					m.CloseCompose()
 				})
 			})
 		})

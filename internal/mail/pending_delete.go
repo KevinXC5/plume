@@ -22,6 +22,7 @@ type pendingDeleteOp struct {
 	remoteID      string
 	trashFolderID string
 	kind          pendingDeleteKind
+	fromTrash     bool
 	inFlight      bool
 	doneAt        time.Time
 	seq           uint64
@@ -66,11 +67,18 @@ func (e *Engine) beginPendingDeletes(msgs []Message, kind pendingDeleteKind) uin
 			}
 		}
 		key := pendingReadKey(m.AccountID, m.RemoteID)
+		fromTrash := m.Deleted || m.FolderRole == RoleTrash
+		if !fromTrash && trashID != "" {
+			if box, _, err := splitRemoteID(m.RemoteID); err == nil && strings.EqualFold(box, trashID) {
+				fromTrash = true
+			}
+		}
 		e.pendingDeletes[key] = pendingDeleteOp{
 			accountID:     m.AccountID,
 			remoteID:      m.RemoteID,
 			trashFolderID: trashID,
 			kind:          kind,
+			fromTrash:     fromTrash,
 			inFlight:      true,
 			seq:           seq,
 		}
@@ -186,7 +194,7 @@ func (e *Engine) filterPendingDeletesLocked(accountID string, syncStartedAt time
 		drop := false
 		if ok {
 			if op.inFlight {
-				if op.kind == pendingDeletePermanent {
+				if op.kind == pendingDeletePermanent || op.fromTrash {
 					drop = true
 				} else if !m.Deleted && m.FolderRole != RoleTrash {
 					drop = true
@@ -194,7 +202,7 @@ func (e *Engine) filterPendingDeletesLocked(accountID string, syncStartedAt time
 			} else if now.Sub(op.doneAt) > pendingDeleteDoneTTL {
 				delete(e.pendingDeletes, key)
 			} else if syncStartedAt.Before(op.doneAt) {
-				if op.kind == pendingDeletePermanent {
+				if op.kind == pendingDeletePermanent || op.fromTrash {
 					drop = true
 				} else if !m.Deleted && m.FolderRole != RoleTrash {
 					drop = true

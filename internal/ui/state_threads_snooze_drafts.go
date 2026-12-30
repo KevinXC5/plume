@@ -785,10 +785,22 @@ func (m *MailModel) OpenDraftCompose(draft mail.Message) {
 // 每次打开新撰写窗口都使旧的编辑器快照和附件回调失效。
 func (m *MailModel) beginComposeSession() {
 	m.composeSessionID++
+	m.composeClosing = false
+	m.cancelDraftAttachmentRetry()
 	m.composeDraftSource = nil
 	m.composeSending.Set(false)
 	m.draftAttachmentStatus.Set("")
 	m.draftMissing.Set(nil)
+}
+
+func (m *MailModel) cancelDraftAttachmentRetry() {
+	m.draftRetryMu.Lock()
+	cancel := m.draftRetryCancel
+	m.draftRetryCancel = nil
+	m.draftRetryMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // 以原始位置区分同名、缺少 ID 的附件。重试与移除都只影响当前编辑副本。
@@ -834,22 +846,62 @@ func (m *MailModel) retryDraftAttachments() {
 		return
 	}
 	draft := *m.composeDraftSource
-	missing := m.draftMissing.Peek()
+	missing := slices.Clone(m.draftMissing.Peek())
 	session := m.composeSessionID
 	m.draftAttachmentStatus.Set(draftLoading)
+
+	opCtx, opCancel := context.WithCancel(context.Background())
+	m.draftRetryMu.Lock()
+	if m.draftRetryCancel != nil {
+		m.draftRetryCancel()
+	}
+	m.draftRetryCancel = opCancel
+	m.draftRetryMu.Unlock()
+
 	go func() {
+		defer opCancel()
+		go func() {
+			select {
+			case <-m.stopCh:
+				opCancel()
+			case <-opCtx.Done():
+			}
+		}()
+
 		var failed []draftAttachment
 		var fetched []mail.OutgoingAttachment
+		var tempFiles []string
+		cleanupTempFiles := func() {
+			for _, p := range tempFiles {
+				_ = os.Remove(p)
+			}
+		}
 		for _, att := range missing {
-			file, err := m.loadDraftAttachment(draft, att.att)
+			if opCtx.Err() != nil {
+				cleanupTempFiles()
+				return
+			}
+			file, isTemp, err := m.loadDraftAttachmentWithContext(opCtx, draft, att.att)
 			if err != nil {
+				if opCtx.Err() != nil {
+					cleanupTempFiles()
+					return
+				}
 				failed = append(failed, att)
 				continue
 			}
 			fetched = append(fetched, file)
+			if isTemp {
+				tempFiles = append(tempFiles, file.Path)
+			}
+		}
+		if opCtx.Err() != nil {
+			cleanupTempFiles()
+			return
 		}
 		m.dispatch(func() {
 			if session != m.composeSessionID || !m.composeOpen.Peek() {
+				cleanupTempFiles()
 				return
 			}
 			if len(fetched) > 0 {
@@ -862,34 +914,39 @@ func (m *MailModel) retryDraftAttachments() {
 }
 
 func (m *MailModel) loadDraftAttachment(draft mail.Message, att mail.Attachment) (mail.OutgoingAttachment, error) {
+	file, _, err := m.loadDraftAttachmentWithContext(context.Background(), draft, att)
+	return file, err
+}
+
+func (m *MailModel) loadDraftAttachmentWithContext(parentCtx context.Context, draft mail.Message, att mail.Attachment) (mail.OutgoingAttachment, bool, error) {
 	var empty mail.OutgoingAttachment
 	if draft.IsLocalDraft() || draft.Provider == mail.ProviderDemo {
 		fi, err := os.Stat(att.LocalPath)
 		if err != nil || !fi.Mode().IsRegular() {
-			return empty, os.ErrNotExist
+			return empty, false, os.ErrNotExist
 		}
-		return mail.OutgoingAttachment{Path: att.LocalPath, Filename: att.Filename, MIMEType: att.ContentType, Size: fi.Size()}, nil
+		return mail.OutgoingAttachment{Path: att.LocalPath, Filename: att.Filename, MIMEType: att.ContentType, Size: fi.Size()}, false, nil
 	}
 	if m.engine == nil || m.engine.Store() == nil || draft.RemoteID == "" {
-		return empty, os.ErrNotExist
+		return empty, false, os.ErrNotExist
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
 	defer cancel()
 	data, err := m.engine.DownloadAttachment(ctx, draft.AccountID, draft.RemoteID, att.ID)
 	if err != nil {
-		return empty, err
+		return empty, false, err
 	}
 	// 服务器允许合法的空文件。仅在已知附件非空却没有收到数据时阻止提交。
 	if len(data) == 0 && att.Size > 0 {
-		return empty, fmt.Errorf("未收到草稿附件内容")
+		return empty, false, fmt.Errorf("未收到草稿附件内容")
 	}
 	dir := filepath.Join(m.engine.Store().AttachmentsDir(), "drafts")
 	if err := os.MkdirAll(dir, 0700); err != nil {
-		return empty, err
+		return empty, false, err
 	}
 	f, err := os.CreateTemp(dir, "draft-*")
 	if err != nil {
-		return empty, err
+		return empty, false, err
 	}
 	_, err = f.Write(data)
 	closeErr := f.Close()
@@ -898,13 +955,13 @@ func (m *MailModel) loadDraftAttachment(draft mail.Message, att mail.Attachment)
 	}
 	if err != nil {
 		_ = os.Remove(f.Name())
-		return empty, err
+		return empty, false, err
 	}
-	name := filepath.Base(strings.TrimSpace(att.Filename))
-	if name == "." || name == "" || name == string(filepath.Separator) {
+	name := sanitizeAttachmentFilename(att.Filename)
+	if name == "plume-attachment" && strings.TrimSpace(att.Filename) == "" {
 		name = "附件"
 	}
-	return mail.OutgoingAttachment{Path: f.Name(), Filename: name, MIMEType: att.ContentType, Size: int64(len(data))}, nil
+	return mail.OutgoingAttachment{Path: f.Name(), Filename: name, MIMEType: att.ContentType, Size: int64(len(data))}, true, nil
 }
 
 // removeReplacedDraft 在草稿成功发送或另存为新版草稿后自动清理原草稿记录。

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -41,13 +42,30 @@ func Discover(runFile, dataDir string) (*Client, error) {
 	if strings.TrimSpace(info.Addr) == "" || strings.TrimSpace(info.Token) == "" {
 		return nil, fmt.Errorf("Plume 运行时信息无效 (%s)", rtPath)
 	}
+	addr := strings.TrimSpace(info.Addr)
+	host, port, herr := net.SplitHostPort(addr)
+	if herr != nil || port == "" {
+		return nil, fmt.Errorf("Plume 运行时监听地址格式无效 (%s)", rtPath)
+	}
+	cleanHost := strings.Trim(strings.ToLower(strings.TrimSpace(host)), "[]")
+	ip := net.ParseIP(cleanHost)
+	if cleanHost != "localhost" && (ip == nil || !ip.IsLoopback()) {
+		return nil, fmt.Errorf("拒绝连接非本机回环地址的 Plume 控制服务: %s", addr)
+	}
+	tr := &http.Transport{
+		Proxy: nil,
+	}
 	return &Client{
-		baseURL: "http://" + info.Addr,
+		baseURL: "http://" + addr,
 		token:   info.Token,
 		mode:    info.Mode,
 		httpCli: &http.Client{
 			// 单次请求超时由调用方传入的 ctx 精确控制，避免长耗时全量同步被固定短超时截断。
-			Timeout: 0,
+			Timeout:   0,
+			Transport: tr,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return errors.New("本地控制服务不允许 HTTP 重定向")
+			},
 		},
 	}, nil
 }

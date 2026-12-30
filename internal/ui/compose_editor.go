@@ -18,6 +18,8 @@ import (
 
 	"github.com/egoist/mygo"
 	myui "github.com/egoist/mygo/ui"
+
+	"github.com/KevinXC5/plume/internal/mail"
 )
 
 // composeEditorSyncPayload 是写信富文本编辑器同步回 Go 状态的负载。
@@ -278,17 +280,14 @@ func (mw *managedComposeEditorWebView) createWebViewOnMain(dark, smartisan bool)
 	}
 	pg := wv.Page()
 	pg.SetWindowOpenHandler(func(req mygo.WindowOpenRequest) *mygo.WindowOptions {
-		if isExternalHTTP(req.URL) {
+		if req.UserInitiated && isExternalHTTP(req.URL) {
 			target := req.URL
 			go func() { _ = mygo.Shell.OpenExternal(target) }()
 		}
 		return nil
 	})
 	pg.OnWillNavigate(func(e *mygo.NavigateEvent) {
-		lowerURL := strings.ToLower(strings.TrimSpace(e.URL))
-		if lowerURL == "" || strings.HasPrefix(lowerURL, "about:") ||
-			strings.HasPrefix(lowerURL, mailWebViewBaseURL) ||
-			strings.HasPrefix(lowerURL, "http://"+mailWebViewScheme+".localhost/") {
+		if isAllowedMailWebViewDocumentURL(e.URL) {
 			return
 		}
 		e.PreventDefault()
@@ -321,14 +320,16 @@ func (mw *managedComposeEditorWebView) Open(initialHTML, initialPlain string, da
 	}
 	mw.CancelRelease()
 	seq := mw.sessionSeq.Add(1)
+	blockRemote := false
 	if mw.model != nil {
+		blockRemote = mw.model.blockRemoteImages.Peek()
 		mw.model.dispatch(func() {
 			mw.heightSig.Set(180)
 		})
 	} else {
 		mw.heightSig.Set(180)
 	}
-	docHTML := buildComposeEditorHTML(seq, initialHTML, initialPlain, dark, smartisan)
+	docHTML := buildComposeEditorHTMLWithOptions(seq, initialHTML, initialPlain, dark, smartisan, blockRemote)
 	mygo.RunOnMain(func() {
 		if mw.sessionSeq.Load() != seq || mw.win == nil || mw.win.IsDestroyed() {
 			return
@@ -490,12 +491,26 @@ func composeInitialPlainToHTML(plain string) string {
 
 // buildComposeEditorHTML 生成写信/回复原生富文本编辑器的完整 HTML 文档。
 func buildComposeEditorHTML(session uint64, initialHTML, initialPlain string, dark, smartisan bool) string {
+	return buildComposeEditorHTMLWithOptions(session, initialHTML, initialPlain, dark, smartisan, false)
+}
+
+// buildComposeEditorHTMLWithOptions 在安全净化初始草稿 HTML 的同时支持按隐私开关屏蔽远程外链图片。
+func buildComposeEditorHTMLWithOptions(session uint64, initialHTML, initialPlain string, dark, smartisan, blockRemoteImages bool) string {
 	nonce := generateEditorCSPNonce()
+	imgSrc := "'self' data: blob: https: http:"
+	if blockRemoteImages {
+		imgSrc = "'self' data: blob:"
+	}
 	csp := fmt.Sprintf(
-		"default-src 'self' data: blob:; img-src 'self' data: blob: https: http:; style-src 'unsafe-inline'; connect-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; script-src 'nonce-%s';",
+		"default-src 'self' data: blob:; img-src %s; style-src 'unsafe-inline'; connect-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; script-src 'nonce-%s';",
+		imgSrc,
 		nonce,
 	)
 	initBody := strings.TrimSpace(initialHTML)
+	if initBody != "" {
+		// 先经 Go 侧严格净化（去除恶意标签、事件属性、style 覆盖与伪造链接），再将内部 plume-img:// 映射为同源 /inline-img/
+		initBody = mail.RewriteInlineImageRefs(mail.SanitizeComposeHTML(initBody), mail.InlineImageURLPathPrefix)
+	}
 	if initBody == "" {
 		initBody = composeInitialPlainToHTML(initialPlain)
 	}

@@ -219,15 +219,75 @@ func parseMailtoUnsubscribe(raw string) (addr, subject, body string) {
 		return "", "", ""
 	}
 	q := u.Query()
-	subject = strings.TrimSpace(q.Get("subject"))
+	subject = sanitizeUnsubscribeMailtoText(q.Get("subject"), 120, false)
 	if subject == "" {
 		subject = "Unsubscribe"
 	}
-	body = strings.TrimSpace(q.Get("body"))
+	body = sanitizeUnsubscribeMailtoText(q.Get("body"), 500, true)
 	if body == "" {
 		body = "Please unsubscribe this email address from the mailing list."
 	}
 	return addr, subject, body
+}
+
+func sanitizeUnsubscribeMailtoText(raw string, maxRunes int, allowNewline bool) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range s {
+		if r == '\r' || r == '\n' {
+			if !allowNewline {
+				r = ' '
+			}
+		} else if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+		count++
+		if count >= maxRunes {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// extractEmailOrgDomain 提取邮箱地址的可注册根域名，用于校验 mailto: 退订收件域是否与发件域一致。
+func extractEmailOrgDomain(addr string) string {
+	addr = strings.ToLower(strings.TrimSpace(addr))
+	at := strings.LastIndexByte(addr, '@')
+	if at < 0 || at+1 >= len(addr) {
+		return ""
+	}
+	host := strings.Trim(strings.TrimSpace(addr[at+1:]), ".>")
+	parts := strings.Split(host, ".")
+	if len(parts) < 2 {
+		return host
+	}
+	lastTwo := parts[len(parts)-2] + "." + parts[len(parts)-1]
+	switch lastTwo {
+	case "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn",
+		"co.uk", "org.uk", "ac.uk", "gov.uk",
+		"co.jp", "ne.jp", "or.jp", "ac.jp",
+		"com.au", "net.au", "org.au",
+		"com.hk", "com.tw", "com.sg", "com.br", "co.kr":
+		if len(parts) >= 3 {
+			return parts[len(parts)-3] + "." + lastTwo
+		}
+	}
+	return lastTwo
+}
+
+// isTrustedMailtoUnsubscribeTarget 校验 mailto: 退订目标邮箱是否与发件人同主域，防止恶意邮件借受害者身份向第三方任意发信。
+func isTrustedMailtoUnsubscribeTarget(fromEmail, mailtoAddr string) bool {
+	fromDom := extractEmailOrgDomain(fromEmail)
+	if fromDom == "" {
+		return true
+	}
+	targetDom := extractEmailOrgDomain(mailtoAddr)
+	return targetDom != "" && targetDom == fromDom
 }
 
 func extractUnsubscribeLinkFromHTML(rawHTML string) string {
@@ -394,13 +454,74 @@ func ValidateUnsubscribeURL(raw string) (string, error) {
 	return u.String(), nil
 }
 
+var (
+	_, cgnatCIDR, _       = net.ParseCIDR("100.64.0.0/10")
+	_, thisNetworkCIDR, _ = net.ParseCIDR("0.0.0.0/8")
+	_, nat64CIDR, _       = net.ParseCIDR("64:ff9b::/96")
+	_, benchmarkCIDR, _   = net.ParseCIDR("198.18.0.0/15")
+)
+
+// isAmbiguousNumericHost 识别非标准 IPv4 字面量（如纯十进制 2130706433、十六进制 0x7f000001、八进制 0177.0.0.1），
+// 防止绕过 net.ParseIP 校验直达内网或回环地址。
+func isAmbiguousNumericHost(h string) bool {
+	if h == "" {
+		return false
+	}
+	parts := strings.Split(h, ".")
+	if len(parts) == 0 || len(parts) > 4 {
+		return false
+	}
+	allNumeric := true
+	hasNonStd := false
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+		if strings.HasPrefix(p, "0x") || strings.HasPrefix(p, "0X") {
+			if len(p) == 2 {
+				allNumeric = false
+				break
+			}
+			for i := 2; i < len(p); i++ {
+				c := p[i]
+				if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+					allNumeric = false
+					break
+				}
+			}
+			hasNonStd = true
+		} else {
+			for i := 0; i < len(p); i++ {
+				if p[i] < '0' || p[i] > '9' {
+					allNumeric = false
+					break
+				}
+			}
+			if allNumeric && len(p) > 1 && p[0] == '0' {
+				hasNonStd = true
+			}
+		}
+		if !allNumeric {
+			break
+		}
+	}
+	return allNumeric && (len(parts) < 4 || hasNonStd)
+}
+
 func isDisallowedUnsubscribeHost(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
 	h = strings.TrimPrefix(h, "[")
 	h = strings.TrimSuffix(h, "]")
+	// 剥离 IPv6 Zone ID（如 fe80::1%en0）后再做 IP 校验
+	if zoneIdx := strings.IndexByte(h, '%'); zoneIdx >= 0 {
+		h = h[:zoneIdx]
+	}
 	h = strings.TrimSuffix(h, ".")
 	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") ||
 		strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
+		return true
+	}
+	if isAmbiguousNumericHost(h) {
 		return true
 	}
 	if ip := net.ParseIP(h); ip != nil {
@@ -413,12 +534,47 @@ func isDisallowedUnsubscribeIP(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
-	return ip.IsLoopback() ||
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	if ip.IsLoopback() ||
 		ip.IsPrivate() ||
 		ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() ||
 		ip.IsUnspecified() ||
-		ip.IsMulticast()
+		ip.IsMulticast() {
+		return true
+	}
+	if (cgnatCIDR != nil && cgnatCIDR.Contains(ip)) ||
+		(thisNetworkCIDR != nil && thisNetworkCIDR.Contains(ip)) ||
+		(nat64CIDR != nil && nat64CIDR.Contains(ip)) ||
+		(benchmarkCIDR != nil && benchmarkCIDR.Contains(ip)) {
+		return true
+	}
+	return false
+}
+
+// verifyProxyUnsubscribeHostDNS 在走代理前做带超时的 DNS 预检：
+// 若目标域名在本地可解析且命中任意内网/回环/CGNAT IP，立即阻断（防 nip.io 或内网 DNS 经代理穿透 SSRF）；
+// 若本地 DNS 无法解析（如代理独占解析的外网域名），则放行交由代理处理。
+func verifyProxyUnsubscribeHostDNS(ctx context.Context, host string) error {
+	h := strings.ToLower(strings.TrimSpace(host))
+	h = strings.Trim(h, "[]")
+	if h == "" || net.ParseIP(h) != nil {
+		return nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	ips, err := unsubscribeLookupIP(lookupCtx, h)
+	if err != nil || len(ips) == 0 {
+		return nil
+	}
+	for _, ipAddr := range ips {
+		if isDisallowedUnsubscribeIP(ipAddr.IP) {
+			return errors.New("已拦截解析到内网地址的退订目标")
+		}
+	}
+	return nil
 }
 
 // unsubscribeRoundTripper 将退订请求的“代理路由”与“直连路由”彻底隔离：
@@ -476,6 +632,11 @@ func (rt *unsubscribeRoundTripper) RoundTrip(req *http.Request) (*http.Response,
 		if rt.allowLoopback && netcfg.IsLoopbackHost(req.URL.Hostname()) {
 			return rt.getDirectTransport().RoundTrip(req)
 		}
+		if !rt.allowLoopback {
+			if err := verifyProxyUnsubscribeHostDNS(req.Context(), req.URL.Hostname()); err != nil {
+				return nil, err
+			}
+		}
 		return rt.getCustomProxyTransport().RoundTrip(req)
 
 	default:
@@ -485,6 +646,11 @@ func (rt *unsubscribeRoundTripper) RoundTrip(req *http.Request) (*http.Response,
 		}
 		if proxyURL == nil {
 			return rt.getDirectTransport().RoundTrip(req)
+		}
+		if !rt.allowLoopback {
+			if err := verifyProxyUnsubscribeHostDNS(req.Context(), req.URL.Hostname()); err != nil {
+				return nil, err
+			}
 		}
 		return rt.getSystemProxyTransport(proxyURL).RoundTrip(req)
 	}
@@ -777,6 +943,20 @@ func (e *Engine) UnsubscribeMessage(ctx context.Context, msg Message, info Unsub
 		return res
 
 	case UnsubscribeMailto:
+		if !isTrustedMailtoUnsubscribeTarget(msg.FromEmail, info.Mailto) {
+			if info.FallbackURL != "" {
+				fallbackRes := executeHTTPGetUnsubscribe(reqCtx, info.FallbackURL)
+				if fallbackRes.Status == UnsubscribeStatusDone && e != nil {
+					e.MarkMessageUnsubscribed(msg.ID)
+				}
+				return fallbackRes
+			}
+			return UnsubscribeResult{
+				Status:  UnsubscribeStatusFailed,
+				Method:  UnsubscribeMailto,
+				Message: "退订目标邮箱与发件域名不一致，已拦截自动发信",
+			}
+		}
 		if e == nil {
 			return UnsubscribeResult{
 				Status:     UnsubscribeStatusFailed,
@@ -788,8 +968,8 @@ func (e *Engine) UnsubscribeMessage(ctx context.Context, msg Message, info Unsub
 		_, err := e.Send(reqCtx, SendRequest{
 			AccountID: msg.AccountID,
 			To:        []string{info.Mailto},
-			Subject:   info.MailtoSubject,
-			BodyText:  info.MailtoBody,
+			Subject:   sanitizeUnsubscribeMailtoText(info.MailtoSubject, 120, false),
+			BodyText:  sanitizeUnsubscribeMailtoText(info.MailtoBody, 500, true),
 		})
 		if err == nil {
 			e.MarkMessageUnsubscribed(msg.ID)

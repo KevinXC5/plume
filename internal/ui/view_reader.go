@@ -1630,7 +1630,7 @@ func renderUnsubscribeBar(m *MailModel, msg mail.Message, info mail.UnsubscribeI
 
 	defaultHint := "发现退订入口，支持后台一键退订"
 	if info.Method == mail.UnsubscribeMailto {
-		defaultHint = "支持后台自动发送退订请求"
+		defaultHint = "点击后需确认，将发送退订邮件至 " + info.Mailto
 	} else if info.Method == mail.UnsubscribeHTTP && info.Source == "body" {
 		defaultHint = "识别到正文退订链接，支持后台尝试退订"
 	}
@@ -1803,6 +1803,8 @@ func renderUnsubscribeBar(m *MailModel, msg mail.Message, info mail.UnsubscribeI
 					})
 					myui.Text(func() string {
 						switch uiState.Get().Status {
+						case unsubUIConfirmMailto:
+							return "确认发送"
 						case unsubUIPending:
 							return "退订中…"
 						case unsubUIDone:

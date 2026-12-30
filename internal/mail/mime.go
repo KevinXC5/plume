@@ -298,10 +298,16 @@ func ExtractMessageIDTokens(raw string) []string {
 	return out
 }
 
+const (
+	maxMIMEDepth             = 32
+	maxInlineHTMLExpandBytes = 32 << 20
+)
+
 // mimePartCandidate 暂存遍历 MIME 树时遇到的候选附件/内嵌资源，
 // 待整棵树遍历完拿到完整 HTML 后，再统一准确区分“正文内嵌图片”与“普通附件”。
 type mimePartCandidate struct {
 	partIdx         int
+	partIDOverflow  bool
 	section         string
 	filename        string
 	contentType     string
@@ -309,7 +315,28 @@ type mimePartCandidate struct {
 	contentID       string
 	contentLocation string
 	inRelated       bool
+	size            int64
 	data            []byte
+}
+
+func sanitizeParsedAttachmentName(raw string) string {
+	s := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	// 防止恶意邮件头通过路径分隔符或相对目录穿越
+	s = strings.ReplaceAll(s, "\\", "/")
+	base := filepath.Base(s)
+	base = strings.TrimSpace(base)
+	if base == "" || base == "." || base == ".." {
+		return ""
+	}
+	return base
 }
 
 func formatIMAPPartPath(path []int) string {
@@ -354,7 +381,7 @@ func ParseMIMEBody(raw []byte) ParsedBody {
 	res.ListUnsubscribe = strings.TrimSpace(entity.Header.Get("List-Unsubscribe"))
 	res.ListUnsubscribePost = strings.TrimSpace(entity.Header.Get("List-Unsubscribe-Post"))
 	var candidates []mimePartCandidate
-	walkMIMEEntity(entity, &res, &candidates, 0, nil, false)
+	walkMIMEEntity(entity, &res, &candidates, 0, false, nil, false, false, 0)
 
 	// 统一处理图片内嵌与普通附件：
 	// 1. 凡是被 HTML 通过 cid: 或 Content-Location 引用的图片（无论 Content-Disposition 是 inline、空还是 Foxmail/企业邮常见的 attachment），
@@ -406,16 +433,28 @@ func ParseMIMEBody(raw []byte) ParsedBody {
 		}
 
 		// 保留为普通附件（清空已确认未被 HTML 引用的 ContentID，避免触发旧缓存自愈重拉循环）
+		attID := fmt.Sprintf("part-%d", c.partIdx)
+		if c.partIDOverflow || c.partIdx < 0 {
+			attID = "sec-" + c.section
+		}
+		attSize := c.size
+		if attSize == 0 && len(c.data) > 0 {
+			attSize = int64(len(c.data))
+		}
 		att := Attachment{
-			ID:          fmt.Sprintf("part-%d", c.partIdx),
+			ID:          attID,
 			Section:     c.section,
 			Filename:    c.filename,
 			ContentType: c.contentType,
-			Size:        int64(len(c.data)),
+			Size:        attSize,
 			Inline:      false,
 		}
 		if att.Filename == "" {
-			att.Filename = "附件-" + att.ID
+			if c.contentType == "message/rfc822" {
+				att.Filename = "forwarded-" + att.ID + ".eml"
+			} else {
+				att.Filename = "附件-" + att.ID
+			}
 		}
 		res.Attachments = append(res.Attachments, att)
 	}
@@ -447,12 +486,16 @@ func ParseMIMEBody(raw []byte) ParsedBody {
 	return res
 }
 
-func walkMIMEEntity(e *message.Entity, out *ParsedBody, candidates *[]mimePartCandidate, partIdx int, partPath []int, inRelated bool) ([]string, bool) {
+func walkMIMEEntity(e *message.Entity, out *ParsedBody, candidates *[]mimePartCandidate, partIdx int, partOverflow bool, partPath []int, inRelated, inAlternative bool, depth int) ([]string, bool) {
+	if depth > maxMIMEDepth {
+		return nil, false
+	}
 	ct, params, _ := e.Header.ContentType()
 	ct = strings.ToLower(strings.TrimSpace(ct))
 
 	if mr := e.MultipartReader(); mr != nil {
 		childRelated := inRelated || ct == "multipart/related"
+		childAlternative := ct == "multipart/alternative"
 		idx := 0
 		var (
 			allComplete  []string
@@ -488,7 +531,12 @@ func walkMIMEEntity(e *message.Entity, out *ParsedBody, candidates *[]mimePartCa
 			if p != nil {
 				idx++
 				childPath := append(slices.Clone(partPath), idx)
-				prevSections, prevClean = walkMIMEEntity(p, out, candidates, partIdx*100+idx, childPath, childRelated)
+				nextOverflow := partOverflow || len(childPath) > 8 || partIdx > (1<<50)/100
+				nextIdx := 0
+				if !nextOverflow {
+					nextIdx = partIdx*100 + idx
+				}
+				prevSections, prevClean = walkMIMEEntity(p, out, candidates, nextIdx, nextOverflow, childPath, childRelated, childAlternative, depth+1)
 			}
 		}
 	}
@@ -499,31 +547,52 @@ func walkMIMEEntity(e *message.Entity, out *ParsedBody, candidates *[]mimePartCa
 	disp, dispParams, _ := e.Header.ContentDisposition()
 	disp = strings.ToLower(strings.TrimSpace(disp))
 
-	filename := DecodeHeader(dispParams["filename"])
+	filename := sanitizeParsedAttachmentName(DecodeHeader(dispParams["filename"]))
 	if filename == "" {
-		filename = DecodeHeader(params["name"])
+		filename = sanitizeParsedAttachmentName(DecodeHeader(params["name"]))
 	}
 	cid := strings.Trim(strings.TrimSpace(e.Header.Get("Content-ID")), "<>")
 	cloc := strings.TrimSpace(e.Header.Get("Content-Location"))
 
-	const maxPartBytes = 12 << 20 // 单 part 保护上限 12 MiB
-	data, readErr := io.ReadAll(io.LimitReader(e.Body, maxPartBytes+1))
-	hitLimit := len(data) > maxPartBytes
-	if hitLimit {
-		data = data[:maxPartBytes]
-	}
-
 	isAttachmentOrResource := disp == "attachment" ||
+		ct == "message/rfc822" ||
 		(filename != "" && ct != "text/plain" && ct != "text/html") ||
 		strings.HasPrefix(ct, "image/") ||
 		(cid != "" && ct != "text/plain" && ct != "text/html")
+
+	const maxPartBytes = 12 << 20 // 单 part 保护上限 12 MiB
 	if isAttachmentOrResource {
 		secPath := partPath
 		if len(secPath) == 0 {
 			secPath = []int{1}
 		}
+		imgCT := resolveImageContentType(ct, filename)
+		var (
+			data     []byte
+			size     int64
+			readErr  error
+			hitLimit bool
+		)
+		if imgCT != "" {
+			// 仅可内嵌位图才需要读入字节以做 cid:/inline 嵌入；普通文档附件流式计数即可，避免单封邮件滞留数百 MB 堆内存
+			data, readErr = io.ReadAll(io.LimitReader(e.Body, maxPartBytes+1))
+			hitLimit = len(data) > maxPartBytes
+			if hitLimit {
+				data = data[:maxPartBytes]
+			}
+			size = int64(len(data))
+		} else {
+			n, cerr := io.Copy(io.Discard, io.LimitReader(e.Body, maxAttachmentDownloadBytes+1))
+			readErr = cerr
+			hitLimit = n > maxAttachmentDownloadBytes
+			if hitLimit {
+				n = maxAttachmentDownloadBytes
+			}
+			size = n
+		}
 		*candidates = append(*candidates, mimePartCandidate{
 			partIdx:         partIdx,
+			partIDOverflow:  partOverflow,
 			section:         formatIMAPPartPath(secPath),
 			filename:        filename,
 			contentType:     ct,
@@ -531,22 +600,50 @@ func walkMIMEEntity(e *message.Entity, out *ParsedBody, candidates *[]mimePartCa
 			contentID:       cid,
 			contentLocation: cloc,
 			inRelated:       inRelated,
+			size:            size,
 			data:            data,
 		})
 		return nil, readErr == nil && !hitLimit
 	}
 
+	data, readErr := io.ReadAll(io.LimitReader(e.Body, maxPartBytes+1))
+	hitLimit := len(data) > maxPartBytes
+	if hitLimit {
+		data = data[:maxPartBytes]
+	}
+
+	decodeBodyText := func(raw []byte) string {
+		if utf8.Valid(raw) {
+			return strings.TrimSpace(string(raw))
+		}
+		return strings.TrimSpace(DecodeCharsetBytes(raw, params["charset"]))
+	}
+
 	captured := false
 	switch ct {
 	case "text/plain":
-		if out.Text == "" {
-			out.Text = strings.TrimSpace(string(data))
-			captured = true
+		chunk := decodeBodyText(data)
+		if chunk != "" {
+			if out.Text == "" {
+				out.Text = chunk
+				captured = true
+			} else if !inAlternative {
+				// multipart/mixed 中合并多段纯文本（如企业安全网关警示段 + 真实正文），避免丢正文
+				out.Text = out.Text + "\n\n" + chunk
+				captured = true
+			}
 		}
 	case "text/html":
-		if out.HTML == "" {
-			out.HTML = strings.TrimSpace(string(data))
-			captured = true
+		chunk := decodeBodyText(data)
+		if chunk != "" {
+			if out.HTML == "" {
+				out.HTML = chunk
+				captured = true
+			} else if !inAlternative {
+				// multipart/mixed 中合并多段 HTML 正文，避免安全网关首段横幅吞掉后续真实正文
+				out.HTML = appendHTMLBeforeBodyClose(out.HTML, "<div>"+chunk+"</div>")
+				captured = true
+			}
 		}
 	}
 	if captured && len(partPath) > 0 && readErr == nil && !hitLimit {
@@ -555,11 +652,15 @@ func walkMIMEEntity(e *message.Entity, out *ParsedBody, candidates *[]mimePartCa
 	return nil, readErr == nil && !hitLimit
 }
 
-// resolveImageContentType 返回有效的 image/* MIME 类型，兼容部分客户端将内嵌图片标为 application/octet-stream 的情况。
+// resolveImageContentType 返回安全的位图 image/* MIME 类型，兼容部分客户端将内嵌图片标为 application/octet-stream 的情况。
+// 明确排除 image/svg+xml 等可携带脚本的活跃文档格式。
 func resolveImageContentType(ct, filename string) string {
 	ct = strings.ToLower(strings.TrimSpace(ct))
 	if strings.HasPrefix(ct, "image/") {
-		return ct
+		if IsSafeInlineImageContentType(ct) {
+			return ct
+		}
+		return ""
 	}
 	if ct != "" && ct != "application/octet-stream" {
 		return ""
@@ -576,10 +677,12 @@ func resolveImageContentType(ct, filename string) string {
 		return "image/webp"
 	case ".bmp":
 		return "image/bmp"
-	case ".svg":
-		return "image/svg+xml"
 	case ".avif":
 		return "image/avif"
+	case ".ico":
+		return "image/x-icon"
+	case ".tif", ".tiff":
+		return "image/tiff"
 	}
 	return ""
 }
@@ -611,6 +714,19 @@ func replaceCIDInHTML(htmlStr, cid, dataURI string) (string, bool) {
 	locs := re.FindAllStringIndex(htmlStr, -1)
 	if len(locs) == 0 {
 		return htmlStr, false
+	}
+	// 防止恶意邮件重复引用数百次同一大图触发数 GB 内存放大 OOM
+	maxAllowed := len(locs)
+	if len(dataURI) > 0 && int64(len(htmlStr))+int64(len(locs))*int64(len(dataURI)) > maxInlineHTMLExpandBytes {
+		budget := maxInlineHTMLExpandBytes - len(htmlStr)
+		if budget < len(dataURI) {
+			return htmlStr, false
+		}
+		maxAllowed = budget / len(dataURI)
+		if maxAllowed <= 0 {
+			return htmlStr, false
+		}
+		locs = locs[:maxAllowed]
 	}
 	var sb strings.Builder
 	sb.Grow(len(htmlStr) + len(locs)*len(dataURI))
@@ -647,6 +763,17 @@ func replaceLocationInHTML(htmlStr, location, dataURI string) (string, bool) {
 	if len(locs) == 0 {
 		return htmlStr, false
 	}
+	if len(dataURI) > 0 && int64(len(htmlStr))+int64(len(locs))*int64(len(dataURI)) > maxInlineHTMLExpandBytes {
+		budget := maxInlineHTMLExpandBytes - len(htmlStr)
+		if budget < len(dataURI) {
+			return htmlStr, false
+		}
+		maxAllowed := budget / len(dataURI)
+		if maxAllowed <= 0 {
+			return htmlStr, false
+		}
+		locs = locs[:maxAllowed]
+	}
 	var sb strings.Builder
 	sb.Grow(len(htmlStr) + len(locs)*len(dataURI))
 	last := 0
@@ -660,9 +787,34 @@ func replaceLocationInHTML(htmlStr, location, dataURI string) (string, bool) {
 	return sb.String(), true
 }
 
+// lastIndexFoldASCII 在原串字节坐标系下反向查找纯 ASCII 子串（大小写不敏感），
+// 避免 strings.ToLower 遇到变长 Unicode（如土耳其语 İ）后字节偏移错位引发切片越界 panic。
+func lastIndexFoldASCII(s, needleLower string) int {
+	nLen := len(needleLower)
+	if nLen == 0 || len(s) < nLen {
+		return -1
+	}
+	for i := len(s) - nLen; i >= 0; i-- {
+		matched := true
+		for j := 0; j < nLen; j++ {
+			c := s[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != needleLower[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
 func appendHTMLBeforeBodyClose(htmlStr, fragment string) string {
-	lower := strings.ToLower(htmlStr)
-	if idx := strings.LastIndex(lower, "</body>"); idx >= 0 {
+	if idx := lastIndexFoldASCII(htmlStr, "</body>"); idx >= 0 {
 		return htmlStr[:idx] + fragment + htmlStr[idx:]
 	}
 	return htmlStr + fragment
@@ -809,7 +961,7 @@ func RewriteInlineImageRefs(rawHTML, prefix string) string {
 	return b.String()
 }
 
-// dangerousEmailTags 邮件正文中必须整棵移除的高危标签（彻底封堵 XSS、元刷新、表单劫持与 base 劫持）。
+// dangerousEmailTags 邮件正文中必须整棵移除的高危标签（彻底封堵 XSS、rawtext 拼合绕过、元刷新、表单劫持与 base 劫持）。
 var dangerousEmailTags = map[string]struct{}{
 	"script":           {},
 	"iframe":           {},
@@ -823,11 +975,163 @@ var dangerousEmailTags = map[string]struct{}{
 	"meta":             {},
 	"link":             {},
 	"title":            {},
+	"noembed":          {},
+	"noframes":         {},
+	"noscript":         {},
+	"xmp":              {},
+	"plaintext":        {},
+	"template":         {},
 	"foreignobject":    {},
 	"animate":          {},
 	"animatemotion":    {},
 	"animatetransform": {},
 	"set":              {},
+}
+
+// isSafeEmailLinkURL 校验跳转/引用类属性（href/action/cite 等），阻断危险协议与同源内部图片路径导航。
+func isSafeEmailLinkURL(raw string) bool {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c <= 0x20 || c == 0x7f {
+			continue
+		}
+		b.WriteByte(c)
+	}
+	norm := strings.ToLower(b.String())
+	if norm == "" || strings.HasPrefix(norm, "#") {
+		return true
+	}
+	if strings.HasPrefix(norm, InlineImageRefPrefix) ||
+		strings.HasPrefix(norm, InlineImageURLPathPrefix) ||
+		strings.HasPrefix(norm, "plume-mail://") ||
+		strings.HasPrefix(norm, "http://plume-mail.localhost") ||
+		strings.HasPrefix(norm, "https://plume-mail.localhost") ||
+		strings.HasPrefix(norm, "https://plume.local") ||
+		strings.HasPrefix(norm, "http://plume.local") ||
+		strings.HasPrefix(norm, "cid:") ||
+		strings.HasPrefix(norm, "data:") {
+		return false
+	}
+	for _, allowed := range []string{"http://", "https://", "mailto:", "tel:"} {
+		if strings.HasPrefix(norm, allowed) {
+			return true
+		}
+	}
+	return !strings.Contains(norm, ":")
+}
+
+// stripCSSCommentsAndEscapes 剥离 CSS 注释与简单反斜杠转义，用于抵御 pos/**/ition、\69 mport 等绕过。
+func stripCSSCommentsAndEscapes(raw string) string {
+	var noComment strings.Builder
+	noComment.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		if i+1 < len(raw) && raw[i] == '/' && raw[i+1] == '*' {
+			end := strings.Index(raw[i+2:], "*/")
+			if end < 0 {
+				break
+			}
+			i += 2 + end + 2
+			continue
+		}
+		noComment.WriteByte(raw[i])
+		i++
+	}
+	s := noComment.String()
+	var out strings.Builder
+	out.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == '\\' && i+1 < len(s) {
+			j := i + 1
+			hexVal := 0
+			hexLen := 0
+			for j < len(s) && hexLen < 6 {
+				c := s[j]
+				var d int
+				switch {
+				case c >= '0' && c <= '9':
+					d = int(c - '0')
+				case c >= 'a' && c <= 'f':
+					d = int(c-'a') + 10
+				case c >= 'A' && c <= 'F':
+					d = int(c-'A') + 10
+				default:
+					d = -1
+				}
+				if d < 0 {
+					break
+				}
+				hexVal = hexVal*16 + d
+				hexLen++
+				j++
+			}
+			if hexLen > 0 {
+				if j < len(s) && (s[j] == ' ' || s[j] == '\t' || s[j] == '\r' || s[j] == '\n' || s[j] == '\f') {
+					j++
+				}
+				if hexVal > 0 && hexVal <= 0x10FFFF {
+					out.WriteRune(rune(hexVal))
+				}
+				i = j
+				continue
+			}
+			out.WriteByte(s[i+1])
+			i += 2
+			continue
+		}
+		out.WriteByte(s[i])
+		i++
+	}
+	return out.String()
+}
+
+var (
+	reEmailCSSDanger     = regexp.MustCompile(`(?i)(?:@import|expression\s*\(|javascript\s*:|vbscript\s*:|behavior\s*:|-moz-binding\s*:|data\s*:\s*(?:text/html|image/svg))`)
+	reEmailCSSFixedPos   = regexp.MustCompile(`(?i)\bposition\s*:\s*(?:fixed|sticky)\b`)
+	reEmailCSSImportRule = regexp.MustCompile(`(?i)@import\b[^;{}]*(?:;|$)`)
+	reEmailCSSUnsafeDecl = regexp.MustCompile(`(?i)(?:^|[;{])\s*(?:position\s*:\s*(?:fixed|sticky)|(?:behavior|-moz-binding)\s*:[^;{}]*|[^;{}]*(?:expression\s*\(|javascript\s*:|vbscript\s*:|data\s*:\s*(?:text/html|image/svg))[^;{}]*)`)
+)
+
+// sanitizeEmailInlineStyle 清理邮件元素的内联 style 属性，抵御 CSS 注释/转义绕过与全屏覆盖伪造，保留正常排版样式。
+func sanitizeEmailInlineStyle(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	norm := stripCSSCommentsAndEscapes(s)
+	parts := strings.Split(norm, ";")
+	kept := make([]string, 0, len(parts))
+	for _, part := range parts {
+		decl := strings.TrimSpace(part)
+		if decl == "" {
+			continue
+		}
+		if reEmailCSSDanger.MatchString(decl) || reEmailCSSFixedPos.MatchString(decl) {
+			continue
+		}
+		kept = append(kept, decl)
+	}
+	return strings.Join(kept, "; ")
+}
+
+// sanitizeEmailCSSBlock 清理邮件 <style> 标签内容，阻断 @import、fixed/sticky 覆盖与危险脚本表达式，同时保留原邮件排版规则。
+func sanitizeEmailCSSBlock(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	norm := stripCSSCommentsAndEscapes(raw)
+	norm = reEmailCSSImportRule.ReplaceAllString(norm, "")
+	norm = reEmailCSSUnsafeDecl.ReplaceAllStringFunc(norm, func(match string) string {
+		if strings.HasPrefix(match, "{") {
+			return "{"
+		}
+		if strings.HasPrefix(match, ";") {
+			return ";"
+		}
+		return ""
+	})
+	return strings.TrimSpace(norm)
 }
 
 // isSafeEmailURL 校验邮件属性中的 URL 协议，阻断 javascript:/vbscript:/data:text/html/SVG 脚本等攻击向量。
@@ -919,10 +1223,20 @@ func sanitizeDOMNode(n *html.Node) {
 						continue
 					}
 					switch key {
-					case "href", "src", "action", "background", "poster", "cite", "codebase", "data", "xlink:href":
+					case "href", "action", "cite", "codebase", "data", "xlink:href":
+						if !isSafeEmailLinkURL(a.Val) {
+							continue
+						}
+					case "src", "background", "poster":
 						if !isSafeEmailURL(a.Val) {
 							continue
 						}
+					case "style":
+						cleanSt := sanitizeEmailInlineStyle(a.Val)
+						if cleanSt == "" {
+							continue
+						}
+						a.Val = cleanSt
 					case "srcset":
 						if !isSafeEmailSrcset(a.Val) {
 							continue
@@ -931,6 +1245,28 @@ func sanitizeDOMNode(n *html.Node) {
 					kept = append(kept, a)
 				}
 				c.Attr = kept
+			}
+			if tag == "style" {
+				var cssBuf strings.Builder
+				for sc := c.FirstChild; sc != nil; sc = sc.NextSibling {
+					if sc.Type == html.TextNode {
+						cssBuf.WriteString(sc.Data)
+					}
+				}
+				cleanCSS := sanitizeEmailCSSBlock(cssBuf.String())
+				for sc := c.FirstChild; sc != nil; {
+					sNext := sc.NextSibling
+					c.RemoveChild(sc)
+					sc = sNext
+				}
+				if cleanCSS == "" {
+					n.RemoveChild(c)
+					c = next
+					continue
+				}
+				c.AppendChild(&html.Node{Type: html.TextNode, Data: cleanCSS})
+				c = next
+				continue
 			}
 			sanitizeDOMNode(c)
 		case html.CommentNode:
@@ -1834,26 +2170,53 @@ func BuildLocalSummary(msg *Message) (points []string, replies []string) {
 	return points, replies
 }
 
-// ExtractEmailHTMLFragment 清理脚本并剥离外层 <!doctype>/<html>/<head>/<body> 壳，
-// 同时完整保留原邮件的 <style> 样式块与正文 DOM（含复杂表格、合并单元格与列表排版），便于无损嵌入回复/转发 HTML。
+// ExtractEmailHTMLFragment 基于 DOM 解析清理脚本并剥离外层 <!doctype>/<html>/<head>/<body> 壳，
+// 同时完整保留原邮件的安全 <style> 样式块与正文 DOM（含复杂表格、合并单元格与列表排版），彻底避免正则切割导致的绕过风险。
 func ExtractEmailHTMLFragment(rawHTML string) (styles string, body string) {
-	clean := strings.TrimSpace(SanitizeHTML(rawHTML))
-	if clean == "" {
+	if strings.TrimSpace(rawHTML) == "" {
 		return "", ""
 	}
-	styleMatches := reStyleBlock.FindAllString(clean, -1)
-	if len(styleMatches) > 0 {
-		styles = strings.Join(styleMatches, "\n")
+	skeleton, spans := maskLargeBitmapDataURIs(rawHTML)
+	doc, err := html.Parse(strings.NewReader(skeleton))
+	if err != nil {
+		return "", stdhtml.EscapeString(strings.TrimSpace(rawHTML))
 	}
-	if m := reBodyExtract.FindStringSubmatch(clean); len(m) == 2 {
-		body = strings.TrimSpace(m[1])
-		// 移除 body 内部重复的 <style>（已统一提取到 styles）
-		body = strings.TrimSpace(reStyleBlock.ReplaceAllString(body, ""))
-		return styles, body
+	sanitizeDOMNode(doc)
+
+	var styleNodes []*html.Node
+	var collectStyles func(*html.Node)
+	collectStyles = func(n *html.Node) {
+		for c := n.FirstChild; c != nil; {
+			next := c.NextSibling
+			if c.Type == html.ElementNode && strings.EqualFold(c.Data, "style") {
+				n.RemoveChild(c)
+				styleNodes = append(styleNodes, c)
+			} else {
+				collectStyles(c)
+			}
+			c = next
+		}
 	}
-	body = reHeadBlock.ReplaceAllString(clean, "")
-	body = reStyleBlock.ReplaceAllString(body, "")
-	body = strings.TrimSpace(reHTMLShell.ReplaceAllString(body, ""))
+	collectStyles(doc)
+
+	if len(styleNodes) > 0 {
+		var styleBuf bytes.Buffer
+		for i, sn := range styleNodes {
+			if i > 0 {
+				styleBuf.WriteByte('\n')
+			}
+			_ = html.Render(&styleBuf, sn)
+		}
+		styles = strings.TrimSpace(unmaskLargeBitmapDataURIs(styleBuf.String(), spans))
+	}
+
+	var bodyBuf bytes.Buffer
+	if bodyNode := findHTMLNode(doc, "body"); bodyNode != nil {
+		for c := bodyNode.FirstChild; c != nil; c = c.NextSibling {
+			_ = html.Render(&bodyBuf, c)
+		}
+	}
+	body = strings.TrimSpace(unmaskLargeBitmapDataURIs(bodyBuf.String(), spans))
 	return styles, body
 }
 

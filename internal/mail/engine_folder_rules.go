@@ -328,10 +328,13 @@ func (e *Engine) RenameFolder(ctx context.Context, accountID, oldFolderID, newNa
 		e.folderPages[newKey] = pg
 	}
 
-	// 3. 同步更新内存中属于旧文件夹的邮件（FolderIDs 与 RemoteID 的文件夹前缀）
+	// 3. 同步更新内存中属于旧文件夹的邮件（FolderIDs、RemoteID 与主键 ID 前缀，避免后续同步产生重复条目）
 	msgs := e.messages[accountID]
 	oldRemotePrefix := oldFolderID + "\x00"
 	newRemotePrefix := renamed.ID + "\x00"
+	oldIDPrefix := accountID + ":" + oldFolderID + ":"
+	newIDPrefix := accountID + ":" + renamed.ID + ":"
+	var idRenames []messageIDRename
 	for i := range msgs {
 		touched := false
 		for j, fid := range msgs[i].FolderIDs {
@@ -347,7 +350,24 @@ func (e *Engine) RenameFolder(ctx context.Context, accountID, oldFolderID, newNa
 			msgs[i].RemoteID = newRemotePrefix + strings.TrimPrefix(msgs[i].RemoteID, oldRemotePrefix)
 			touched = true
 		}
-		if touched {
+		if strings.HasPrefix(msgs[i].ID, oldIDPrefix) {
+			oldID := msgs[i].ID
+			newID := newIDPrefix + strings.TrimPrefix(oldID, oldIDPrefix)
+			msgs[i].ID = newID
+			if msgs[i].BodyHTMLRef != "" {
+				msgs[i].BodyHTMLRef = formatSQLiteBodyRef(newID, msgs[i].BodyHTMLBytes)
+			}
+			if msgs[i].BodyTextRef != "" {
+				msgs[i].BodyTextRef = formatSQLiteTextRef(newID, msgs[i].BodyTextBytes)
+			}
+			idRenames = append(idRenames, messageIDRename{
+				OldID:     oldID,
+				NewID:     newID,
+				RemoteID:  msgs[i].RemoteID,
+				FolderIDs: append([]string(nil), msgs[i].FolderIDs...),
+			})
+			touched = true
+		} else if touched {
 			updatedMsgs = append(updatedMsgs, msgs[i])
 		}
 	}
@@ -370,6 +390,9 @@ func (e *Engine) RenameFolder(ctx context.Context, accountID, oldFolderID, newNa
 	if e.db != nil {
 		if len(foldersToSave) > 0 {
 			_ = e.db.ReplaceAccountFolders(accountID, foldersToSave)
+		}
+		if len(idRenames) > 0 {
+			_ = e.db.RenameMessageIDs(idRenames)
 		}
 		if len(updatedMsgs) > 0 {
 			_ = e.db.UpsertMessages(updatedMsgs)
@@ -503,17 +526,16 @@ func (e *Engine) MoveMessages(ctx context.Context, accountID string, msgs []Mess
 	var movedRemoteIDs []string
 	if mp, ok := prov.(moveBatchProvider); ok {
 		movedRemoteIDs, err = mp.MoveBatch(ctx, remoteIDs, destFolderID)
-		if err != nil {
-			return len(movedRemoteIDs), err
-		}
 	} else {
 		return 0, errors.New("当前邮箱类型暂不支持云端移动邮件")
 	}
-
-	if len(movedRemoteIDs) == 0 {
-		return 0, nil
+	// 即使分批移动中途报错，也必须同步已成功移走的邮件状态，避免本地缓存与云端失步
+	if len(movedRemoteIDs) > 0 {
+		e.applyMovedMessagesLocally(accountID, movedRemoteIDs, destFolderID, srcBoxes)
 	}
-	e.applyMovedMessagesLocally(accountID, movedRemoteIDs, destFolderID, srcBoxes)
+	if err != nil {
+		return len(movedRemoteIDs), err
+	}
 	return len(movedRemoteIDs), nil
 }
 
@@ -586,14 +608,14 @@ func (e *Engine) ApplyAutoMoveRule(ctx context.Context, rule AutoMoveRule) (int,
 	}
 
 	movedRemoteIDs, err := sp.SearchAndMove(ctx, "INBOX", rule.TargetFolderID, rule)
-	if err != nil {
-		return len(movedRemoteIDs), err
-	}
 	if len(movedRemoteIDs) > 0 {
 		e.applyMovedMessagesLocally(rule.AccountID, movedRemoteIDs, rule.TargetFolderID, map[string]struct{}{"INBOX": {}})
 		if rule.ID != "" {
 			e.incrementRuleMatches(map[string]int{rule.ID: len(movedRemoteIDs)})
 		}
+	}
+	if err != nil {
+		return len(movedRemoteIDs), err
 	}
 	return len(movedRemoteIDs), nil
 }

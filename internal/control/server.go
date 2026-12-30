@@ -152,7 +152,10 @@ func StartServer(eng *mail.Engine, opts ServerOptions) (*Server, error) {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	if err := s.writeRuntimeFile(); err != nil {
+	s.mu.Lock()
+	err = s.writeRuntimeFileLocked()
+	s.mu.Unlock()
+	if err != nil {
 		_ = ln.Close()
 		return nil, err
 	}
@@ -205,13 +208,12 @@ func (s *Server) SetMode(mode string) error {
 		return s.Close()
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.closed {
-		s.mu.Unlock()
 		return errors.New("本地控制服务已关闭")
 	}
 	s.mode = norm
-	s.mu.Unlock()
-	return s.writeRuntimeFile()
+	return s.writeRuntimeFileLocked()
 }
 
 // Close 立即停止监听并删除 plume.run.json（确保仅清理本进程写入的发现文件）。
@@ -227,15 +229,13 @@ func (s *Server) Close() error {
 	s.closed = true
 	s.mode = store.CLIAccessOff
 	srv := s.httpSrv
-	rtPath := s.runtimePath
-	token := s.token
-	s.mu.Unlock()
-
-	if rtPath != "" {
-		if cur, err := readRuntimeFile(rtPath); err == nil && cur.Token == token {
-			_ = os.Remove(rtPath)
+	if s.runtimePath != "" {
+		if cur, err := readRuntimeFile(s.runtimePath); err == nil && cur.Token == s.token {
+			_ = os.Remove(s.runtimePath)
 		}
 	}
+	s.mu.Unlock()
+
 	if srv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -245,8 +245,8 @@ func (s *Server) Close() error {
 	return nil
 }
 
-func (s *Server) writeRuntimeFile() error {
-	if strings.TrimSpace(s.runtimePath) == "" {
+func (s *Server) writeRuntimeFileLocked() error {
+	if strings.TrimSpace(s.runtimePath) == "" || s.closed {
 		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(s.runtimePath), 0o700); err != nil {
@@ -256,7 +256,7 @@ func (s *Server) writeRuntimeFile() error {
 		PID:       os.Getpid(),
 		Addr:      s.addr,
 		Token:     s.token,
-		Mode:      s.Mode(),
+		Mode:      s.mode,
 		Version:   version.Version,
 		StartedAt: time.Now().Unix(),
 	}
@@ -303,6 +303,11 @@ func (s *Server) notifyChanged() {
 
 func (s *Server) withAuth(requireOrganize bool, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// 本地 CLI 客户端不携带浏览器 Origin；显式拦截跨站浏览器请求作为纵深防御
+		if strings.TrimSpace(r.Header.Get("Origin")) != "" {
+			writeErrorJSON(w, http.StatusForbidden, "禁止携带浏览器 Origin 访问本地控制接口")
+			return
+		}
 		auth := strings.TrimSpace(r.Header.Get("Authorization"))
 		const prefix = "Bearer "
 		if !strings.HasPrefix(auth, prefix) {
@@ -603,6 +608,9 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	all := s.eng.AllMessages()
 	filtered := make([]mail.Message, 0, min(len(all), limit))
 	for _, msg := range all {
+		if isCLIDraftMessage(msg) {
+			continue
+		}
 		if _, ok := acctAllowed[msg.AccountID]; !ok {
 			continue
 		}
@@ -699,6 +707,9 @@ func (s *Server) handleSearchMessages(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			for _, msg := range msgs {
+				if isCLIDraftMessage(msg) {
+					continue
+				}
 				if _, dup := seen[msg.ID]; dup {
 					continue
 				}
@@ -713,6 +724,9 @@ func (s *Server) handleSearchMessages(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, msg := range s.eng.AllMessages() {
+			if isCLIDraftMessage(msg) {
+				continue
+			}
 			if _, ok := acctMap[msg.AccountID]; !ok {
 				continue
 			}
@@ -947,6 +961,15 @@ func (s *Server) handleMoveMessages(w http.ResponseWriter, r *http.Request) {
 			writeErrorJSON(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		role := s.folderRoleForID(acctID, destID)
+		if role == mail.RoleDrafts {
+			writeErrorJSON(w, http.StatusForbidden, "CLI 禁止将邮件移动到草稿箱")
+			return
+		}
+		if role == mail.RoleTrash {
+			writeErrorJSON(w, http.StatusBadRequest, "移动到废纸篓请使用 plume trash 命令")
+			return
+		}
 		destByAcct[acctID] = destID
 	}
 
@@ -1158,9 +1181,27 @@ func (s *Server) handleTrashMessages(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, http.StatusNotFound, "未匹配到任何有效邮件 ID")
 		return
 	}
+	// 安全红线：CLI 严禁永久删除；对已在废纸篓的邮件必须拦截，避免 IMAP TrashBatch 触发 EXPUNGE
+	eligible := make([]mail.Message, 0, len(msgs))
+	var skippedTrash []string
+	for _, m := range msgs {
+		if isCLITrashMessage(m) {
+			skippedTrash = append(skippedTrash, m.ID)
+			continue
+		}
+		eligible = append(eligible, m)
+	}
+	if len(eligible) == 0 {
+		writeErrorJSON(w, http.StatusBadRequest, "所选邮件已在废纸篓中；CLI 禁止永久删除操作")
+		return
+	}
+	var errs []string
+	if len(skippedTrash) > 0 {
+		errs = append(errs, fmt.Sprintf("已跳过 %d 封已在废纸篓中的邮件（CLI 禁止永久删除）", len(skippedTrash)))
+	}
 	if req.DryRun {
-		preview := make([]ActionPreviewItem, 0, len(msgs))
-		for _, m := range msgs {
+		preview := make([]ActionPreviewItem, 0, len(eligible))
+		for _, m := range eligible {
 			preview = append(preview, ActionPreviewItem{
 				ID:         m.ID,
 				Account:    s.accountEmailByID(m.AccountID),
@@ -1174,20 +1215,22 @@ func (s *Server) handleTrashMessages(w http.ResponseWriter, r *http.Request) {
 			DryRun:   true,
 			Matched:  len(preview),
 			NotFound: notFound,
+			Errors:   errs,
 			Preview:  preview,
 		})
 		return
 	}
 
-	succeeded, failed, _ := s.eng.TrashMessagesBatch(r.Context(), msgs, nil)
+	succeeded, failed, _ := s.eng.TrashMessagesBatch(r.Context(), eligible, nil)
 	s.notifyChanged()
-	log.Printf("[control] cli trash 完成 (matched=%d, succeeded=%d, failed=%d)", len(msgs), succeeded, failed)
+	log.Printf("[control] cli trash 完成 (matched=%d, succeeded=%d, failed=%d, skippedTrash=%d)", len(eligible), succeeded, failed, len(skippedTrash))
 	writeJSON(w, http.StatusOK, ActionResult{
 		Action:    "trash",
-		Matched:   len(msgs),
+		Matched:   len(eligible),
 		Succeeded: succeeded,
 		Failed:    failed,
 		NotFound:  notFound,
+		Errors:    errs,
 	})
 }
 
@@ -1474,9 +1517,32 @@ func (s *Server) messageMatchesFolder(msg mail.Message, folderQuery string) bool
 	return false
 }
 
+func isCLIDraftMessage(m mail.Message) bool {
+	return m.IsLocalDraft() || m.FolderRole == mail.RoleDrafts
+}
+
+func isCLITrashMessage(m mail.Message) bool {
+	return m.Deleted || m.FolderRole == mail.RoleTrash
+}
+
+func (s *Server) folderRoleForID(accountID, folderID string) mail.FolderRole {
+	for _, f := range s.eng.FoldersFor(accountID) {
+		if strings.EqualFold(f.ID, folderID) {
+			return f.Role
+		}
+	}
+	if role, ok := parseFolderRoleAlias(folderID); ok {
+		return role
+	}
+	return mail.RoleCustom
+}
+
 func (s *Server) findMessageByID(id string) (mail.Message, bool) {
 	for _, m := range s.eng.AllMessages() {
 		if m.ID == id {
+			if isCLIDraftMessage(m) {
+				return mail.Message{}, false
+			}
 			return m, true
 		}
 	}
@@ -1486,6 +1552,9 @@ func (s *Server) findMessageByID(id string) (mail.Message, bool) {
 func (s *Server) resolveMessagesByIDs(ids []string) ([]mail.Message, []string) {
 	byID := map[string]mail.Message{}
 	for _, m := range s.eng.AllMessages() {
+		if isCLIDraftMessage(m) {
+			continue
+		}
 		byID[m.ID] = m
 	}
 	seen := map[string]struct{}{}

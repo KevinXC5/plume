@@ -42,20 +42,32 @@ func installPlatform(opts Options) (Status, error) {
 	shimPath := filepath.Join(dir, winCmdShimFileName)
 	changed := false
 
-	wantShim := buildWindowsCmdShim(dir, exe)
-	oldShim, err := os.ReadFile(shimPath)
-	if err == nil && !isOwnWindowsShim(string(oldShim), exe) {
-		return Status{}, fmt.Errorf("%s 已存在且不是 Plume 命令行脚本，已跳过覆盖", shimPath)
-	}
-	if err != nil || string(oldShim) != wantShim {
-		if werr := os.WriteFile(shimPath, []byte(wantShim), 0o644); werr != nil {
-			return Status{}, fmt.Errorf("写入 %s 失败: %w", shimPath, werr)
+	var oldShim []byte
+	prevPathOwned := false
+	if fi, lerr := os.Lstat(shimPath); lerr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
+			return Status{}, fmt.Errorf("%s 为符号链接或目录，已跳过覆盖", shimPath)
 		}
-		changed = true
+		raw, rerr := os.ReadFile(shimPath)
+		if rerr != nil {
+			return Status{}, fmt.Errorf("读取已有 %s 失败: %w", shimPath, rerr)
+		}
+		if !isOwnWindowsShim(string(raw), exe) {
+			return Status{}, fmt.Errorf("%s 已存在且不是 Plume 命令行脚本，已跳过覆盖", shimPath)
+		}
+		oldShim = raw
+		prevPathOwned = windowsShimOwnsPATH(string(raw))
+	} else if !os.IsNotExist(lerr) {
+		return Status{}, fmt.Errorf("检查 %s 失败: %w", shimPath, lerr)
 	}
 
 	pathAdded, err := ensureWindowsUserPATH(dir)
 	if err != nil {
+		wantShim := buildWindowsCmdShim(dir, exe, prevPathOwned)
+		if len(oldShim) == 0 || string(oldShim) != wantShim {
+			_ = os.WriteFile(shimPath, []byte(wantShim), 0o644)
+			changed = true
+		}
 		return Status{
 			Installed:  true,
 			LinkPath:   shimPath,
@@ -64,6 +76,14 @@ func installPlatform(opts Options) (Status, error) {
 			Changed:    changed,
 			Detail:     fmt.Sprintf("%s（更新用户 PATH 失败: %v）", shimPath, err),
 		}, err
+	}
+	pathOwned := prevPathOwned || pathAdded
+	wantShim := buildWindowsCmdShim(dir, exe, pathOwned)
+	if len(oldShim) == 0 || string(oldShim) != wantShim {
+		if werr := os.WriteFile(shimPath, []byte(wantShim), 0o644); werr != nil {
+			return Status{}, fmt.Errorf("写入 %s 失败: %w", shimPath, werr)
+		}
+		changed = true
 	}
 	if pathAdded {
 		changed = true
@@ -114,13 +134,19 @@ func uninstallPlatform(opts Options) (Status, error) {
 	removed := false
 	var removedPath string
 	for _, shimPath := range candidates {
+		fi, lerr := os.Lstat(shimPath)
+		if lerr != nil || fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
+			continue
+		}
 		raw, err := os.ReadFile(shimPath)
 		if err != nil {
 			continue
 		}
-		if !isOwnWindowsShim(string(raw), exe) {
+		content := string(raw)
+		if !isOwnWindowsShim(content, exe) {
 			continue
 		}
+		ownsPath := windowsShimOwnsPATH(content)
 		if err := os.Remove(shimPath); err != nil && !os.IsNotExist(err) {
 			return Status{}, fmt.Errorf("移除 %s 失败: %w", shimPath, err)
 		}
@@ -128,8 +154,11 @@ func uninstallPlatform(opts Options) (Status, error) {
 		if removedPath == "" {
 			removedPath = shimPath
 		}
-		if pathRemoved, rerr := removeWindowsUserPATH(filepath.Dir(shimPath)); rerr == nil && pathRemoved {
-			broadcastEnvironmentChange()
+		// 仅移除明确由 Plume 添加的用户 PATH 项，避免误删用户原本的共享工具目录
+		if ownsPath {
+			if pathRemoved, rerr := removeWindowsUserPATH(filepath.Dir(shimPath)); rerr == nil && pathRemoved {
+				broadcastEnvironmentChange()
+			}
 		}
 	}
 
@@ -168,6 +197,12 @@ func detectPlatform(opts Options) Status {
 	if shimPath == "" {
 		return Status{Installed: false, Detail: "未安装 plume 命令行入口"}
 	}
+	if fi, lerr := os.Lstat(shimPath); lerr != nil || fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
+		return Status{
+			Installed: false,
+			Detail:    "未安装 plume 命令行入口",
+		}
+	}
 	raw, err := os.ReadFile(shimPath)
 	if err != nil || !isOwnWindowsShim(string(raw), exe) {
 		return Status{
@@ -191,11 +226,29 @@ func detectPlatform(opts Options) Status {
 	}
 }
 
-func buildWindowsCmdShim(shimDir, exePath string) string {
-	if strings.EqualFold(filepath.Clean(shimDir), filepath.Clean(filepath.Dir(exePath))) {
-		return fmt.Sprintf("@echo off\r\n%s\r\n\"%%~dp0%s\" %%*\r\n", winCmdShimMarker, filepath.Base(exePath))
+const winCmdShimPathOwnedMarker = "REM plume-path-added=1"
+
+func escapeCmdPercent(s string) string {
+	return strings.ReplaceAll(s, "%", "%%")
+}
+
+func buildWindowsCmdShim(shimDir, exePath string, pathOwned bool) string {
+	var b strings.Builder
+	b.WriteString("@echo off\r\n")
+	b.WriteString(winCmdShimMarker + "\r\n")
+	if pathOwned {
+		b.WriteString(winCmdShimPathOwnedMarker + "\r\n")
 	}
-	return fmt.Sprintf("@echo off\r\n%s\r\n\"%s\" %%*\r\n", winCmdShimMarker, exePath)
+	if strings.EqualFold(filepath.Clean(shimDir), filepath.Clean(filepath.Dir(exePath))) {
+		fmt.Fprintf(&b, "\"%%~dp0%s\" %%*\r\n", escapeCmdPercent(filepath.Base(exePath)))
+	} else {
+		fmt.Fprintf(&b, "\"%s\" %%*\r\n", escapeCmdPercent(exePath))
+	}
+	return b.String()
+}
+
+func windowsShimOwnsPATH(content string) bool {
+	return strings.Contains(strings.ToLower(content), strings.ToLower(winCmdShimPathOwnedMarker))
 }
 
 func isOwnWindowsShim(content, exePath string) bool {
@@ -203,11 +256,19 @@ func isOwnWindowsShim(content, exePath string) bool {
 	if strings.Contains(low, strings.ToLower(winCmdShimMarker)) {
 		return true
 	}
-	if strings.Contains(low, "plume.exe") {
-		return true
+	lines := 0
+	for _, line := range strings.Split(strings.ReplaceAll(low, "\r\n", "\n"), "\n") {
+		if strings.TrimSpace(line) != "" {
+			lines++
+		}
 	}
-	if exePath != "" && strings.Contains(low, strings.ToLower(filepath.Base(exePath))) && strings.Contains(low, "plume") {
-		return true
+	if lines <= 4 && strings.HasPrefix(strings.TrimSpace(low), "@echo off") && strings.Contains(low, "%*") {
+		if strings.Contains(low, "plume.exe") {
+			return true
+		}
+		if exePath != "" && strings.Contains(low, strings.ToLower(filepath.Base(exePath))) && strings.Contains(low, "plume") {
+			return true
+		}
 	}
 	return false
 }

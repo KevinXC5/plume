@@ -75,6 +75,8 @@ type bgRuntimeSnapshot struct {
 	NotifyPreview      bool
 	NotifySound        bool
 	IsSmartisan        bool
+	IsDemoMode         bool
+	UpdatePolicy       string
 }
 
 // MailModel 为 Plume 客户端完整响应式状态中心（单次挂载 + 细粒度信号驱动）。
@@ -216,9 +218,11 @@ type MailModel struct {
 	aiProvider        *myui.Signal[string]
 	aiBaseURL         *myui.Signal[string]
 	aiModel           *myui.Signal[string]
-	aiAPIKeyInput     *myui.Signal[string] // 表单临时输入，不回显旧 key
-	aiShowAPIKey      *myui.Signal[bool]
-	aiKeyConfigured   *myui.Signal[bool]
+	aiAPIKeyInput       *myui.Signal[string] // 表单临时输入，不回显旧 key
+	aiShowAPIKey        *myui.Signal[bool]
+	aiKeyConfigured     *myui.Signal[bool]
+	aiKeyRevealedOrigin string // 点击眼睛回填密钥时对应的来源标识，防止修改 Base URL 后跨来源泄露
+	aiKeyRevealedValue  string
 	aiLanguage        *myui.Signal[string] // "auto" | "zh" | "en"
 	aiStyle           *myui.Signal[string] // "concise" | "detailed" | "action"
 	aiAutoSummary     *myui.Signal[bool]
@@ -353,12 +357,15 @@ type MailModel struct {
 	composeReferences     *myui.Signal[string]
 	composeThreadID       *myui.Signal[string]
 	composeSending        *myui.Signal[bool]
+	composeClosing        bool // 发信/存草稿成功后的短暂延迟关窗窗口期，严禁重复提交
 	composeSigEnabled     *myui.Signal[bool]
 	composeSigText        *myui.Signal[string]
 	composeAttachments    *myui.Signal[[]mail.OutgoingAttachment]
 	composeDraftSource    *mail.Message
 	draftAttachmentStatus *myui.Signal[string]
 	draftMissing          *myui.Signal[[]draftAttachment]
+	draftRetryMu          sync.Mutex
+	draftRetryCancel      context.CancelFunc
 
 	// 邮箱账号管理大弹窗（左侧账号列表 + 右侧编辑/新建配置）
 	manageAccountsOpen *myui.Signal[bool]
@@ -1079,6 +1086,8 @@ func (m *MailModel) refreshBgSnapshot() {
 		NotifyPreview:      m.notifyPreview.Peek(),
 		NotifySound:        m.notifySound.Peek(),
 		IsSmartisan:        m.IsSmartisanPeek(),
+		IsDemoMode:         m.isDemoMode.Peek(),
+		UpdatePolicy:       m.updatePolicy.Peek(),
 	}
 	m.bgSnap.Store(snap)
 }
@@ -2462,6 +2471,8 @@ func (m *MailModel) SelectAIProvider(id string) {
 	m.aiTesting.Set(false)
 	m.aiAPIKeyInput.Set("")
 	m.aiShowAPIKey.Set(false)
+	m.aiKeyRevealedOrigin = ""
+	m.aiKeyRevealedValue = ""
 	configured := isLocalAIBaseURL(nextBaseURL)
 	if !configured && m.engine != nil && !m.isDemoMode.Peek() {
 		configured = loadSavedAIKeyFor(m.engine.Store(), preset.ID, nextBaseURL, false) != ""
@@ -2574,7 +2585,13 @@ func (m *MailModel) SetSyncLimit(limit int) {
 func (m *MailModel) SaveAIConfig() {
 	baseURL := strings.TrimSpace(m.aiBaseURL.Peek())
 	model := strings.TrimSpace(m.aiModel.Peek())
+	provider := m.aiProvider.Peek()
+	m.clearRevealedAIKeyIfStale(provider, baseURL)
 	newKey := strings.TrimSpace(m.aiAPIKeyInput.Peek())
+	// 若输入框仅包含点击眼睛回填的同源已保存密钥，则视为未修改，避免误覆盖
+	if newKey != "" && m.aiKeyRevealedOrigin == aiKeySecretName(provider, baseURL) && newKey == m.aiKeyRevealedValue {
+		newKey = ""
+	}
 
 	m.aiBaseURL.Set(baseURL)
 	m.aiModel.Set(model)
@@ -2586,7 +2603,6 @@ func (m *MailModel) SaveAIConfig() {
 		return
 	}
 
-	provider := m.aiProvider.Peek()
 	keyName := aiKeySecretName(provider, baseURL)
 	if newKey != "" {
 		if m.engine != nil && !m.isDemoMode.Peek() {
@@ -2598,16 +2614,21 @@ func (m *MailModel) SaveAIConfig() {
 		m.aiKeyConfigured.Set(true)
 		m.aiAPIKeyInput.Set("")
 		m.aiShowAPIKey.Set(false)
+		m.aiKeyRevealedOrigin = ""
+		m.aiKeyRevealedValue = ""
 	} else if isLocalAIBaseURL(baseURL) {
 		m.aiKeyConfigured.Set(true)
+		m.clearAIKeyDraft()
 	} else if m.engine != nil && !m.isDemoMode.Peek() {
 		if loadSavedAIKeyFor(m.engine.Store(), provider, baseURL, false) != "" {
 			m.aiKeyConfigured.Set(true)
 		} else {
 			m.aiKeyConfigured.Set(false)
 		}
+		m.clearAIKeyDraft()
 	} else {
 		m.aiKeyConfigured.Set(false)
+		m.clearAIKeyDraft()
 	}
 
 	m.setSavedAIConfig(provider, baseURL, model)
@@ -2619,15 +2640,28 @@ func (m *MailModel) SaveAIConfig() {
 
 // TestAIConnection 使用当前表单配置测试 AI 接口连通性并反馈结果。
 func (m *MailModel) TestAIConnection() {
+	savedProv, savedURL, savedMod, _ := m.snapshotSavedAIConfig()
+	prov := strings.TrimSpace(savedProv)
+	baseURL := strings.TrimSpace(savedURL)
+	model := strings.TrimSpace(savedMod)
+	if prov == "" {
+		prov = m.aiProvider.Peek()
+	}
+	if baseURL == "" {
+		baseURL = strings.TrimSpace(m.aiBaseURL.Peek())
+	}
+	if model == "" {
+		model = strings.TrimSpace(m.aiModel.Peek())
+	}
 	cfg := ai.Config{
-		Provider:     m.aiProvider.Peek(),
-		BaseURL:      strings.TrimSpace(m.aiBaseURL.Peek()),
-		Model:        strings.TrimSpace(m.aiModel.Peek()),
+		Provider:     prov,
+		BaseURL:      baseURL,
+		Model:        model,
 		Language:     m.aiLanguage.Peek(),
 		Style:        m.aiStyle.Peek(),
 		CustomPrompt: strings.TrimSpace(m.aiCustomPrompt.Peek()),
 	}
-	apiKey := m.resolvedAIKey()
+	apiKey := m.resolvedSavedAIKeyFor(cfg.Provider, cfg.BaseURL)
 
 	if cfg.BaseURL == "" || cfg.Model == "" {
 		m.aiTestErr.Set("请填写完整的接口地址和模型名称")
@@ -2693,15 +2727,28 @@ func (m *MailModel) fetchAISummaryForSelected(force bool) {
 			return
 		}
 	}
+	savedProv, savedURL, savedMod, _ := m.snapshotSavedAIConfig()
+	prov := strings.TrimSpace(savedProv)
+	baseURL := strings.TrimSpace(savedURL)
+	model := strings.TrimSpace(savedMod)
+	if prov == "" {
+		prov = m.aiProvider.Peek()
+	}
+	if baseURL == "" {
+		baseURL = strings.TrimSpace(m.aiBaseURL.Peek())
+	}
+	if model == "" {
+		model = strings.TrimSpace(m.aiModel.Peek())
+	}
 	cfg := ai.Config{
-		Provider:     m.aiProvider.Peek(),
-		BaseURL:      strings.TrimSpace(m.aiBaseURL.Peek()),
-		Model:        strings.TrimSpace(m.aiModel.Peek()),
+		Provider:     prov,
+		BaseURL:      baseURL,
+		Model:        model,
 		Language:     m.aiLanguage.Peek(),
 		Style:        m.aiStyle.Peek(),
 		CustomPrompt: strings.TrimSpace(m.aiCustomPrompt.Peek()),
 	}
-	apiKey := m.resolvedAIKey()
+	apiKey := m.resolvedSavedAIKeyFor(cfg.Provider, cfg.BaseURL)
 	if apiKey == "" && !isLocalAIBaseURL(cfg.BaseURL) {
 		m.aiSummaryErr.Set("请先在设置中配置 AI API Key")
 		return
@@ -2771,26 +2818,67 @@ func (m *MailModel) fetchAISummaryForSelected(force bool) {
 	}()
 }
 
+// clearRevealedAIKeyIfStale 检测用户修改 Base URL 后输入框中是否仍残留上一来源通过“显示密钥”自动回填的明文，若是则立即清除防止跨来源泄露。
+func (m *MailModel) clearRevealedAIKeyIfStale(provider, baseURL string) {
+	if m.aiKeyRevealedOrigin == "" {
+		return
+	}
+	curOrigin := aiKeySecretName(provider, baseURL)
+	if curOrigin == m.aiKeyRevealedOrigin {
+		return
+	}
+	if strings.TrimSpace(m.aiAPIKeyInput.Peek()) == m.aiKeyRevealedValue {
+		m.aiAPIKeyInput.Set("")
+	}
+	m.aiShowAPIKey.Set(false)
+	m.aiKeyRevealedOrigin = ""
+	m.aiKeyRevealedValue = ""
+}
+
+// clearAIKeyDraft 收起 API Key 明文展示并清空临时输入草稿，防止离开设置后明文滞留内存或跨来源串用。
+func (m *MailModel) clearAIKeyDraft() {
+	m.aiShowAPIKey.Set(false)
+	if m.aiAPIKeyInput.Peek() != "" {
+		m.aiAPIKeyInput.Set("")
+	}
+	m.aiKeyRevealedOrigin = ""
+	m.aiKeyRevealedValue = ""
+}
+
 // ToggleAIShowAPIKey 切换 API Key 明文/密文显示；
 // 若输入框为空但系统钥匙串已保存密钥，展开查看时自动回填展示，收起且未改动时恢复留空态。
 func (m *MailModel) ToggleAIShowAPIKey() {
+	provider := m.aiProvider.Peek()
+	baseURL := strings.TrimSpace(m.aiBaseURL.Peek())
+	m.clearRevealedAIKeyIfStale(provider, baseURL)
+
 	next := !m.aiShowAPIKey.Peek()
 	if next {
 		if strings.TrimSpace(m.aiAPIKeyInput.Peek()) == "" {
 			if saved := m.resolvedAIKey(); saved != "" {
 				m.aiAPIKeyInput.Set(saved)
+				m.aiKeyRevealedOrigin = aiKeySecretName(provider, baseURL)
+				m.aiKeyRevealedValue = saved
 			}
 		}
 		m.aiShowAPIKey.Set(true)
 		return
 	}
 	m.aiShowAPIKey.Set(false)
+	if m.aiKeyRevealedValue != "" && strings.TrimSpace(m.aiAPIKeyInput.Peek()) == m.aiKeyRevealedValue {
+		m.aiAPIKeyInput.Set("")
+		m.aiKeyRevealedOrigin = ""
+		m.aiKeyRevealedValue = ""
+		return
+	}
 	if m.engine != nil && !m.isDemoMode.Peek() {
-		saved := loadSavedAIKeyFor(m.engine.Store(), m.aiProvider.Peek(), m.aiBaseURL.Peek(), false)
+		saved := loadSavedAIKeyFor(m.engine.Store(), provider, baseURL, false)
 		if saved != "" && strings.TrimSpace(m.aiAPIKeyInput.Peek()) == saved {
 			m.aiAPIKeyInput.Set("")
 		}
 	}
+	m.aiKeyRevealedOrigin = ""
+	m.aiKeyRevealedValue = ""
 }
 
 // aiKeySecretName 将 AI API Key 按供应商与标准化服务来源（scheme://host）隔离存储，
@@ -2836,11 +2924,29 @@ func loadSavedAIKeyFor(st *store.Store, provider, baseURL string, migrateLegacy 
 }
 
 func (m *MailModel) resolvedAIKey() string {
+	provider := m.aiProvider.Peek()
+	baseURL := strings.TrimSpace(m.aiBaseURL.Peek())
+	m.clearRevealedAIKeyIfStale(provider, baseURL)
 	if typed := strings.TrimSpace(m.aiAPIKeyInput.Peek()); typed != "" {
 		return typed
 	}
 	if m.engine != nil && !m.isDemoMode.Peek() {
-		return loadSavedAIKeyFor(m.engine.Store(), m.aiProvider.Peek(), m.aiBaseURL.Peek(), false)
+		return loadSavedAIKeyFor(m.engine.Store(), provider, baseURL, false)
+	}
+	return ""
+}
+
+// resolvedSavedAIKeyFor 专用于后台邮件摘要，严格按已保存的供应商与来源读取密钥，不混用未保存表单草稿或跨来源明文。
+func (m *MailModel) resolvedSavedAIKeyFor(provider, baseURL string) string {
+	if m.engine != nil && !m.isDemoMode.Peek() {
+		if saved := loadSavedAIKeyFor(m.engine.Store(), provider, baseURL, false); saved != "" {
+			return saved
+		}
+	}
+	// 仅当无已保存密钥且当前表单指向完全同一来源、非跨来源残留时兜底读取输入值（兼容内存/演示态单测）
+	if aiKeySecretName(m.aiProvider.Peek(), m.aiBaseURL.Peek()) == aiKeySecretName(provider, baseURL) {
+		m.clearRevealedAIKeyIfStale(provider, baseURL)
+		return strings.TrimSpace(m.aiAPIKeyInput.Peek())
 	}
 	return ""
 }
@@ -3791,7 +3897,7 @@ func (m *MailModel) syncQuickViewRole(role mail.FolderRole, onlyAccountID string
 		return
 	}
 	m.beginRoleSyncOp(role)
-	limit := m.syncLimit.Peek()
+	limit := m.BackgroundSnapshot().SyncLimit
 	if limit <= 0 {
 		limit = 50
 	}
@@ -3868,7 +3974,7 @@ func (m *MailModel) syncCurrentFolderPageState() {
 
 func (m *MailModel) syncSpecificFolder(acctID, folderID string) {
 	m.beginFolderSyncOp(acctID, folderID)
-	limit := m.syncLimit.Peek()
+	limit := m.BackgroundSnapshot().SyncLimit
 	if limit <= 0 {
 		limit = 50
 	}
@@ -4699,8 +4805,14 @@ func (m *MailModel) OpenMessageByID(id string) {
 }
 
 func (m *MailModel) ArchiveMessage(id string) {
-	var target *mail.Message
+	var (
+		target        *mail.Message
+		prevFolderIDs []string
+		prevRole      mail.FolderRole
+	)
 	if !m.mutateMessage(id, func(e *mail.Message) {
+		prevFolderIDs = append([]string(nil), e.FolderIDs...)
+		prevRole = e.FolderRole
 		e.Archived = true
 		cp := *e
 		target = &cp
@@ -4708,21 +4820,59 @@ func (m *MailModel) ArchiveMessage(id string) {
 		return
 	}
 	m.ensureSelectionVisible()
+
+	// 串行化归档与撤销归档，并将云端返回的新 RemoteID 交给撤销协程，避免并发乱序与旧 INBOX UID 导致撤销失效
+	var (
+		archiveDone   = make(chan struct{})
+		archivedRID   string
+		archiveFailed bool
+	)
 	if target != nil && m.engine != nil && target.Provider != mail.ProviderDemo {
+		origAcctID := target.AccountID
+		origRID := target.RemoteID
 		go func() {
+			defer close(archiveDone)
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			_ = m.engine.Archive(ctx, target.AccountID, target.RemoteID)
+			newRID, err := m.engine.ArchiveWithResult(ctx, origAcctID, origRID)
+			if err != nil {
+				archiveFailed = true
+				log.Printf("[mail] 归档邮件失败 (%s): %s", target.ID, applog.Sanitize(err.Error()))
+				m.reloadFromEngine()
+				m.dispatch(func() {
+					m.Notify("归档失败：" + err.Error())
+				})
+				return
+			}
+			archivedRID = newRID
 		}()
+	} else {
+		close(archiveDone)
 	}
 	m.NotifyWithAction("邮件已归档", "撤销", func() {
-		m.mutateMessage(id, func(e *mail.Message) { e.Archived = false })
+		m.mutateMessage(id, func(e *mail.Message) {
+			e.Archived = false
+			e.FolderRole = prevRole
+			e.FolderIDs = prevFolderIDs
+		})
 		m.selectedID.Set(id)
 		if target != nil && m.engine != nil && target.Provider != mail.ProviderDemo {
+			acctID := target.AccountID
+			fallbackRID := target.RemoteID
+			msgID := target.MessageID
 			go func() {
+				<-archiveDone
+				if archiveFailed {
+					return
+				}
+				rid := archivedRID
+				if rid == "" {
+					rid = fallbackRID
+				}
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
-				_ = m.engine.Unarchive(ctx, target.AccountID, target.RemoteID)
+				_ = m.engine.UnarchiveWithHint(ctx, acctID, rid, msgID)
+				m.reloadFromEngine()
 			}()
 		}
 	})
@@ -4735,7 +4885,56 @@ func (m *MailModel) DeleteMessage(id string) {
 		prevFolderIDs []string
 		prevRole      mail.FolderRole
 		prevArchived  bool
+		wasInTrash    bool
 	)
+	for _, item := range m.messages.Peek() {
+		if item.ID == id {
+			wasInTrash = item.Deleted || item.FolderRole == mail.RoleTrash
+			break
+		}
+	}
+	if wasInTrash {
+		// 废纸篓内再次删除为不可逆永久清除，走彻底删除语义，不误弹无效的「撤销」提示
+		if !m.mutateMessage(id, func(e *mail.Message) {
+			cp := *e
+			target = &cp
+		}) {
+			return
+		}
+		cur := m.messages.Peek()
+		next := make([]mail.Message, 0, len(cur))
+		for _, item := range cur {
+			if item.ID != id {
+				next = append(next, item)
+			}
+		}
+		m.messages.Set(next)
+		m.selectNextAfterRemoval(snap, map[string]bool{id: true})
+		if target != nil && m.engine != nil && target.Provider != mail.ProviderDemo {
+			acctID, remoteID := target.AccountID, target.RemoteID
+			pendingTarget := []mail.Message{*target}
+			delSeq := m.engine.BeginPendingPermanentDelete(pendingTarget)
+			go func() {
+				defer m.engine.EndPendingDeletes(pendingTarget, delSeq)
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				_, err := m.engine.TrashWithResult(ctx, acctID, remoteID)
+				cancel()
+				if err != nil {
+					m.engine.EndPendingDeletes(pendingTarget, delSeq)
+					log.Printf("[mail] 彻底删除废纸篓邮件失败 (%s): %s", target.ID, applog.Sanitize(err.Error()))
+					m.reloadFromEngine()
+					m.dispatch(func() {
+						m.Notify("彻底删除失败：" + err.Error())
+					})
+					return
+				}
+				m.reloadFromEngine()
+			}()
+		}
+		m.Notify("已彻底删除邮件")
+		return
+	}
+
 	if !m.mutateMessage(id, func(e *mail.Message) {
 		prevFolderIDs = append([]string(nil), e.FolderIDs...)
 		prevRole = e.FolderRole
@@ -4754,16 +4953,29 @@ func (m *MailModel) DeleteMessage(id string) {
 		return
 	}
 	m.selectNextAfterRemoval(snap, map[string]bool{id: true})
+
+	origFolderID := "INBOX"
+	if len(prevFolderIDs) > 0 && strings.TrimSpace(prevFolderIDs[0]) != "" {
+		origFolderID = prevFolderIDs[0]
+	}
+	var (
+		trashDone   = make(chan struct{})
+		trashedRID  string
+		trashFailed bool
+		undoFlag    atomic.Bool
+	)
 	if target != nil && m.engine != nil && target.Provider != mail.ProviderDemo {
 		acctID, remoteID := target.AccountID, target.RemoteID
 		pendingTarget := []mail.Message{*target}
 		delSeq := m.engine.BeginPendingTrash(pendingTarget)
 		go func() {
+			defer close(trashDone)
 			defer m.engine.EndPendingDeletes(pendingTarget, delSeq)
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			err := m.engine.Trash(ctx, acctID, remoteID)
+			newRID, err := m.engine.TrashWithResult(ctx, acctID, remoteID)
 			cancel()
 			if err != nil {
+				trashFailed = true
 				m.engine.EndPendingDeletes(pendingTarget, delSeq)
 				log.Printf("[mail] 移至废纸篓失败 (%s): %s", target.ID, applog.Sanitize(err.Error()))
 				m.reloadFromEngine()
@@ -4772,10 +4984,16 @@ func (m *MailModel) DeleteMessage(id string) {
 				})
 				return
 			}
-			m.syncAccountTrashFolderSilent(acctID)
+			trashedRID = newRID
+			if !undoFlag.Load() {
+				m.syncAccountTrashFolderSilent(acctID)
+			}
 		}()
+	} else {
+		close(trashDone)
 	}
 	m.NotifyWithAction("已移至已删除", "撤销", func() {
+		undoFlag.Store(true)
 		m.mutateMessage(id, func(e *mail.Message) {
 			e.Deleted = false
 			e.Archived = prevArchived
@@ -4786,11 +5004,26 @@ func (m *MailModel) DeleteMessage(id string) {
 		m.selectedID.Set(id)
 		m.activeReaderID.Set(id)
 		if target != nil && m.engine != nil && target.Provider != mail.ProviderDemo {
-			m.engine.ClearPendingDelete(target.AccountID, target.RemoteID)
+			acctID := target.AccountID
+			origRID := target.RemoteID
+			msgID := target.MessageID
+			destBox := origFolderID
+			m.engine.ClearPendingDelete(acctID, origRID)
 			go func() {
+				// 等待云端 Trash 完成拿到最新 RemoteID 后再执行 Untrash，彻底消除竞态与旧 UID 空转
+				<-trashDone
+				if trashFailed {
+					return
+				}
+				rid := trashedRID
+				if rid == "" {
+					rid = origRID
+				}
+				m.engine.ClearPendingDelete(acctID, origRID)
+				m.engine.ClearPendingDelete(acctID, rid)
 				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 				defer cancel()
-				_ = m.engine.Untrash(ctx, target.AccountID, target.RemoteID)
+				_ = m.engine.UntrashToWithHint(ctx, acctID, rid, msgID, destBox)
 				m.reloadFromEngine()
 			}()
 		}
@@ -4801,7 +5034,8 @@ func (m *MailModel) syncAccountTrashFolderSilent(acctID string) {
 	if m.engine == nil || acctID == "" {
 		return
 	}
-	trashID := m.accountFolderIDByRole(acctID, mail.RoleTrash)
+	// 后台协程禁止访问 UI Signal m.foldersByAcct，统一从带锁的引擎读取废纸篓目录 ID
+	trashID := m.engine.FolderIDByRole(acctID, mail.RoleTrash)
 	if trashID == "" {
 		m.reloadFromEngine()
 		return
@@ -5600,13 +5834,12 @@ func (m *MailModel) searchRemoteInternal(manual bool) {
 			}
 			mu.Unlock()
 
-			// 每批远端命中立刻增量合并到列表，无需等待慢账号全部完成
-			msgs := m.engine.AllMessages()
+			// 每批远端命中经 reloadFromEngine 的版本防回滚通道同步列表，避免旧快照覆盖乐观已读/删信操作
+			m.reloadFromEngine()
 			m.dispatch(func() {
 				if !isCurrent() {
 					return
 				}
-				m.messages.Set(msgs)
 				m.remoteSearchQuery.Set(qLower)
 				m.remoteSearchField.Set(field)
 				m.remoteSearchHits.Set(snapHits)
@@ -5711,6 +5944,7 @@ func (m *MailModel) reloadFromEngine() {
 		if len(accts) == 0 {
 			if m.isDemoMode.Peek() {
 				m.isDemoMode.Set(false)
+				m.refreshBgSnapshot()
 			}
 			if len(m.accounts.Peek()) > 0 {
 				m.accounts.Set(nil)
@@ -5729,6 +5963,7 @@ func (m *MailModel) reloadFromEngine() {
 		wasDemo := m.isDemoMode.Peek()
 		if wasDemo {
 			m.isDemoMode.Set(false)
+			m.refreshBgSnapshot()
 		}
 		acctsChanged := !accountsEqual(m.accounts.Peek(), accts)
 		if acctsChanged {
@@ -5915,9 +6150,10 @@ func (m *MailModel) DeleteSelected() {
 	}
 }
 
-// CloseSettings 关闭设置弹窗，并复位邮箱账号页内编辑态与在途验证请求。
+// CloseSettings 关闭设置弹窗，并复位邮箱账号页内编辑态、AI 密钥明文草稿与在途验证请求。
 func (m *MailModel) CloseSettings() {
 	m.cancelPendingProxyTest()
+	m.clearAIKeyDraft()
 	if m.settingsAccountsMode.Peek() != "" {
 		m.cancelPendingIMAPOp()
 		m.settingsAccountsMode.Set("")
@@ -5925,8 +6161,11 @@ func (m *MailModel) CloseSettings() {
 	m.settingsOpen.Set(false)
 }
 
-// SelectSettingsTab 切换设置页分类，离开邮箱账号页内表单时自动复位状态。
+// SelectSettingsTab 切换设置页分类，离开邮箱账号或 AI 设置页时自动复位敏感表单状态。
 func (m *MailModel) SelectSettingsTab(tabID string) {
+	if tabID != "ai" {
+		m.clearAIKeyDraft()
+	}
 	if m.settingsAccountsMode.Peek() != "" {
 		m.cancelPendingIMAPOp()
 		m.settingsAccountsMode.Set("")
@@ -6659,6 +6898,19 @@ func (m *MailModel) RemoveAccount(acctID string) {
 		m.Notify("移除账号失败：" + err.Error())
 		return
 	}
+	// 清理指向已移除账号的视图过滤器与撰写发件人/草稿引用，防止残留失效目录或串号发信
+	if m.activeAccountID.Peek() == acctID {
+		m.activeAccountID.Set("")
+		if m.activeScope.Peek() == ScopeAccountFolder {
+			m.activeScope.Set(ScopeQuick)
+			m.activeView.Set(ViewAllInbox)
+			m.activeFolderID.Set("")
+			m.activeFolderTxt.Set("")
+		}
+	}
+	if m.composeDraftSource != nil && m.composeDraftSource.AccountID == acctID {
+		m.composeDraftSource = nil
+	}
 	m.reloadFromEngine()
 	if m.settingsAccountsMode.Peek() == "edit" {
 		m.cancelPendingIMAPOp()
@@ -6859,6 +7111,7 @@ func (m *MailModel) OpenReplyCompose(mode, presetBody string) {
 
 // PickComposeAttachments 打开系统原生文件选择器，为当前撰写/回复邮件添加本地附件。
 func (m *MailModel) PickComposeAttachments() {
+	opSessionID := m.composeSessionID
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 			Parent:   m.win,
@@ -6884,6 +7137,9 @@ func (m *MailModel) PickComposeAttachments() {
 			return
 		}
 		m.dispatch(func() {
+			if m.composeSessionID != opSessionID || !m.composeOpen.Peek() {
+				return
+			}
 			cur := append([]mail.OutgoingAttachment(nil), m.composeAttachments.Peek()...)
 			seen := map[string]bool{}
 			for _, a := range cur {
@@ -6898,6 +7154,22 @@ func (m *MailModel) PickComposeAttachments() {
 			m.composeAttachments.Set(cur)
 		})
 	}()
+}
+
+// CloseCompose 统一关闭撰写/回复弹窗并递增会话代际，立即作废未返回的快照、文件选择与草稿附件下载回调。
+func (m *MailModel) CloseCompose() {
+	m.onComposeClosed()
+	m.confirmSendPending.Set(false)
+	m.composeFromMenuOpen.Set(false)
+	m.CloseComposeContactPicker()
+	m.composeOpen.Set(false)
+}
+
+// onComposeClosed 供弹窗被任意方式关闭（含点击遮罩/Esc）时递增会话代际并取消在途草稿附件下载（不写 Signal）。
+func (m *MailModel) onComposeClosed() {
+	m.composeSessionID++
+	m.composeClosing = false
+	m.cancelDraftAttachmentRetry()
 }
 
 // RemoveComposeAttachment 从当前撰写/回复邮件中移除指定本地附件。
@@ -6952,7 +7224,7 @@ func (m *MailModel) ToggleComposeSignatureInline() {
 	fromID := m.resolveComposeFromID(m.composeFromID.Peek())
 	cfg, ok := m.AccountSignatureFor(fromID)
 	if !ok {
-		m.composeOpen.Set(false)
+		m.CloseCompose()
 		m.OpenSignatureSettings(fromID)
 		return
 	}
@@ -7897,7 +8169,9 @@ func (m *MailModel) CycleComposeAccount() {
 }
 
 func (m *MailModel) SendComposedEmail(asDraft bool) {
-	if m.composeSending.Peek() || m.draftAttachmentsBlocked() {
+	if m.composeSending.Peek() || m.composeClosing ||
+		m.composeSendState.Peek() == ActionSuccess || m.composeDraftState.Peek() == ActionSuccess ||
+		m.draftAttachmentsBlocked() {
 		return
 	}
 	toRaw := strings.TrimSpace(m.composeTo.Peek())
@@ -7921,7 +8195,8 @@ func (m *MailModel) SendComposedEmail(asDraft bool) {
 			defer cancel()
 			htmlStr, plainStr, ok := readSnap(ctx)
 			m.dispatch(func() {
-				if m.composeSessionID != opSessionID {
+				if m.composeSessionID != opSessionID || !m.composeOpen.Peek() {
+					m.composeSending.Set(false)
 					return
 				}
 				if ok {
@@ -7947,7 +8222,9 @@ func composeSendTimeout(attachments []mail.OutgoingAttachment) time.Duration {
 }
 
 func (m *MailModel) sendComposedEmailNow(asDraft bool) {
-	if m.composeSending.Peek() || m.draftAttachmentsBlocked() {
+	if m.composeSending.Peek() || m.composeClosing ||
+		m.composeSendState.Peek() == ActionSuccess || m.composeDraftState.Peek() == ActionSuccess ||
+		m.draftAttachmentsBlocked() {
 		return
 	}
 	toRaw := strings.TrimSpace(m.composeTo.Peek())
@@ -8019,7 +8296,7 @@ func (m *MailModel) sendComposedEmailNow(asDraft bool) {
 	toList := splitRecipients(toRaw)
 	ccList := splitRecipients(ccRaw)
 
-	fromID := m.composeFromID.Peek()
+	fromID := strings.TrimSpace(m.composeFromID.Peek())
 	accts := m.accounts.Peek()
 	var fromAcct mail.AccountConfig
 	for _, a := range accts {
@@ -8028,8 +8305,23 @@ func (m *MailModel) sendComposedEmailNow(asDraft bool) {
 			break
 		}
 	}
-	if fromAcct.ID == "" && len(accts) > 0 {
-		fromAcct = accts[0]
+	if fromAcct.ID == "" {
+		if fromID != "" {
+			// 原发件账号已被移除或失效时严禁静默回退 accts[0] 串号发信
+			m.Notify("原发件账号已移除或失效，请重新选择发件账号")
+			return
+		}
+		if len(accts) > 0 {
+			for _, a := range accts {
+				if a.IsDefault {
+					fromAcct = a
+					break
+				}
+			}
+			if fromAcct.ID == "" {
+				fromAcct = accts[0]
+			}
+		}
 	}
 
 	prevDraft := m.composeDraftSource
@@ -8051,6 +8343,10 @@ func (m *MailModel) sendComposedEmailNow(asDraft bool) {
 		m.composeOpen.Set(false)
 		m.resetComposeFields()
 		m.Notify(msgTxt)
+		return
+	}
+	if fromAcct.ID == "" {
+		m.Notify("请先添加邮箱账号后再发信")
 		return
 	}
 
@@ -8134,6 +8430,7 @@ func (m *MailModel) sendComposedEmailNow(asDraft bool) {
 				return
 			}
 			m.composeSending.Set(false)
+			m.composeClosing = true
 			if asDraft {
 				m.composeDraftState.Set(ActionSuccess)
 				m.Notify("草稿已保存到本机")
@@ -8142,6 +8439,7 @@ func (m *MailModel) sendComposedEmailNow(asDraft bool) {
 						if m.composeSessionID != opSessionID {
 							return
 						}
+						m.composeClosing = false
 						m.composeDraftState.Set(ActionIdle)
 						m.composeFromMenuOpen.Set(false)
 						m.composeOpen.Set(false)
@@ -8150,7 +8448,7 @@ func (m *MailModel) sendComposedEmailNow(asDraft bool) {
 				})
 				return
 			}
-			// 先将发送胶囊丝滑切换为翠绿「已发送」态停留 650ms，再柔和关闭撰写窗口
+			// 先将发送胶囊丝滑切换为翠绿「已发送」态停留 650ms，期间保持 composeClosing 防重入，再柔和关闭撰写窗口
 			m.composeSendState.Set(ActionSuccess)
 			m.Notify("邮件已发送至 " + strings.Join(toList, ", "))
 			time.AfterFunc(650*time.Millisecond, func() {
@@ -8158,6 +8456,7 @@ func (m *MailModel) sendComposedEmailNow(asDraft bool) {
 					if m.composeSessionID != opSessionID {
 						return
 					}
+					m.composeClosing = false
 					m.composeSendState.Set(ActionIdle)
 					m.composeFromMenuOpen.Set(false)
 					m.composeOpen.Set(false)
@@ -8211,7 +8510,13 @@ func (m *MailModel) DownloadAndOpenAttachment(msg mail.Message, att mail.Attachm
 }
 
 func sanitizeAttachmentFilename(raw string) string {
-	name := filepath.Base(strings.TrimSpace(raw))
+	stripped := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(raw))
+	name := filepath.Base(strings.ReplaceAll(stripped, "\\", "/"))
 	if name == "" || name == "." || name == ".." {
 		return "plume-attachment"
 	}
@@ -8227,7 +8532,7 @@ func sanitizeAttachmentFilename(raw string) string {
 		"|", "_",
 	)
 	clean := strings.TrimSpace(replacer.Replace(name))
-	if clean == "" || clean == "." {
+	if clean == "" || clean == "." || clean == ".." {
 		return "plume-attachment"
 	}
 	return clean
@@ -8626,7 +8931,11 @@ func (m *MailModel) bindUpdater(u *UpdateManager) {
 	m.applyUpdateStatus(st)
 
 	u.policyFn = func() string {
-		return m.updatePolicy.Peek()
+		// 后台更新检查定时协程通过原子快照读取更新策略，避免与主线程 Signal.Set 产生字符串数据竞争
+		if pol := m.BackgroundSnapshot().UpdatePolicy; pol != "" {
+			return pol
+		}
+		return UpdatePolicyManual
 	}
 	u.foundFn = func(s UpdateStatus) {
 		m.dispatch(func() {
@@ -9541,7 +9850,8 @@ func (m *MailModel) RestoreMessages(primary mail.Message) {
 				if destID != "" {
 					syncFolders[syncKey{p.msg.AccountID, destID}] = true
 				}
-				if trashID := m.accountFolderIDByRole(p.msg.AccountID, mail.RoleTrash); trashID != "" {
+				// 后台协程直接走带锁的引擎查废纸篓目录，不无锁读 UI Signal
+				if trashID := m.engine.FolderIDByRole(p.msg.AccountID, mail.RoleTrash); trashID != "" {
 					syncFolders[syncKey{p.msg.AccountID, trashID}] = true
 				}
 			}
